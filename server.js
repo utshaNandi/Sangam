@@ -9,9 +9,11 @@ import fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import { getFirebaseAdmin } from './server/config/firebaseAdmin.js';
-import { verifyFirebaseToken } from './server/middleware/authMiddleware.js';
+import { getFirebaseAdmin, getAdminFirestore } from './server/config/firebaseAdmin.js';
+import { verifyFirebaseToken, assertNoIdentitySpoofing } from './server/middleware/authMiddleware.js';
 import { validateKey } from './server/services/encryptionService.js';
+import { normalizeInstitution, isSameInstitution } from './server/utils/academicMatchers.js';
+import { validatePdfFile, cleanupTempFiles } from './server/utils/fileValidation.js';
 import storageRoutes, { assignmentRoutes, submissionRoutes, studentRoutes } from './server/routes/storageRoutes.js';
 import announcementRoutes from './server/routes/announcementRoutes.js';
 import studyMaterialRoutes from './server/routes/studyMaterialRoutes.js';
@@ -175,132 +177,513 @@ try {
   // Gracefully handle read-only filesystems
 }
 
-const upload = multer({ dest: uploadsDir });
+export const MAX_SIMILARITY_FILE_SIZE = parseInt(
+  process.env.MAX_SIMILARITY_FILE_SIZE || `${15 * 1024 * 1024}`,
+  10
+);
 
-// Modular Similarity Engine Class
-class SimilarityEngine {
-  constructor() {
-    // Requires process.env.GEMINI_API_KEY
-    this.ai = new GoogleGenAI({}); 
+const SIMILARITY_TIMEOUT_MS = parseInt(
+  process.env.SIMILARITY_TIMEOUT_MS || '25000',
+  10
+);
+
+const SIMILARITY_DISCLAIMER =
+  'AI-assisted similarity assessment only. This is not verified plagiarism detection and does not reference an external academic corpus. Always review the original documents directly.';
+
+const upload = multer({
+  dest: uploadsDir,
+  limits: {
+    fileSize: MAX_SIMILARITY_FILE_SIZE,
+    files: 2
+  }
+});
+
+const similarityRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: parseInt(process.env.SIMILARITY_RATE_LIMIT_MAX || '10', 10),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: getRateLimitKey,
+  handler: (_req, res) => {
+    return res.status(429).json({
+      success: false,
+      code: 'SIMILARITY_RATE_LIMIT_EXCEEDED',
+      error: 'Too many similarity analysis requests. Please wait before trying again.'
+    });
+  }
+});
+
+let testSimilarityProvider = null;
+let testSimilarityDb = null;
+
+/**
+ * Test-only hook to inject a mock similarity provider without calling Gemini.
+ * Strictly forbidden outside test environments.
+ */
+export function setTestSimilarityProvider(providerFn = null) {
+  const isTestEnv = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
+  if (!isTestEnv) {
+    throw new Error('SECURITY VIOLATION: setTestSimilarityProvider can only be called in test environment.');
+  }
+  testSimilarityProvider = providerFn;
+}
+
+/**
+ * Test-only hook to inject a mock Firestore database for similarity authorization checks.
+ * Strictly forbidden outside test environments.
+ */
+export function setSimilarityTestDb(mockDb = null) {
+  const isTestEnv = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
+  if (!isTestEnv) {
+    throw new Error('SECURITY VIOLATION: setSimilarityTestDb can only be called in test environment.');
+  }
+  testSimilarityDb = mockDb;
+}
+
+function getSimilarityDb() {
+  if (testSimilarityDb) return testSimilarityDb;
+  return getAdminFirestore();
+}
+
+function isValidScore(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100;
+}
+
+/**
+ * Strictly validates an AI-returned similarity report before forwarding it to clients.
+ * Throws a 502 error if the payload deviates from the expected schema.
+ */
+export function validateSimilarityReport(rawReport) {
+  if (!rawReport || typeof rawReport !== 'object' || Array.isArray(rawReport)) {
+    const err = new Error('Similarity provider returned an invalid report structure.');
+    err.statusCode = 502;
+    err.code = 'AI_INVALID_RESPONSE';
+    throw err;
   }
 
-  async analyze(fileAPath, fileBPath, fileAName, fileBName) {
-    try {
-      const fileABuffer = fs.readFileSync(fileAPath);
-      const fileBBuffer = fs.readFileSync(fileBPath);
+  const scoreFields = [
+    'overallSimilarity',
+    'textSimilarity',
+    'semanticSimilarity',
+    'visualSimilarity',
+    'structuralSimilarity'
+  ];
+  const normalized = {};
+  for (const field of scoreFields) {
+    const v = rawReport[field];
+    if (!isValidScore(v)) {
+      const err = new Error(`Similarity provider returned invalid score for '${field}'.`);
+      err.statusCode = 502;
+      err.code = 'AI_INVALID_RESPONSE';
+      throw err;
+    }
+    normalized[field] = Math.round(v);
+  }
 
-      const prompt = `
-You are a highly advanced AI system designed to analyze student submissions for similarity and potential academic misconduct.
-I am providing you with two PDF documents representing student submissions for the same assignment.
+  const matchingSections = rawReport.matchingSections;
+  if (typeof matchingSections !== 'number' || !Number.isFinite(matchingSections) || matchingSections < 0) {
+    const err = new Error('Similarity provider returned invalid matchingSections.');
+    err.statusCode = 502;
+    err.code = 'AI_INVALID_RESPONSE';
+    throw err;
+  }
 
-IMPORTANT: Do NOT rely on filenames to determine similarity. The names might be completely different while the content is identical, or vice versa. Focus entirely on the actual content, structure, and visual elements.
+  const matchingPages = typeof rawReport.matchingPages === 'string'
+    ? rawReport.matchingPages.trim().slice(0, 120)
+    : '';
 
-Analyze the documents carefully across multiple dimensions:
-1. Exact matching text passages.
-2. Semantic similarity (paraphrasing).
-3. Structural similarity (paragraph organization, heading structures).
-4. Visual similarity (tables, figures, diagrams).
+  if (!Array.isArray(rawReport.evidence)) {
+    const err = new Error('Similarity provider returned invalid evidence list.');
+    err.statusCode = 502;
+    err.code = 'AI_INVALID_RESPONSE';
+    throw err;
+  }
 
-Generate a detailed report indicating the extent of similarity. Do NOT accuse the student (e.g., do not use words like "cheated", "guilty", or "copied"). Simply provide a report of the similarity facts. If you determine the similarity is high, state "Review recommended". Otherwise "Low similarity".
+  const evidence = rawReport.evidence.slice(0, 20).map((item) => {
+    if (!item || typeof item !== 'object') {
+      const err = new Error('Similarity provider returned malformed evidence entry.');
+      err.statusCode = 502;
+      err.code = 'AI_INVALID_RESPONSE';
+      throw err;
+    }
+    return {
+      sharedPassage: String(item.sharedPassage || '').trim().slice(0, 400),
+      contentA: String(item.contentA || '').trim().slice(0, 2000),
+      contentB: String(item.contentB || '').trim().slice(0, 2000)
+    };
+  });
 
-Your response MUST be a JSON object adhering exactly to this schema. DO NOT include markdown formatting like \`\`\`json.
+  const recommendation = typeof rawReport.recommendation === 'string' && rawReport.recommendation.trim()
+    ? rawReport.recommendation.trim().slice(0, 200)
+    : (normalized.overallSimilarity > 50 ? 'Review recommended' : 'Low similarity');
+
+  return {
+    ...normalized,
+    matchingSections: Math.floor(matchingSections),
+    matchingPages,
+    evidence,
+    recommendation,
+    analysisType: 'ai_assisted_similarity',
+    isVerifiedPlagiarismDetection: false,
+    disclaimer: SIMILARITY_DISCLAIMER
+  };
+}
+
+/**
+ * Authorizes access to the similarity endpoint:
+ * - Active faculty/teacher/director role required
+ * - Valid non-empty institution required (fail-closed)
+ * - Does NOT allow students
+ */
+async function authorizeSimilarityCaller(req, res, next) {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Unauthorized: User identity could not be verified.'
+      });
+    }
+
+    const db = getSimilarityDb();
+    if (!db) {
+      return res.status(503).json({
+        success: false,
+        code: 'SERVICE_UNAVAILABLE',
+        error: 'Authorization database is unavailable.'
+      });
+    }
+
+    const userSnap = await db.collection('users').doc(callerUid).get();
+    if (!userSnap.exists) {
+      return res.status(403).json({
+        success: false,
+        code: 'USER_NOT_FOUND',
+        error: 'Forbidden: User profile not found.'
+      });
+    }
+
+    const userData = typeof userSnap.data === 'function' ? userSnap.data() : userSnap;
+    const status = String(userData?.status || '').toLowerCase().trim();
+    if (status !== 'active') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_INACTIVE',
+        error: 'Forbidden: Account is pending approval or inactive.'
+      });
+    }
+
+    const role = String(userData?.role || '').toLowerCase().trim();
+    const normalizedRole = role === 'admin' ? 'director' : (role === 'teacher' ? 'faculty' : role);
+    if (normalizedRole !== 'faculty' && normalizedRole !== 'director') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_ROLE',
+        error: 'Forbidden: Only active faculty members or directors can run similarity analysis.'
+      });
+    }
+
+    const callerInstitution = normalizeInstitution(userData?.institution);
+    if (!callerInstitution) {
+      return res.status(403).json({
+        success: false,
+        code: 'MISSING_INSTITUTION',
+        error: 'Forbidden: User profile is missing a valid institution assignment.'
+      });
+    }
+
+    req.callerProfile = {
+      uid: callerUid,
+      role: normalizedRole,
+      institution: callerInstitution
+    };
+    return next();
+  } catch (err) {
+    console.error('[SimilarityAuth] Authorization check failed:', err?.message || err);
+    return res.status(503).json({
+      success: false,
+      code: 'AUTHZ_UNAVAILABLE',
+      error: 'Unable to verify permissions for similarity analysis.'
+    });
+  }
+}
+
+/**
+ * Verifies assignment / submission ownership and institution isolation when IDs are supplied.
+ */
+async function verifySimilarityDocumentAccess(callerProfile, body = {}) {
+  const db = getSimilarityDb();
+  const assignmentId = typeof body.assignmentId === 'string' ? body.assignmentId.trim() : '';
+  const submissionIds = [body.submissionIdA, body.submissionIdB]
+    .filter((id) => typeof id === 'string' && id.trim())
+    .map((id) => id.trim());
+
+  if (!assignmentId && submissionIds.length === 0) {
+    return;
+  }
+
+  if (assignmentId) {
+    const asgSnap = await db.collection('assignments').doc(assignmentId).get();
+    if (!asgSnap.exists) {
+      const err = new Error('Referenced assignment was not found.');
+      err.statusCode = 404;
+      err.code = 'ASSIGNMENT_NOT_FOUND';
+      throw err;
+    }
+    const asg = typeof asgSnap.data === 'function' ? asgSnap.data() : asgSnap;
+    if (!isSameInstitution(callerProfile.institution, asg?.institution)) {
+      const err = new Error('Forbidden: Cannot analyze documents belonging to another institution.');
+      err.statusCode = 403;
+      err.code = 'CROSS_INSTITUTION_ACCESS';
+      throw err;
+    }
+    if (callerProfile.role === 'faculty' && asg?.teacherUid && asg.teacherUid !== callerProfile.uid) {
+      const err = new Error('Forbidden: You do not have permission to analyze submissions for this assignment.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ASSIGNMENT_ACCESS';
+      throw err;
+    }
+  }
+
+  for (const subId of submissionIds) {
+    const subSnap = await db.collection('submissions').doc(subId).get();
+    if (!subSnap.exists) {
+      const err = new Error('Referenced submission was not found.');
+      err.statusCode = 404;
+      err.code = 'SUBMISSION_NOT_FOUND';
+      throw err;
+    }
+    const sub = typeof subSnap.data === 'function' ? subSnap.data() : subSnap;
+    if (!isSameInstitution(callerProfile.institution, sub?.institution)) {
+      const err = new Error('Forbidden: Cannot analyze submissions belonging to another institution.');
+      err.statusCode = 403;
+      err.code = 'CROSS_INSTITUTION_ACCESS';
+      throw err;
+    }
+    if (assignmentId && sub?.assignmentId && sub.assignmentId !== assignmentId) {
+      const err = new Error('Forbidden: Submission does not belong to the specified assignment.');
+      err.statusCode = 403;
+      err.code = 'SUBMISSION_ASSIGNMENT_MISMATCH';
+      throw err;
+    }
+    if (callerProfile.role === 'faculty' && sub?.teacherUid && sub.teacherUid !== callerProfile.uid) {
+      const err = new Error('Forbidden: You do not have permission to analyze this submission.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_SUBMISSION_ACCESS';
+      throw err;
+    }
+  }
+}
+
+function handleSimilarityFileUpload(req, res, next) {
+  upload.fields([{ name: 'fileA', maxCount: 1 }, { name: 'fileB', maxCount: 1 }])(req, res, (err) => {
+    if (err) {
+      // Ensure any partially written temp files are cleaned up on multer failure
+      const files = req.files || {};
+      cleanupTempFiles(files.fileA?.[0], files.fileB?.[0]);
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          success: false,
+          code: 'FILE_TOO_LARGE',
+          error: `Each PDF must not exceed ${Math.round(MAX_SIMILARITY_FILE_SIZE / (1024 * 1024))}MB.`
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        code: err.code || 'UPLOAD_ERROR',
+        error: 'File upload failed. Expected PDF files in fields "fileA" and "fileB".'
+      });
+    }
+    return next();
+  });
+}
+
+// Modular Similarity Engine Class (fail-closed: zero mock/fallback scores in production)
+class SimilarityEngine {
+  async analyze(fileAPath, fileBPath) {
+    const fileABuffer = await fs.promises.readFile(fileAPath);
+    const fileBBuffer = await fs.promises.readFile(fileBPath);
+
+    // 1. Test-only provider double (strictly blocked outside test env by setter)
+    if (testSimilarityProvider) {
+      let timer;
+      try {
+        const raw = await Promise.race([
+          Promise.resolve(testSimilarityProvider({ fileABuffer, fileBBuffer })),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const timeoutErr = new Error('Similarity analysis timed out.');
+              timeoutErr.statusCode = 504;
+              timeoutErr.code = 'AI_TIMEOUT';
+              reject(timeoutErr);
+            }, SIMILARITY_TIMEOUT_MS);
+          })
+        ]);
+        return validateSimilarityReport(raw);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // 2. Explicit authorization gate before sending student submissions to external AI
+    const externalEnabled = process.env.ENABLE_EXTERNAL_AI_SIMILARITY === 'true';
+    if (!externalEnabled) {
+      const err = new Error(
+        'AI-assisted similarity analysis is currently disabled. External AI processing requires explicit configuration and authorization.'
+      );
+      err.statusCode = 503;
+      err.code = 'AI_EXTERNAL_DISABLED';
+      throw err;
+    }
+
+    // 3. Require both GEMINI_API_KEY and env-configured GEMINI_MODEL (no hardcoded preview model)
+    const apiKey = process.env.GEMINI_API_KEY;
+    const modelName = (process.env.GEMINI_MODEL || '').trim();
+    if (!apiKey || !modelName) {
+      const err = new Error('AI-assisted similarity analysis is unavailable because the AI provider or model is not configured.');
+      err.statusCode = 503;
+      err.code = 'AI_NOT_CONFIGURED';
+      throw err;
+    }
+
+    const prompt = `
+You are an AI assistant providing preliminary document similarity observations between two PDF submissions.
+
+IMPORTANT: Do NOT rely on filenames to determine similarity. Focus strictly on content, structure, and visual elements.
+Do NOT accuse students or claim definitive plagiarism. Report objective observations only.
+
+Your response MUST be a JSON object adhering exactly to this schema (no markdown fences):
 {
-  "overallSimilarity": 86,  // integer 0-100
-  "textSimilarity": 91, // integer 0-100
-  "semanticSimilarity": 87, // integer 0-100
-  "visualSimilarity": 78, // integer 0-100
-  "structuralSimilarity": 83, // integer 0-100
-  "matchingSections": 6, // integer
-  "matchingPages": "2-4", // string
+  "overallSimilarity": 0,
+  "textSimilarity": 0,
+  "semanticSimilarity": 0,
+  "visualSimilarity": 0,
+  "structuralSimilarity": 0,
+  "matchingSections": 0,
+  "matchingPages": "",
   "evidence": [
     {
       "sharedPassage": "Brief description of the shared concept or passage",
-      "contentA": "Actual excerpt from document A",
-      "contentB": "Actual excerpt from document B"
+      "contentA": "Short excerpt from document A",
+      "contentB": "Short excerpt from document B"
     }
   ],
-  "recommendation": "Review recommended"
+  "recommendation": "Low similarity"
 }`;
 
-      // We'll use gemini-1.5-pro as it's the strongest model for multimodal document analysis
-      const response = await this.ai.models.generateContent({
-        model: 'gemini-3.1-pro', // or 1.5-pro, fallback to gemini-1.5-pro if 3.1 is not valid in sdk yet
-        contents: [
-          prompt,
-          {
-            inlineData: {
-              data: fileABuffer.toString("base64"),
-              mimeType: "application/pdf"
+    const ai = new GoogleGenAI({ apiKey });
+    let timer;
+    try {
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: modelName,
+          contents: [
+            prompt,
+            {
+              inlineData: {
+                data: fileABuffer.toString('base64'),
+                mimeType: 'application/pdf'
+              }
+            },
+            {
+              inlineData: {
+                data: fileBBuffer.toString('base64'),
+                mimeType: 'application/pdf'
+              }
             }
-          },
-          {
-            inlineData: {
-              data: fileBBuffer.toString("base64"),
-              mimeType: "application/pdf"
-            }
+          ],
+          config: {
+            responseMimeType: 'application/json'
           }
-        ],
-        config: {
-          responseMimeType: "application/json",
-        }
-      });
-      
-      const jsonResponse = JSON.parse(response.text);
-      return jsonResponse;
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const timeoutErr = new Error('AI similarity analysis timed out.');
+            timeoutErr.statusCode = 504;
+            timeoutErr.code = 'AI_TIMEOUT';
+            reject(timeoutErr);
+          }, SIMILARITY_TIMEOUT_MS);
+        })
+      ]);
 
+      let parsed;
+      try {
+        parsed = JSON.parse(response.text);
+      } catch {
+        const parseErr = new Error('AI provider returned non-JSON output.');
+        parseErr.statusCode = 502;
+        parseErr.code = 'AI_INVALID_RESPONSE';
+        throw parseErr;
+      }
+
+      return validateSimilarityReport(parsed);
     } catch (error) {
-      console.error("AI Analysis Error:", error);
-      
-      // Fallback response for dev environments if AI fails or key is missing
-      return {
-        overallSimilarity: 85,
-        textSimilarity: 88,
-        semanticSimilarity: 84,
-        visualSimilarity: 70,
-        structuralSimilarity: 80,
-        matchingSections: 4,
-        matchingPages: "1-2",
-        evidence: [
-          {
-            sharedPassage: "Identical introduction structure",
-            contentA: "The initial phase of microbial growth...",
-            contentB: "The initial phase of microbial growth..."
-          }
-        ],
-        recommendation: "Review recommended",
-        note: "Fallback response generated due to API error"
-      };
+      if (error.statusCode === 502 || error.statusCode === 503 || error.statusCode === 504) {
+        throw error;
+      }
+      // Log sanitized error code server-side; never expose API keys or raw provider errors to clients
+      console.error('[SimilarityEngine] AI analysis request failed:', error?.code || error?.name || 'PROVIDER_ERROR');
+      const maskedErr = new Error('AI-assisted similarity analysis failed. Please try again later.');
+      maskedErr.statusCode = 502;
+      maskedErr.code = 'AI_ANALYSIS_FAILED';
+      throw maskedErr;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
 
 const engine = new SimilarityEngine();
 
-app.post('/api/similarity', upload.fields([{ name: 'fileA', maxCount: 1 }, { name: 'fileB', maxCount: 1 }]), async (req, res) => {
-  try {
-    const fileA = req.files['fileA'][0];
-    const fileB = req.files['fileB'][0];
-    
-    // Run the similarity analysis
-    const report = await engine.analyze(fileA.path, fileB.path, fileA.originalname, fileB.originalname);
-    
-    // Clean up uploaded files
-    fs.unlinkSync(fileA.path);
-    fs.unlinkSync(fileB.path);
-    
-    // Return the response
-    res.json({
-      success: true,
-      extractedA: "Extracted content from A (processed server-side)",
-      extractedB: "Extracted content from B (processed server-side)",
-      report: report
-    });
+app.post(
+  '/api/similarity',
+  verifyFirebaseToken,
+  authorizeSimilarityCaller,
+  similarityRateLimiter,
+  handleSimilarityFileUpload,
+  assertNoIdentitySpoofing,
+  async (req, res) => {
+    const fileA = req.files?.fileA?.[0];
+    const fileB = req.files?.fileB?.[0];
 
-  } catch (error) {
-    console.error("Upload error:", error);
-    res.status(500).json({ success: false, error: error.message });
+    try {
+      if (!fileA || !fileB) {
+        return res.status(400).json({
+          success: false,
+          code: 'MISSING_FILES',
+          error: 'Both PDF documents ("fileA" and "fileB") are required for comparison.'
+        });
+      }
+
+      await validatePdfFile(fileA, { maxSizeBytes: MAX_SIMILARITY_FILE_SIZE, label: 'fileA' });
+      await validatePdfFile(fileB, { maxSizeBytes: MAX_SIMILARITY_FILE_SIZE, label: 'fileB' });
+
+      await verifySimilarityDocumentAccess(req.callerProfile, req.body || {});
+
+      const report = await engine.analyze(fileA.path, fileB.path);
+
+      return res.json({
+        success: true,
+        analysisType: 'ai_assisted_similarity',
+        isVerifiedPlagiarismDetection: false,
+        disclaimer: SIMILARITY_DISCLAIMER,
+        report
+      });
+    } catch (error) {
+      const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+      return res.status(statusCode).json({
+        success: false,
+        code: error?.code || 'SIMILARITY_ANALYSIS_FAILED',
+        error: statusCode >= 500 && isProduction && !['AI_NOT_CONFIGURED', 'AI_EXTERNAL_DISABLED', 'AI_TIMEOUT', 'AI_INVALID_RESPONSE', 'AI_ANALYSIS_FAILED'].includes(error?.code)
+          ? 'Similarity analysis failed unexpectedly.'
+          : (error?.message || 'Similarity analysis failed.')
+      });
+    } finally {
+      cleanupTempFiles(fileA, fileB);
+    }
   }
-});
+);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
