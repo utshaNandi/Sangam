@@ -114,17 +114,55 @@ function formatFileSize(bytes) {
   return `${mb.toFixed(1)} MB`;
 }
 
+const ALLOWED_INLINE_ATTACHMENT_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp'
+]);
+const MAX_INLINE_ATTACHMENT_BYTES = 500 * 1024; // 500 KB decoded (ADR-4 transitional limit)
+const MAX_TOTAL_INLINE_ATTACHMENT_BYTES = 700 * 1024; // 700 KB aggregate decoded limit
+
+function isSafeAttachmentUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  let cleaned = '';
+  for (let i = 0; i < rawUrl.length; i++) {
+    const code = rawUrl.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) cleaned += rawUrl[i];
+  }
+  cleaned = cleaned.trim();
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith('https://')) return true;
+  if (lower.startsWith('http://localhost') || lower.startsWith('http://127.0.0.1')) return true;
+  if (lower.startsWith('blob:') || lower.startsWith('/')) return !lower.startsWith('//');
+  if (lower.startsWith('data:')) {
+    return /^data:(image\/(png|jpeg|webp)|application\/pdf);base64,[A-Za-z0-9+/=\s]+$/i.test(cleaned);
+  }
+  return false;
+}
+
 function getAttachmentPreviewKind(att) {
   if (!att) return 'unsupported';
   const mime = (att.type || '').toLowerCase();
   const name = (att.name || '').toLowerCase();
   const url = (att.url || '').toLowerCase();
 
+  // Never render unsafe URLs or executable/SVG content inline
+  if (!isSafeAttachmentUrl(att.url)) return 'unsupported';
+  if (mime === 'image/svg+xml' || /\.svgz?$/i.test(name) || url.startsWith('data:image/svg+xml')) {
+    return 'unsupported';
+  }
+
   if (
-    mime.startsWith('image/') ||
-    url.startsWith('data:image/') ||
-    /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(name) ||
-    /\.(png|jpe?g|gif|webp|svg|bmp|avif)(\?.*)?$/i.test(url)
+    mime === 'image/png' ||
+    mime === 'image/jpeg' ||
+    mime === 'image/webp' ||
+    url.startsWith('data:image/png') ||
+    url.startsWith('data:image/jpeg') ||
+    url.startsWith('data:image/webp') ||
+    /\.(png|jpe?g|webp)$/i.test(name) ||
+    /\.(png|jpe?g|webp)(\?.*)?$/i.test(url)
   ) {
     return 'image';
   }
@@ -662,13 +700,40 @@ export function App({ onBack, group, userProfile }) {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const newlyAttached = Array.from(files).map((file) => {
+    const currentTotal = composeAttachments.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
+    let runningTotal = currentTotal;
+    const rejectedMessages = [];
+    const acceptedFiles = [];
+
+    for (const file of Array.from(files)) {
+      const effectiveMime = (file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '')).toLowerCase();
+      if (!ALLOWED_INLINE_ATTACHMENT_MIMES.has(effectiveMime)) {
+        rejectedMessages.push(`'${file.name}' rejected: only PNG, JPEG, WebP, and PDF files are supported.`);
+        continue;
+      }
+      if (file.size === 0) {
+        rejectedMessages.push(`'${file.name}' rejected: file is empty.`);
+        continue;
+      }
+      if (file.size > MAX_INLINE_ATTACHMENT_BYTES) {
+        rejectedMessages.push(`'${file.name}' exceeds the 500 KB inline attachment limit.`);
+        continue;
+      }
+      if (runningTotal + file.size > MAX_TOTAL_INLINE_ATTACHMENT_BYTES) {
+        rejectedMessages.push(`'${file.name}' exceeds the 700 KB total attachment limit per announcement.`);
+        continue;
+      }
+      runningTotal += file.size;
+      acceptedFiles.push({ file, effectiveMime });
+    }
+
+    const newlyAttached = acceptedFiles.map(({ file, effectiveMime }) => {
       const blobUrl = URL.createObjectURL(file);
       const att = {
         id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         name: file.name,
         size: file.size,
-        type: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+        type: effectiveMime,
         url: blobUrl,
         file: file
       };
@@ -684,8 +749,10 @@ export function App({ onBack, group, userProfile }) {
       return att;
     });
 
-    setComposeAttachments((prev) => [...prev, ...newlyAttached]);
-    setComposeNotice(null);
+    if (newlyAttached.length > 0) {
+      setComposeAttachments((prev) => [...prev, ...newlyAttached]);
+    }
+    setComposeNotice(rejectedMessages.length > 0 ? rejectedMessages.join(' ') : null);
     e.target.value = '';
 
     // Warm up PDF in background immediately upon selection
@@ -1629,7 +1696,7 @@ export function App({ onBack, group, userProfile }) {
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {currentAttachment && currentAttachment.url && (
+                        {currentAttachment && isSafeAttachmentUrl(currentAttachment.url) && (
                           <a
                             href={currentAttachment.url}
                             download={currentAttachment.name}
@@ -1839,7 +1906,7 @@ export function App({ onBack, group, userProfile }) {
                               {formatFileSize(currentAttachment.size)}
                             </div>
                           )}
-                          {currentAttachment.url && (
+                          {isSafeAttachmentUrl(currentAttachment.url) && (
                             <a
                               href={currentAttachment.url}
                               download={currentAttachment.name}

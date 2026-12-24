@@ -3,8 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
-import { verifyFirebaseToken } from '../middleware/authMiddleware.js';
+import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
 import { studyMaterialService } from '../services/studyMaterialService.js';
+import {
+  validatePdfFile,
+  validateStudyMaterialFile,
+  cleanupTempFiles,
+  sanitizeHeaderFilename
+} from '../utils/fileValidation.js';
 
 export const studyMaterialRouter = express.Router();
 const router = studyMaterialRouter;
@@ -78,13 +84,9 @@ export async function handleUploadStudyMaterial(req, res) {
   }
 
   try {
-    if (file.size === 0) {
-      return res.status(400).json({
-        success: false,
-        code: 'EMPTY_FILE',
-        error: 'File is empty (0 bytes). Uploaded study material must contain content.'
-      });
-    }
+    const validated = await validateStudyMaterialFile(file, {
+      maxSizeBytes: MAX_STUDY_MATERIAL_FILE_SIZE
+    });
 
     const fileBuffer = await fs.promises.readFile(file.path);
     const callerUid = req.userId;
@@ -106,9 +108,9 @@ export async function handleUploadStudyMaterial(req, res) {
       callerUid,
       callerEmail,
       fileBuffer,
-      originalFileName: file.originalname,
-      fileSize: file.size,
-      mimeType: file.mimetype || 'application/pdf',
+      originalFileName: validated.originalFileName,
+      fileSize: validated.fileSize,
+      mimeType: validated.mimeType,
       metadata: {
         title,
         subjectId,
@@ -137,13 +139,7 @@ export async function handleUploadStudyMaterial(req, res) {
     });
   } finally {
     // Guaranteed cleanup of temporary upload file
-    if (file && file.path && fs.existsSync(file.path)) {
-      try {
-        fs.unlinkSync(file.path);
-      } catch (cleanupErr) {
-        console.warn('[StudyMaterialRoutes] Failed to clean up temp file:', file.path, cleanupErr.message);
-      }
-    }
+    cleanupTempFiles(file);
   }
 }
 
@@ -153,8 +149,8 @@ export async function handleUploadStudyMaterial(req, res) {
  * Uploads a new study material to teacher's Google Drive.
  * Protected by verifyFirebaseToken.
  */
-router.post('/upload', verifyFirebaseToken, handleStudyMaterialFileUpload, handleUploadStudyMaterial);
-router.post('/', verifyFirebaseToken, handleStudyMaterialFileUpload, handleUploadStudyMaterial);
+router.post('/upload', verifyFirebaseToken, handleStudyMaterialFileUpload, assertNoIdentitySpoofing, handleUploadStudyMaterial);
+router.post('/', verifyFirebaseToken, handleStudyMaterialFileUpload, assertNoIdentitySpoofing, handleUploadStudyMaterial);
 
 /**
  * GET /api/study-materials/drive/files
@@ -208,7 +204,7 @@ router.get('/drive/files', verifyFirebaseToken, async (req, res) => {
  * Does NOT publish or create a study_materials document.
  * Protected by verifyFirebaseToken.
  */
-router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload, async (req, res) => {
+router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload, assertNoIdentitySpoofing, async (req, res) => {
   const file = req.file;
   if (!file) {
     return res.status(400).json({
@@ -219,13 +215,10 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
   }
 
   try {
-    if (file.size === 0) {
-      return res.status(400).json({
-        success: false,
-        code: 'EMPTY_FILE',
-        error: 'File is empty (0 bytes).'
-      });
-    }
+    const validated = await validatePdfFile(file, {
+      maxSizeBytes: MAX_STUDY_MATERIAL_FILE_SIZE,
+      label: 'study material draft'
+    });
 
     const fileBuffer = await fs.promises.readFile(file.path);
     const callerUid = req.userId;
@@ -236,9 +229,9 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
       callerUid,
       callerEmail,
       fileBuffer,
-      originalFileName: file.originalname,
-      fileSize: file.size,
-      mimeType: file.mimetype || 'application/pdf',
+      originalFileName: validated.originalFileName,
+      fileSize: validated.fileSize,
+      mimeType: validated.mimeType,
       subjectId
     });
 
@@ -256,13 +249,7 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
       error: error.message
     });
   } finally {
-    if (file && file.path && fs.existsSync(file.path)) {
-      try {
-        fs.unlinkSync(file.path);
-      } catch (cleanupErr) {
-        console.warn('[StudyMaterialRoutes] Failed to clean up temp file:', file.path, cleanupErr.message);
-      }
-    }
+    cleanupTempFiles(file);
   }
 });
 
@@ -501,9 +488,10 @@ const handleDownloadFile = async (req, res) => {
 
     res.setHeader('Content-Type', mimeType || 'application/pdf');
     res.setHeader('Content-Length', fileBuffer.length);
+    const safeDownloadName = sanitizeHeaderFilename(fileName, 'study_material.pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
     );
     res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
 

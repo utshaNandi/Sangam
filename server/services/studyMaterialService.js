@@ -9,6 +9,7 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
+import { validatePdfBuffer } from '../utils/fileValidation.js';
 import { subjectService } from './subjectService.js';
 
 export const VALID_STUDY_MATERIAL_CATEGORIES = [
@@ -1581,30 +1582,11 @@ export class StudyMaterialService {
       throw err;
     }
 
-    if (!fileBuffer || !Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
-      const err = new Error('A valid, non-empty PDF file buffer is required.');
-      err.statusCode = 400;
-      err.code = 'INVALID_FILE';
-      throw err;
-    }
-
-    const cleanFileName = (originalFileName || 'document.pdf').trim();
-    const isPdf = cleanFileName.toLowerCase().endsWith('.pdf') || (mimeType && mimeType.toLowerCase().includes('pdf'));
-    if (!isPdf) {
-      const err = new Error('Only PDF documents (.pdf) are supported in the Faculty Drive Library.');
-      err.statusCode = 400;
-      err.code = 'INVALID_FILE_TYPE';
-      throw err;
-    }
-
-    const actualSize = fileSize || fileBuffer.length;
-    const MAX_SIZE = 25 * 1024 * 1024; // 25 MB
-    if (actualSize > MAX_SIZE) {
-      const err = new Error('File size exceeds maximum allowed limit of 25MB.');
-      err.statusCode = 413;
-      err.code = 'FILE_TOO_LARGE';
-      throw err;
-    }
+    const validated = validatePdfBuffer(fileBuffer, originalFileName, mimeType, {
+      maxSizeBytes: 25 * 1024 * 1024
+    });
+    const cleanFileName = validated.originalFileName;
+    const actualSize = fileSize || validated.fileSize;
 
     if (!subjectId || typeof subjectId !== 'string' || !subjectId.trim()) {
       const err = new Error('subjectId is required.');

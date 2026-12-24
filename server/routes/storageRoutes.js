@@ -3,9 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
-import { verifyFirebaseToken } from '../middleware/authMiddleware.js';
+import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
 import { googleDriveService, stateManager } from '../services/googleDriveService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
+import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
 
 export const storageRouter = express.Router();
 export const assignmentRouter = express.Router();
@@ -396,46 +397,11 @@ export async function handleUploadAssignment(req, res) {
   }
 
   try {
-    // 1. Validate non-empty file
-    if (file.size === 0) {
-      return res.status(400).json({
-        success: false,
-        code: 'EMPTY_FILE',
-        error: 'File is empty (0 bytes). Uploaded assignment must contain content.'
-      });
-    }
-
-    // 2. Validate declared MIME type
-    const allowedMimeTypes = ['application/pdf', 'application/x-pdf'];
-    if (!file.mimetype || !allowedMimeTypes.includes(file.mimetype.toLowerCase())) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_MIME_TYPE',
-        error: `Invalid file MIME type '${file.mimetype}'. Only PDF documents are accepted.`
-      });
-    }
-
-    // 3. Validate magic bytes signature (%PDF-)
-    let magicBuffer = Buffer.alloc(5);
-    try {
-      const fd = await fs.promises.open(file.path, 'r');
-      await fd.read(magicBuffer, 0, 5, 0);
-      await fd.close();
-    } catch (readErr) {
-      return res.status(400).json({
-        success: false,
-        code: 'UNREADABLE_FILE',
-        error: `Failed to read uploaded file signature: ${readErr.message}`
-      });
-    }
-
-    if (magicBuffer.toString('utf-8') !== '%PDF-') {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_PDF_SIGNATURE',
-        error: 'Invalid PDF signature. The uploaded file does not begin with the %PDF- magic bytes.'
-      });
-    }
+    // Centralized strict PDF validation: non-empty, size cap, .pdf ext AND PDF MIME AND %PDF- magic bytes
+    const validated = await validatePdfFile(file, {
+      maxSizeBytes: MAX_ASSIGNMENT_FILE_SIZE,
+      label: 'assignment'
+    });
 
     // Read complete file buffer for Google Drive upload
     const fileBuffer = await fs.promises.readFile(file.path);
@@ -461,8 +427,8 @@ export async function handleUploadAssignment(req, res) {
       teacherUid,
       teacherEmail,
       fileBuffer,
-      originalFileName: file.originalname,
-      fileSize: file.size,
+      originalFileName: validated.originalFileName,
+      fileSize: validated.fileSize,
       assignmentData: {
         title,
         department,
@@ -499,13 +465,7 @@ export async function handleUploadAssignment(req, res) {
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path
-    if (file && file.path && fs.existsSync(file.path)) {
-      try {
-        fs.unlinkSync(file.path);
-      } catch (cleanupErr) {
-        console.warn('[StorageRoutes] Failed to clean up temp file:', file.path, cleanupErr.message);
-      }
-    }
+    cleanupTempFiles(file);
   }
 }
 
@@ -574,61 +534,16 @@ export async function handleUploadSubmission(req, res) {
   }
 
   try {
-    // 1. Validate non-empty file
-    if (file.size === 0) {
-      return res.status(400).json({
-        success: false,
-        code: 'EMPTY_FILE',
-        error: 'File is empty (0 bytes). Uploaded submission must contain content.'
-      });
-    }
+    // Centralized strict PDF validation: non-empty, size cap, .pdf ext AND PDF MIME AND %PDF- magic bytes
+    const validated = await validatePdfFile(file, {
+      maxSizeBytes: MAX_SUBMISSION_FILE_SIZE,
+      label: 'submission'
+    });
 
-    // 2. Validate declared MIME type
-    const allowedMimeTypes = ['application/pdf', 'application/x-pdf'];
-    if (!file.mimetype || !allowedMimeTypes.includes(file.mimetype.toLowerCase())) {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_MIME_TYPE',
-        error: `Invalid file MIME type '${file.mimetype}'. Only PDF documents are accepted.`
-      });
-    }
-
-    // 3. Validate file extension (.pdf)
-    const fileExt = path.extname(file.originalname || '').toLowerCase();
-    if (fileExt !== '.pdf') {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_FILE_EXTENSION',
-        error: `Invalid file extension '${fileExt}'. Only .pdf files are accepted.`
-      });
-    }
-
-    // 4. Validate magic bytes signature (%PDF-)
-    let magicBuffer = Buffer.alloc(5);
-    try {
-      const fd = await fs.promises.open(file.path, 'r');
-      await fd.read(magicBuffer, 0, 5, 0);
-      await fd.close();
-    } catch (readErr) {
-      return res.status(400).json({
-        success: false,
-        code: 'UNREADABLE_FILE',
-        error: `Failed to read uploaded file signature: ${readErr.message}`
-      });
-    }
-
-    if (magicBuffer.toString('utf-8') !== '%PDF-') {
-      return res.status(400).json({
-        success: false,
-        code: 'INVALID_PDF_SIGNATURE',
-        error: 'Invalid PDF signature. The uploaded file does not begin with the %PDF- magic bytes.'
-      });
-    }
-
-    // 5. Read complete file buffer
+    // Read complete file buffer
     const fileBuffer = await fs.promises.readFile(file.path);
 
-    // 6. Derive student identity exclusively from verified Firebase ID token
+    // Derive student identity exclusively from verified Firebase ID token
     const studentUid = req.userId;
     const studentEmail = req.userEmail;
 
@@ -648,8 +563,8 @@ export async function handleUploadSubmission(req, res) {
       studentEmail,
       assignmentId: assignmentId.trim(),
       fileBuffer,
-      originalFileName: file.originalname,
-      fileSize: file.size,
+      originalFileName: validated.originalFileName,
+      fileSize: validated.fileSize,
       idempotencyKey
     });
 
@@ -676,13 +591,7 @@ export async function handleUploadSubmission(req, res) {
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path
-    if (file && file.path && fs.existsSync(file.path)) {
-      try {
-        fs.unlinkSync(file.path);
-      } catch (cleanupErr) {
-        console.warn('[StorageRoutes] Failed to clean up temp submission file:', file.path, cleanupErr.message);
-      }
-    }
+    cleanupTempFiles(file);
   }
 }
 
@@ -809,9 +718,10 @@ export async function handleDownloadAssignmentFile(req, res) {
 
     res.setHeader('Content-Type', mimeType || 'application/pdf');
     res.setHeader('Content-Length', fileBuffer.length);
+    const safeDownloadName = sanitizeHeaderFilename(fileName, 'assignment.pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
     );
     res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
 
@@ -896,9 +806,10 @@ export async function handleDownloadSubmissionFile(req, res) {
 
     res.setHeader('Content-Type', mimeType || 'application/pdf');
     res.setHeader('Content-Length', fileBuffer.length);
+    const safeDownloadName = sanitizeHeaderFilename(fileName, 'assignment.pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
     );
     res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
 
@@ -968,16 +879,16 @@ assignmentRouter.get('/:assignmentId/submissions/:submissionId/file', verifyFire
 assignmentRouter.get('/:assignmentId/submissions/:submissionId/download', verifyFirebaseToken, handleDownloadSubmissionFile);
 assignmentRouter.get('/:assignmentId/file', verifyFirebaseToken, handleDownloadAssignmentFile);
 assignmentRouter.get('/:assignmentId/download', verifyFirebaseToken, handleDownloadAssignmentFile);
-assignmentRouter.post('/upload', verifyFirebaseToken, handleAssignmentFileUpload, handleUploadAssignment);
-assignmentRouter.post('/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, handleUploadAssignment);
-assignmentRouter.post('/google/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, handleUploadAssignment);
+assignmentRouter.post('/upload', verifyFirebaseToken, handleAssignmentFileUpload, assertNoIdentitySpoofing, handleUploadAssignment);
+assignmentRouter.post('/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, assertNoIdentitySpoofing, handleUploadAssignment);
+assignmentRouter.post('/google/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, assertNoIdentitySpoofing, handleUploadAssignment);
 
 // -----------------------------------------------------------------------------
 // Student Submission Routes (mounted at /api/submissions)
 // -----------------------------------------------------------------------------
-submissionRouter.post('/upload', verifyFirebaseToken, handleSubmissionFileUpload, handleUploadSubmission);
-submissionRouter.post('/upload-submission', verifyFirebaseToken, handleSubmissionFileUpload, handleUploadSubmission);
-submissionRouter.post('/submissions/upload', verifyFirebaseToken, handleSubmissionFileUpload, handleUploadSubmission);
+submissionRouter.post('/upload', verifyFirebaseToken, handleSubmissionFileUpload, assertNoIdentitySpoofing, handleUploadSubmission);
+submissionRouter.post('/upload-submission', verifyFirebaseToken, handleSubmissionFileUpload, assertNoIdentitySpoofing, handleUploadSubmission);
+submissionRouter.post('/submissions/upload', verifyFirebaseToken, handleSubmissionFileUpload, assertNoIdentitySpoofing, handleUploadSubmission);
 submissionRouter.get('/my-submissions', verifyFirebaseToken, handleGetStudentSubmissions);
 submissionRouter.get('/submissions/my-submissions', verifyFirebaseToken, handleGetStudentSubmissions);
 submissionRouter.get('/', verifyFirebaseToken, handleGetStudentSubmissions);
@@ -997,8 +908,8 @@ storageRouter.get('/submissions/:submissionId/file', verifyFirebaseToken, handle
 storageRouter.get('/submissions/:submissionId/download', verifyFirebaseToken, handleDownloadSubmissionFile);
 storageRouter.get('/students', verifyFirebaseToken, handleGetSectionStudents);
 storageRouter.get('/students/section', verifyFirebaseToken, handleGetSectionStudents);
-storageRouter.post('/google/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, handleUploadAssignment);
-storageRouter.post('/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, handleUploadAssignment);
+storageRouter.post('/google/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, assertNoIdentitySpoofing, handleUploadAssignment);
+storageRouter.post('/upload-assignment', verifyFirebaseToken, handleAssignmentFileUpload, assertNoIdentitySpoofing, handleUploadAssignment);
 storageRouter.use('/assignments', assignmentRouter);
 storageRouter.use('/submissions', submissionRouter);
 storageRouter.use('/students', studentRouter);

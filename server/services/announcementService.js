@@ -11,6 +11,16 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
+import {
+  validateAnnouncementAttachmentUrl,
+  sanitizeFileName,
+  MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES,
+  MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES
+} from '../utils/fileValidation.js';
+
+const ALLOWED_ANNOUNCEMENT_CATEGORIES = new Set([
+  'general', 'academic', 'routine', 'exam', 'event', 'administrative', 'notice'
+]);
 
 export {
   CANONICAL_DEPARTMENT_MAP,
@@ -484,7 +494,9 @@ export class AnnouncementService {
       throw err;
     }
 
-    // Attachment validation
+    // Strict transitional attachment validation (ADR-4):
+    // HTTPS external URLs only, blocked dangerous schemes, inline data URIs restricted
+    // to PNG/JPEG/WebP/PDF base64 <= 500 KB decoded with magic-byte check, plus aggregate cap.
     let sanitizedAttachments = [];
     if (attachments !== undefined && attachments !== null) {
       if (!Array.isArray(attachments)) {
@@ -499,6 +511,7 @@ export class AnnouncementService {
         err.code = 'TOO_MANY_ATTACHMENTS';
         throw err;
       }
+      let totalInlineDecodedBytes = 0;
       for (const att of attachments) {
         if (!att || typeof att !== 'object') {
           const err = new Error('Each attachment must be an object.');
@@ -506,26 +519,47 @@ export class AnnouncementService {
           err.code = 'INVALID_ATTACHMENT';
           throw err;
         }
-        const name = typeof att.name === 'string' ? att.name.trim().slice(0, 255) : 'attachment';
-        const type = typeof att.type === 'string' ? att.type.trim().toLowerCase() : 'application/octet-stream';
+        const name = sanitizeFileName(typeof att.name === 'string' ? att.name.trim().slice(0, 255) : 'attachment', 'attachment');
+        const declaredType = typeof att.type === 'string' ? att.type.trim().toLowerCase() : 'application/octet-stream';
         const size = Number.isFinite(att.size) && att.size >= 0 ? Math.floor(att.size) : 0;
-        const url = typeof att.url === 'string' ? att.url.trim() : typeof att.dataUrl === 'string' ? att.dataUrl.trim() : '';
+        const rawUrl = typeof att.url === 'string' ? att.url.trim() : typeof att.dataUrl === 'string' ? att.dataUrl.trim() : '';
 
-        if (size > 10 * 1024 * 1024) {
+        if (size > MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES) {
           const err = new Error(`Attachment '${name}' exceeds maximum allowed size of 10MB.`);
           err.statusCode = 400;
           err.code = 'ATTACHMENT_TOO_LARGE';
           throw err;
         }
 
+        const validated = validateAnnouncementAttachmentUrl(rawUrl, declaredType);
+        if (validated.isInline) {
+          totalInlineDecodedBytes += validated.decodedBytes;
+          if (totalInlineDecodedBytes > MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES) {
+            const err = new Error('Total inline attachment payload exceeds maximum allowed limit (700 KB decoded).');
+            err.statusCode = 400;
+            err.code = 'ATTACHMENT_PAYLOAD_TOO_LARGE';
+            throw err;
+          }
+        }
+
         sanitizedAttachments.push({
           id: String(att.id || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).trim(),
           name,
           size,
-          type,
-          url
+          type: validated.isInline ? validated.type : declaredType,
+          url: validated.url
         });
       }
+    }
+
+    const normalizedCategory = typeof category === 'string' && category.trim()
+      ? category.trim().toLowerCase()
+      : 'general';
+    if (!ALLOWED_ANNOUNCEMENT_CATEGORIES.has(normalizedCategory)) {
+      const err = new Error(`Invalid announcement category '${category}'.`);
+      err.statusCode = 400;
+      err.code = 'INVALID_CATEGORY';
+      throw err;
     }
 
     if (!content || typeof content !== 'string' || !content.trim()) {
@@ -744,7 +778,7 @@ export class AnnouncementService {
       authorRole: role,
       authorEmail: profile.email || '',
       priority: priority === 'urgent' ? 'urgent' : 'normal',
-      category: typeof category === 'string' && category.trim() ? category.trim().toLowerCase() : 'general',
+      category: normalizedCategory,
       attachments: sanitizedAttachments,
       createdAt: nowIso,
       updatedAt: nowIso

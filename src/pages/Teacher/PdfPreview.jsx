@@ -379,7 +379,14 @@ export default function PdfPreview({ url, name, onError }) {
           {name || 'PDF Document'}
         </div>
         <div className="text-[12px] text-[#7A7873] mb-4">Preview unavailable</div>
-        {url && (
+        {url && typeof url === 'string' && (() => {
+          let cleaned = '';
+          for (let i = 0; i < url.length; i++) {
+            const code = url.charCodeAt(i);
+            if (code >= 0x20 && code !== 0x7f) cleaned += url[i];
+          }
+          return /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)|blob:|\/(?!\/)|data:application\/pdf;base64,)/i.test(cleaned.trim());
+        })() && (
           <a
             href={url}
             download={name || 'document.pdf'}
