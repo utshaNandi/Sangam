@@ -234,7 +234,7 @@ export async function validatePdfFile(file, { maxSizeBytes = 15 * 1024 * 1024, l
   const ext = path.extname(safeName).toLowerCase();
 
   if (BLOCKED_DANGEROUS_EXTENSIONS.has(ext)) {
-    throw createValidationError(400, 'INVALID_FILE_EXTENSION', `File type '${ext}' is strictly prohibited.`);
+    throw createValidationError(400, 'INVALID_FILE_TYPE', `File type '${ext}' is strictly prohibited.`);
   }
 
   const mime = String(file.mimetype || '').toLowerCase().trim();

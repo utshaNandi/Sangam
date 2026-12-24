@@ -151,9 +151,9 @@ export async function uploadAssignmentPdf({
     throw err;
   }
 
-  const MAX_SIZE = 15 * 1024 * 1024; // 15MB (matches backend default)
+  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
   if (file.size > MAX_SIZE) {
-    const err = new Error('The selected PDF file exceeds the 15MB limit.');
+    const err = new Error('The selected PDF file exceeds the 10MB limit.');
     err.code = 'LIMIT_FILE_SIZE';
     throw err;
   }
@@ -272,9 +272,9 @@ export async function submitStudentAssignment({
     throw err;
   }
 
-  const MAX_SIZE = 15 * 1024 * 1024; // 15MB (matches backend default)
+  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
   if (file.size > MAX_SIZE) {
-    const err = new Error('The selected PDF file exceeds the 15MB limit.');
+    const err = new Error('The selected PDF file exceeds the 10MB limit.');
     err.code = 'LIMIT_FILE_SIZE';
     throw err;
   }
