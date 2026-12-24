@@ -1,9 +1,9 @@
 # Project Sangam — Dependency Security Remediation Plan (Batch 1.5)
 
-**Status:** PLANNING ONLY — Do NOT execute until Batch 1 is reviewed and Batch 1.5 is explicitly approved  
+**Status:** **COMPLETED in Batch 1.5 (`d0dcaa6`) — 0 remaining vulnerabilities (`npm audit` and `npm audit --omit=dev`)**  
 **Date:** 2026-12-24  
 **Source:** Live `npm audit --omit=dev --json` and `npm ls --omit=dev` against `package-lock.json` after Batch 1 (`helmet` + `express-rate-limit` added; **0** new vulnerabilities introduced)  
-**Totals (Production Dependencies Only):** **17 vulnerabilities** (`2 critical`, `8 high`, `7 moderate`, `0 low`)
+**Totals (Before → After Batch 1.5):** **17 prod / 23 total vulnerabilities → 0 prod / 0 total** (see [BATCH_1_5_IMPLEMENTATION_REPORT.md](BATCH_1_5_IMPLEMENTATION_REPORT.md))
 
 > **Golden Rule:** Do **NOT** run `npm audit fix --force`. Every remediation below must be applied deliberately, pinned cleanly where needed, and verified with the full test suite + Firestore Emulator + Vite build.
 
