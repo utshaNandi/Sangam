@@ -2,6 +2,15 @@ import crypto from 'node:crypto';
 import { OAuth2Client } from 'google-auth-library';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
 import { encrypt, decrypt } from './encryptionService.js';
+import {
+  CANONICAL_DEPARTMENT_MAP,
+  normalizeInstitution,
+  isSameInstitution,
+  assertSameInstitution,
+  isMatchingDepartment,
+  isMatchingYear,
+  isMatchingSection
+} from '../utils/academicMatchers.js';
 
 // Scopes required for Sangam Google Drive coursework management
 export const GOOGLE_OAUTH_SCOPES = [
@@ -1406,9 +1415,9 @@ export class GoogleDriveService {
       const snap = await db.collection('teacher_allocations').doc(legacyId).get();
       if (snap.exists) {
         const data = snap.data();
-        if (data && data.authorized === true) {
+        if (data && data.authorized === true && data.status !== 'revoked' && data.status !== 'inactive') {
           const deptMatches = !data.department || isMatchingDepartment(data.department, department);
-          const instMatches = !institution || !data.institution || data.institution === institution;
+          const instMatches = isSameInstitution(institution, data.institution);
           if (deptMatches && instMatches) {
             return { authorized: true, allocation: data, allocationId: legacyId };
           }
@@ -1430,11 +1439,11 @@ export class GoogleDriveService {
         const docs = qSnap.docs || [];
         for (const docSnap of docs) {
           const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-          if (data && data.authorized === true) {
-            const yMatch = data.year === year;
+          if (data && data.authorized === true && data.status !== 'revoked' && data.status !== 'inactive') {
+            const yMatch = isMatchingYear(data.year, year);
             const sMatch = isMatchingSection(data.section, section);
             const dMatch = !data.department || isMatchingDepartment(data.department, department);
-            const iMatch = !institution || !data.institution || data.institution === institution;
+            const iMatch = isSameInstitution(institution, data.institution);
             if (yMatch && sMatch && dMatch && iMatch) {
               return { authorized: true, allocation: data, allocationId: docSnap.id };
             }
@@ -1612,7 +1621,13 @@ export class GoogleDriveService {
       throw err;
     }
 
-    const institution = userData.institution || '';
+    const institution = normalizeInstitution(userData.institution);
+    if (!institution) {
+      const err = new Error('Forbidden: Teacher profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
 
     // 2. Validate Required Assignment Fields
     const title = (assignmentData.title || '').trim();
@@ -1924,13 +1939,12 @@ export class GoogleDriveService {
       throw err;
     }
 
-    // 3. Academic Scope & Eligibility Verification
-    if (studentData.institution && assignment.institution && studentData.institution !== assignment.institution) {
-      const err = new Error(`Forbidden: Student institution '${studentData.institution}' does not match assignment institution '${assignment.institution}'.`);
-      err.statusCode = 403;
-      err.code = 'FORBIDDEN_SCOPE';
-      throw err;
-    }
+    // 3. Academic Scope & Eligibility Verification (fail-closed institution isolation)
+    assertSameInstitution(
+      studentData.institution,
+      assignment.institution,
+      `Forbidden: Student institution '${studentData.institution}' does not match assignment institution '${assignment.institution}'.`
+    );
 
     if (studentData.department && assignment.department && !isMatchingDepartment(studentData.department, assignment.department)) {
       const err = new Error(`Forbidden: Student department '${studentData.department}' does not match assignment department '${assignment.department}'.`);
@@ -1939,7 +1953,7 @@ export class GoogleDriveService {
       throw err;
     }
 
-    if (studentData.year && assignment.year && studentData.year !== assignment.year) {
+    if (studentData.year && assignment.year && !isMatchingYear(studentData.year, assignment.year)) {
       const err = new Error(`Forbidden: Student year '${studentData.year}' does not match assignment year '${assignment.year}'.`);
       err.statusCode = 403;
       err.code = 'FORBIDDEN_SCOPE';
@@ -2366,8 +2380,8 @@ export class GoogleDriveService {
   isStudentAuthorizedForAssignment(studentData, assignment) {
     if (!studentData || !assignment) return false;
 
-    // 1. Institution matching (if configured on both)
-    if (studentData.institution && assignment.institution && studentData.institution !== assignment.institution) {
+    // 1. Institution matching (fail-closed: both must exist and match)
+    if (!isSameInstitution(studentData.institution, assignment.institution)) {
       return false;
     }
 
@@ -2378,8 +2392,8 @@ export class GoogleDriveService {
       }
     }
 
-    // 3. Academic year matching
-    if (studentData.year && assignment.year && studentData.year !== assignment.year) {
+    // 3. Academic year matching (canonical)
+    if (studentData.year && assignment.year && !isMatchingYear(studentData.year, assignment.year)) {
       return false;
     }
 
@@ -2462,10 +2476,13 @@ export class GoogleDriveService {
         }));
     }
 
-    // Director / Admin view: return assignments for the institution
+    // Director / Admin view: return assignments strictly within the Director's institution
     if (role === 'director' || role === 'admin') {
+      if (!normalizeInstitution(userData.institution)) {
+        return [];
+      }
       return rawAssignments
-        .filter((asg) => !userData.institution || !asg.institution || asg.institution === userData.institution)
+        .filter((asg) => isSameInstitution(userData.institution, asg.institution))
         .map((asg) => ({
           id: asg.id,
           title: asg.title,
@@ -2597,12 +2614,7 @@ export class GoogleDriveService {
       const role = (userData.role || '').toLowerCase();
 
       if (role === 'director' || role === 'admin') {
-        if (userData.institution && assignment.institution && userData.institution !== assignment.institution) {
-          const err = new Error('Forbidden: Institution mismatch.');
-          err.statusCode = 403;
-          err.code = 'FORBIDDEN_SCOPE';
-          throw err;
-        }
+        assertSameInstitution(userData.institution, assignment.institution, 'Forbidden: Institution mismatch.');
       } else if (role === 'student') {
         if (userData.status && userData.status !== 'active') {
           const err = new Error('Forbidden: Student account is not active.');
@@ -2662,29 +2674,32 @@ export class GoogleDriveService {
     }
     const role = (teacherUserData.role || '').toLowerCase();
     if (role === 'director' || role === 'admin') {
-      if (teacherUserData.institution && assignment.institution && teacherUserData.institution !== assignment.institution) {
-        return false;
-      }
-      return true;
+      return isSameInstitution(teacherUserData.institution, assignment.institution);
     }
     if (role === 'faculty' || role === 'teacher') {
+      // Fail-closed: institution must match when checking class-scoped access
+      if (!isSameInstitution(teacherUserData.institution, assignment.institution)) {
+        return false;
+      }
       const userAllocations = Array.isArray(allocations) && allocations.length > 0
         ? allocations
         : (Array.isArray(teacherUserData.allocations) ? teacherUserData.allocations : []);
 
+      // Strict fail-closed: zero active allocations MUST return false (no department-wide fallback!)
+      if (userAllocations.length === 0) {
+        return false;
+      }
+
       const allocMatch = userAllocations.some(alloc => {
-        if (alloc.authorized === false) return false;
+        if (!alloc || alloc.authorized !== true) return false;
+        if (alloc.status === 'revoked' || alloc.status === 'inactive') return false;
+        if (!isSameInstitution(alloc.institution, teacherUserData.institution)) return false;
         const deptOk = !alloc.department || !assignment.department || isMatchingDepartment(alloc.department, assignment.department);
-        const yrOk = !alloc.year || !assignment.year || String(alloc.year).trim().toLowerCase() === String(assignment.year).trim().toLowerCase();
+        const yrOk = !alloc.year || !assignment.year || isMatchingYear(alloc.year, assignment.year);
         const secOk = !alloc.section || !assignment.section || isMatchingSection(alloc.section, assignment.section);
         return deptOk && yrOk && secOk;
       });
-      if (allocMatch) return true;
-
-      // If no allocations configured, fall back to matching department if specified
-      if (userAllocations.length === 0 && teacherUserData.department && assignment.department) {
-        return isMatchingDepartment(teacherUserData.department, assignment.department);
-      }
+      return allocMatch;
     }
     return false;
   }
@@ -2952,12 +2967,7 @@ export class GoogleDriveService {
         throw err;
       }
     } else if (role === 'director' || role === 'admin') {
-      if (userData.institution && submission.institution && userData.institution !== submission.institution) {
-        const err = new Error('Forbidden: Institution mismatch.');
-        err.statusCode = 403;
-        err.code = 'FORBIDDEN_SCOPE';
-        throw err;
-      }
+      assertSameInstitution(userData.institution, submission.institution, 'Forbidden: Institution mismatch.');
     } else {
       const err = new Error('Forbidden: You do not have permission to access this submission file.');
       err.statusCode = 403;
@@ -3031,6 +3041,22 @@ export class GoogleDriveService {
       throw err;
     }
 
+    // Derive tenant institution STRICTLY from authenticated user profile (never client-supplied)
+    const trustedInstitution = normalizeInstitution(userData.institution);
+    if (!trustedInstitution) {
+      const err = new Error('Forbidden: Authenticated user profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
+
+    if (institution && !isSameInstitution(trustedInstitution, institution)) {
+      const err = new Error('Forbidden: Institution mismatch.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_INSTITUTION';
+      throw err;
+    }
+
     // Authorization check for faculty
     if (role === 'faculty' || role === 'teacher') {
       let allocations = [];
@@ -3050,7 +3076,7 @@ export class GoogleDriveService {
         department,
         year,
         section,
-        institution
+        institution: trustedInstitution
       }, allocations);
 
       if (!isAuthorized) {
@@ -3059,13 +3085,11 @@ export class GoogleDriveService {
         err.code = 'FORBIDDEN_SCOPE';
         throw err;
       }
-    } else if (role === 'director' || role === 'admin') {
-      if (institution && userData.institution && institution !== userData.institution) {
-        const err = new Error('Forbidden: Institution mismatch.');
-        err.statusCode = 403;
-        err.code = 'FORBIDDEN_SCOPE';
-        throw err;
-      }
+    } else if (role !== 'director' && role !== 'admin') {
+      const err = new Error('Forbidden: Insufficient role to access section rosters.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
     }
 
     // Query active students
@@ -3093,14 +3117,14 @@ export class GoogleDriveService {
         if (studentRole !== 'student') return;
         if (d.status && d.status !== 'active') return;
 
-        // Institution filter if provided
-        if (institution && d.institution && d.institution !== institution) return;
+        // Strict fail-closed institution filter using trusted institution
+        if (!isSameInstitution(d.institution, trustedInstitution)) return;
 
         // Department filter
         if (department && d.department && !isMatchingDepartment(d.department, department)) return;
 
         // Year filter
-        if (year && d.year && String(d.year).trim().toLowerCase() !== String(year).trim().toLowerCase()) return;
+        if (year && d.year && !isMatchingYear(d.year, year)) return;
 
         // Section filter
         if (section && d.section && !isMatchingSection(d.section, section)) return;
@@ -3166,55 +3190,13 @@ export function isAssignmentPastDue(dueDate, referenceTime = Date.now()) {
   return referenceTime > dueTimestamp;
 }
 
-// Canonical department aliases mapping matching firestore.rules and attendanceService.js
-export const CANONICAL_DEPARTMENT_MAP = {
-  'CSE AI': 'Computer Science',
-  'CSE': 'Computer Science',
-  'Computer Science': 'Computer Science',
-  'IT': 'Information Technology',
-  'Information Technology': 'Information Technology',
-  'ECE': 'Electronics & Communication',
-  'Electronics & Communication': 'Electronics & Communication',
-  'EE': 'Electrical Engineering',
-  'Electrical Engineering': 'Electrical Engineering',
-  'ME': 'Mechanical Engineering',
-  'Mechanical Engineering': 'Mechanical Engineering',
-  'CE': 'Civil Engineering',
-  'Civil Engineering': 'Civil Engineering',
-  'BT': 'Biotechnology',
-  'Biotechnology': 'Biotechnology',
-  'Management': 'Management'
+// Re-export centralized canonical matchers from server/utils/academicMatchers.js
+// (single source of truth; strict non-substring section matching and fail-closed institution checks).
+export {
+  CANONICAL_DEPARTMENT_MAP,
+  isMatchingDepartment,
+  isMatchingSection
 };
-
-/**
- * Checks if two department names match directly or via canonical department aliases.
- */
-export function isMatchingDepartment(d1, d2) {
-  if (!d1 || !d2) return false;
-  if (d1 === d2) return true;
-  const c1 = CANONICAL_DEPARTMENT_MAP[d1] || d1;
-  const c2 = CANONICAL_DEPARTMENT_MAP[d2] || d2;
-  return c1 === c2;
-}
-
-/**
- * Checks if two section strings match directly or via standard aliases (e.g. 'Sec A' vs 'Section A').
- */
-export function isMatchingSection(s1, s2) {
-  if (!s1 || !s2) return false;
-  if (s1 === s2) return true;
-  const n1 = String(s1).toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const n2 = String(s2).toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (n1 === n2) return true;
-
-  // Extract letter or number suffix e.g. A, B, C, D from Sec A, Section A, CSE-A
-  const clean1 = n1.replace(/^(SECTION|SEC|CSE)/, '');
-  const clean2 = n2.replace(/^(SECTION|SEC|CSE)/, '');
-  if (clean1 && clean2 && clean1 === clean2) {
-    return true;
-  }
-  return n1.endsWith(n2) || n2.endsWith(n1);
-}
 
 export const googleDriveService = new GoogleDriveService();
 

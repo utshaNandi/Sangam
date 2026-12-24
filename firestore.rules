@@ -151,11 +151,17 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    // Check whether student belongs to the given class
+    // Check whether student belongs to the given class (fail-closed institution isolation)
+    function hasValidInstitution(data) {
+      return ('institution' in data) && data.institution is string && data.institution.size() > 0;
+    }
+
     function isStudentAuthorizedForClass(institution, department, year, section) {
       let student = getStudentData();
       return isAuthorizedStudent() &&
-             (!('institution' in student) || student.institution == institution) &&
+             hasValidInstitution(student) &&
+             institution is string && institution.size() > 0 &&
+             student.institution == institution &&
              isMatchingDepartment(student.department, department) &&
              (!('year' in student) || student.year == year) &&
              (!('section' in student) || isMatchingSection(student.section, section));
@@ -245,7 +251,9 @@ service cloud.firestore {
              get(studentPath).data.role == 'student' &&
              get(studentPath).data.status == 'active' &&
              isMatchingDepartment(get(studentPath).data.department, department) &&
-             (!('institution' in getFacultyData()) || get(studentPath).data.institution == getFacultyData().institution) &&
+             hasValidInstitution(getFacultyData()) &&
+             hasValidInstitution(get(studentPath).data) &&
+             get(studentPath).data.institution == getFacultyData().institution &&
              (!('year' in get(studentPath).data) || get(studentPath).data.year == year) &&
              (!('section' in get(studentPath).data) || isMatchingSection(get(studentPath).data.section, section));
     }
@@ -390,14 +398,14 @@ service cloud.firestore {
     // Collection: users
     // ===============================================================
     match /users/{userId} {
-      // Users can only read their own profile; authorized Directors can read student and faculty profiles; authorized Faculty can read active students in their department
+      // Users can only read their own profile; authorized Directors can read student and faculty profiles strictly within their institution; authorized Faculty can read active students in their department & institution
       allow get: if isOwner(userId) ||
-                    (isAuthorizedDirector() && resource.data.role in ['student', 'faculty'] && (!('institution' in getDirectorData()) || !('institution' in resource.data) || resource.data.institution == getDirectorData().institution)) ||
-                    (isAuthorizedFaculty() && resource.data.role == 'student' && resource.data.status == 'active' && resource.data.department == getFacultyData().department && (!('institution' in getFacultyData()) || !('institution' in resource.data) || resource.data.institution == getFacultyData().institution));
+                    (isAuthorizedDirector() && resource.data.role in ['student', 'faculty'] && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
+                    (isAuthorizedFaculty() && resource.data.role == 'student' && resource.data.status == 'active' && resource.data.department == getFacultyData().department && hasValidInstitution(getFacultyData()) && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
-      // Authorized Directors can list students; Authorized Faculty can list active students within their department
-      allow list: if isAuthorizedDirector() ||
-                     (isAuthorizedFaculty() && resource.data.role == 'student' && resource.data.status == 'active' && resource.data.department == getFacultyData().department);
+      // Authorized Directors can list students/faculty strictly within their institution; Authorized Faculty can list active students within their department & institution
+      allow list: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
+                     (isAuthorizedFaculty() && resource.data.role == 'student' && resource.data.status == 'active' && resource.data.department == getFacultyData().department && hasValidInstitution(getFacultyData()) && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
       // Account profile creation
       allow create: if isOwner(userId) &&
@@ -429,11 +437,11 @@ service cloud.firestore {
     match /teacher_allocations/{allocId} {
       // Directors can read only allocations within their authorized institution (handles non-existent doc safely)
       // Faculty can read only their own assigned allocations within their authorized institution
-      allow get: if (isAuthorizedDirector() && (resource == null || !('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution)) ||
-                    (isAuthorizedFaculty() && resource != null && resource.data.teacherUid == request.auth.uid && (!('institution' in getFacultyData()) || resource.data.institution == getFacultyData().institution));
+      allow get: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution))) ||
+                    (isAuthorizedFaculty() && hasValidInstitution(getFacultyData()) && resource != null && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
-      allow list: if (isAuthorizedDirector() && (!('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution)) ||
-                     (isAuthorizedFaculty() && resource.data.teacherUid == request.auth.uid && (!('institution' in getFacultyData()) || resource.data.institution == getFacultyData().institution));
+      allow list: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
+                     (isAuthorizedFaculty() && hasValidInstitution(getFacultyData()) && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
       // Only authorized Director can manage teacher allocations within their institution
       allow create: if isAuthorizedDirector() &&
@@ -447,7 +455,8 @@ service cloud.firestore {
                        request.resource.data.year is string && request.resource.data.year.size() > 0 &&
                        request.resource.data.section is string && request.resource.data.section.size() > 0 &&
                        request.resource.data.authorized is bool &&
-                       (!('institution' in getDirectorData()) || request.resource.data.institution == getDirectorData().institution);
+                       hasValidInstitution(getDirectorData()) &&
+                       request.resource.data.institution == getDirectorData().institution;
 
       allow update: if isAuthorizedDirector() &&
                        (allocId == request.resource.data.teacherUid + '_' + request.resource.data.department + '_' + request.resource.data.year + '_' + request.resource.data.section ||
@@ -459,10 +468,14 @@ service cloud.firestore {
                        request.resource.data.year == resource.data.year &&
                        request.resource.data.section == resource.data.section &&
                        (!('department' in resource.data) || request.resource.data.department == resource.data.department) &&
-                       (!('institution' in getDirectorData()) || (resource.data.institution == getDirectorData().institution && request.resource.data.institution == getDirectorData().institution));
+                       hasValidInstitution(getDirectorData()) &&
+                       hasValidInstitution(resource.data) &&
+                       resource.data.institution == getDirectorData().institution &&
+                       request.resource.data.institution == getDirectorData().institution;
 
       allow delete: if isAuthorizedDirector() &&
-                       (resource == null || !('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution);
+                       hasValidInstitution(getDirectorData()) &&
+                       (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution));
     }
 
     // ===============================================================
@@ -472,14 +485,18 @@ service cloud.firestore {
       // Students can read ONLY their own attendance records
       allow get: if (isAuthenticated() && resource != null && resource.data.studentUid == request.auth.uid) ||
                     (isAuthorizedFaculty() && (resource == null || (resource.data.institution == getFacultyData().institution && (isFacultyAuthorizedForClass(request.auth.uid, resource.data.institution, resource.data.department, resource.data.year, resource.data.section) || isMatchingDepartment(resource.data.department, getFacultyData().department))))) ||
-                    (isAuthorizedDirector() && (resource == null || (!('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution)));
+                    (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution)));
 
       allow list: if (isAuthenticated() && resource.data.studentUid == request.auth.uid) ||
                      (isAuthorizedFaculty() &&
+                      hasValidInstitution(getFacultyData()) &&
+                      hasValidInstitution(resource.data) &&
                       resource.data.institution == getFacultyData().institution &&
                       (isMatchingDepartment(resource.data.department, getFacultyData().department) || resource.data.markedBy == request.auth.uid)) ||
                      (isAuthorizedDirector() &&
-                      (!('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution));
+                      hasValidInstitution(getDirectorData()) &&
+                      hasValidInstitution(resource.data) &&
+                      resource.data.institution == getDirectorData().institution);
 
       // Create: Authorized Faculty can create records for allocated class and in-scope active students
       allow create: if isAuthorizedFaculty() &&
@@ -510,13 +527,18 @@ service cloud.firestore {
       allow get: if (isAuthorizedFaculty() &&
                      (resource == null || (resource.data.institution == getFacultyData().institution && (isFacultyAuthorizedForClass(request.auth.uid, resource.data.institution, resource.data.department, resource.data.year, resource.data.section) || isMatchingDepartment(resource.data.department, getFacultyData().department))))) ||
                     (isAuthorizedDirector() &&
-                     (resource == null || (!('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution)));
+                     hasValidInstitution(getDirectorData()) &&
+                     (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution)));
 
       allow list: if (isAuthorizedFaculty() &&
+                      hasValidInstitution(getFacultyData()) &&
+                      hasValidInstitution(resource.data) &&
                       resource.data.institution == getFacultyData().institution &&
                       (isMatchingDepartment(resource.data.department, getFacultyData().department) || resource.data.markedBy == request.auth.uid)) ||
                      (isAuthorizedDirector() &&
-                      (!('institution' in getDirectorData()) || resource.data.institution == getDirectorData().institution));
+                      hasValidInstitution(getDirectorData()) &&
+                      hasValidInstitution(resource.data) &&
+                      resource.data.institution == getDirectorData().institution);
 
       allow create: if isAuthorizedFaculty() &&
                        isValidAttendanceSessionSchema(request.resource.data) &&
@@ -544,25 +566,30 @@ service cloud.firestore {
       // Directors can read timetables within their authorized institution
       allow get: if (resource != null && isStudentAuthorizedForClass(resource.data.institution, resource.data.department, resource.data.year, resource.data.section)) ||
                     (resource != null && isAuthorizedFaculty() && isFacultyAuthorizedForClass(request.auth.uid, resource.data.institution, resource.data.department, resource.data.year, resource.data.section)) ||
-                    (isAuthorizedDirector() && (resource == null || !('institution' in getDirectorData()) || !('institution' in resource.data) || resource.data.institution == getDirectorData().institution));
+                    (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution)));
 
       allow list: if (isStudentAuthorizedForClass(resource.data.institution, resource.data.department, resource.data.year, resource.data.section)) ||
                      (isAuthorizedFaculty() && isFacultyAuthorizedForClass(request.auth.uid, resource.data.institution, resource.data.department, resource.data.year, resource.data.section)) ||
-                     (isAuthorizedDirector() && (!('institution' in getDirectorData()) || !('institution' in resource.data) || resource.data.institution == getDirectorData().institution));
+                     (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution);
 
-      // Only authorized Director can manage timetable slots within their institution
+      // Only authorized Director with a valid institution can manage timetable slots within their institution
       allow create: if isAuthorizedDirector() &&
                        isValidTimetableSlotSchema(request.resource.data) &&
                        slotId == request.resource.data.institution + '_' + request.resource.data.department + '_' + request.resource.data.year + '_' + request.resource.data.section + '_' + request.resource.data.day + '_P' + string(request.resource.data.period) &&
-                       (!('institution' in getDirectorData()) || request.resource.data.institution == getDirectorData().institution);
+                       hasValidInstitution(getDirectorData()) &&
+                       request.resource.data.institution == getDirectorData().institution;
 
       allow update: if isAuthorizedDirector() &&
                        isValidTimetableSlotSchema(request.resource.data) &&
                        areImmutableFieldsUnchanged(['institution', 'department', 'year', 'section', 'day', 'period']) &&
-                       (!('institution' in getDirectorData()) || ((!('institution' in resource.data) || resource.data.institution == getDirectorData().institution) && request.resource.data.institution == getDirectorData().institution));
+                       hasValidInstitution(getDirectorData()) &&
+                       hasValidInstitution(resource.data) &&
+                       resource.data.institution == getDirectorData().institution &&
+                       request.resource.data.institution == getDirectorData().institution;
 
       allow delete: if isAuthorizedDirector() &&
-                       (resource == null || !('institution' in getDirectorData()) || !('institution' in resource.data) || resource.data.institution == getDirectorData().institution);
+                       hasValidInstitution(getDirectorData()) &&
+                       (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution));
     }
 
     // ===============================================================
@@ -623,5 +650,18 @@ service cloud.firestore {
     match /announcements/{announcementId} {
       allow read, write: if false;
     }
+
+    // ===============================================================
+    // Server-Only Collections (Explicit Client Lockdown)
+    // ===============================================================
+    // Strictly accessible only via the trusted Express backend (Firebase Admin SDK).
+    match /oauth_states/{stateId} { allow read, write: if false; }
+    match /assignments/{assignmentId} { allow read, write: if false; }
+    match /submissions/{submissionId} { allow read, write: if false; }
+    match /upload_idempotency/{keyId} { allow read, write: if false; }
+    match /submission_idempotency/{keyId} { allow read, write: if false; }
+    match /subjects/{subjectId} { allow read, write: if false; }
+    match /teacher_subject_assignments/{assignmentId} { allow read, write: if false; }
+    match /faculty_subject_folders/{folderId} { allow read, write: if false; }
   }
 }

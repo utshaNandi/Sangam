@@ -103,14 +103,23 @@ export default function DirectorTimetableView({ userProfile }) {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [slotToDelete, setSlotToDelete] = useState(null);
 
-  const institution = (userProfile?.institution || '').trim() || 'UEMK';
+  const institution = (userProfile?.institution || '').trim();
   const directorUid = auth?.currentUser?.uid || userProfile?.uid || userProfile?.id || '';
 
-  // 1. Fetch Faculty and Allocations for the Institution
+  // 1. Fetch Faculty and Allocations for the Institution (fail-closed if missing)
   const loadFacultyAndAllocations = useCallback(async () => {
+    if (!institution) {
+      setAllFaculty([]);
+      setAllocations([]);
+      return;
+    }
     try {
-      // Query faculty members
-      const facultyQ = query(collection(db, 'users'), where('role', '==', 'faculty'));
+      // Query faculty members strictly within Director's institution
+      const facultyQ = query(
+        collection(db, 'users'),
+        where('role', '==', 'faculty'),
+        where('institution', '==', institution)
+      );
       const facultySnap = await getDocs(facultyQ);
       const deduplicated = deduplicateFacultyRecords(facultySnap.docs);
       setAllFaculty(deduplicated);

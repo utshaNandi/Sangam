@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
-import { googleDriveService, isMatchingDepartment, isMatchingSection } from './googleDriveService.js';
-import { isMatchingYear } from './announcementService.js';
+import { googleDriveService } from './googleDriveService.js';
+import {
+  normalizeInstitution,
+  isSameInstitution,
+  assertSameInstitution,
+  isMatchingDepartment,
+  isMatchingSection,
+  isMatchingYear
+} from '../utils/academicMatchers.js';
 
 /**
  * Formats the canonical Google Drive folder name for an academic subject.
@@ -166,7 +173,19 @@ export class SubjectService {
       throw err;
     }
 
-    const targetInstitution = (caller.institution || institution || 'UEMK').trim();
+    const targetInstitution = normalizeInstitution(caller.institution);
+    if (!targetInstitution) {
+      const err = new Error('Forbidden: Director profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
+    if (institution && !isSameInstitution(targetInstitution, institution)) {
+      const err = new Error('Forbidden: Cannot create subject in another institution.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_INSTITUTION';
+      throw err;
+    }
 
     // 1. Validate Subject Name
     if (!name || typeof name !== 'string' || !name.trim()) {
@@ -306,13 +325,12 @@ export class SubjectService {
 
     const existingSubject = subjectSnap.data();
 
-    // Scope / Institution Boundary Check
-    if (caller.institution && existingSubject.institution && caller.institution !== existingSubject.institution) {
-      const err = new Error('Forbidden: Cannot modify subject in another institution.');
-      err.statusCode = 403;
-      err.code = 'FORBIDDEN_INSTITUTION';
-      throw err;
-    }
+    // Scope / Institution Boundary Check (fail-closed)
+    assertSameInstitution(
+      caller.institution,
+      existingSubject.institution,
+      'Forbidden: Cannot modify subject in another institution.'
+    );
 
     // 2. Validate Name
     if (!name || typeof name !== 'string' || !name.trim()) {
@@ -452,7 +470,19 @@ export class SubjectService {
   async getSubjects({ callerUid, department, year, institution }) {
     const caller = await this.getValidatedUserProfile(callerUid);
     const role = (caller.role || '').toLowerCase();
-    const targetInstitution = (caller.institution || institution || 'UEMK').trim();
+    const targetInstitution = normalizeInstitution(caller.institution);
+    if (!targetInstitution) {
+      const err = new Error('Forbidden: User profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
+    if (institution && !isSameInstitution(targetInstitution, institution)) {
+      const err = new Error('Forbidden: Institution mismatch.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_INSTITUTION';
+      throw err;
+    }
 
     const db = this.getDb();
     const snapshot = await db.collection('subjects')
@@ -519,12 +549,7 @@ export class SubjectService {
     }
 
     const subject = { id: docSnap.id, ...docSnap.data() };
-    if (caller.institution && subject.institution && caller.institution !== subject.institution) {
-      const err = new Error('Forbidden: Institution mismatch.');
-      err.statusCode = 403;
-      err.code = 'FORBIDDEN_SCOPE';
-      throw err;
-    }
+    assertSameInstitution(caller.institution, subject.institution, 'Forbidden: Institution mismatch.');
 
     return subject;
   }
@@ -646,6 +671,11 @@ export class SubjectService {
     }
 
     const teacherData = teacherSnap.data();
+    assertSameInstitution(
+      caller.institution,
+      teacherData.institution,
+      'Forbidden: Cannot assign a faculty member from another institution.'
+    );
     const teacherRole = (teacherData.role || '').toLowerCase();
     if (teacherRole !== 'faculty' && teacherRole !== 'teacher' && teacherRole !== 'director') {
       const err = new Error('Target user is not a faculty member.');
@@ -669,14 +699,14 @@ export class SubjectService {
 
     const activeAllocations = allocsSnap.docs
       .map(d => d.data())
-      .filter(a => a.authorized !== false);
+      .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
 
     const cleanSection = section && typeof section === 'string' && section.trim()
       ? section.trim()
       : null;
 
     const hasMatchingAllocation = activeAllocations.some(alloc => {
-      const instOk = !alloc.institution || alloc.institution === subject.institution;
+      const instOk = isSameInstitution(alloc.institution, subject.institution);
       const deptOk = isMatchingDepartment(alloc.department, subject.department);
       const yrOk = isMatchingYear(alloc.year, subject.year);
       const secOk = !cleanSection || isMatchingSection(alloc.section, cleanSection);
@@ -821,12 +851,17 @@ export class SubjectService {
     const role = (caller.role || '').toLowerCase();
     const db = this.getDb();
 
-    let queryRef = db.collection('teacher_subject_assignments')
-      .where('status', '==', 'active');
-
-    if (caller.institution) {
-      queryRef = queryRef.where('institution', '==', caller.institution);
+    const callerInstitution = normalizeInstitution(caller.institution);
+    if (!callerInstitution) {
+      const err = new Error('Forbidden: User profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
     }
+
+    let queryRef = db.collection('teacher_subject_assignments')
+      .where('status', '==', 'active')
+      .where('institution', '==', callerInstitution);
 
     if (teacherUid) {
       queryRef = queryRef.where('teacherUid', '==', teacherUid.trim());
@@ -896,6 +931,11 @@ export class SubjectService {
     }
 
     const assignmentData = docSnap.data();
+    assertSameInstitution(
+      caller.institution,
+      assignmentData?.institution,
+      'Forbidden: Cannot revoke a subject assignment belonging to another institution.'
+    );
     await docRef.delete();
 
     // Check if the teacher has any remaining active assignments for this subject

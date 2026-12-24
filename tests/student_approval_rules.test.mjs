@@ -251,11 +251,12 @@ try {
   // Test 5: Authorized Director can list pending students and approve with valid assignments
   // -------------------------------------------------------------
   try {
-    // 5a. Director lists pending students
+    // 5a. Director lists pending students within their authorized institution (ADR-3)
     const querySnap = await assertSucceeds(getDocs(query(
       collection(directorDb, 'users'),
       where('role', '==', 'student'),
-      where('status', '==', 'pending_approval')
+      where('status', '==', 'pending_approval'),
+      where('institution', '==', 'UEMK')
     )));
     const foundPending = querySnap.docs.some(d => d.id === 'pending_student_uid_03');
 
@@ -727,7 +728,14 @@ try {
   // Test 20: Authorized Director can list all student profiles by role and differentiate active vs pending
   // -------------------------------------------------------------
   try {
-    const studentsSnap = await assertSucceeds(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'))));
+    const studentsSnap = await assertSucceeds(getDocs(query(
+      collection(directorDb, 'users'),
+      where('role', '==', 'student'),
+      where('institution', '==', 'UEMK')
+    )));
+    // ADR-3: Broad cross-institution query without institution filter MUST be denied
+    await assertFails(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'))));
+    await assertFails(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'), where('institution', '==', 'OTHER_INST'))));
     const students = studentsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     const hasPending = students.some(s => s.status === 'pending_approval');
     const hasActive = students.some(s => s.status === 'active');

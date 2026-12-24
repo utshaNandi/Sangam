@@ -512,7 +512,8 @@ try {
       collection(facultyCsDb, 'users'),
       where('role', '==', 'student'),
       where('status', '==', 'active'),
-      where('department', '==', 'Computer Science')
+      where('department', '==', 'Computer Science'),
+      where('institution', '==', 'UEMK')
     );
     await assertSucceeds(getDocs(deptStudentsQuery));
 
@@ -521,9 +522,27 @@ try {
       collection(facultyCsDb, 'users'),
       where('role', '==', 'student'),
       where('status', '==', 'active'),
-      where('department', '==', 'Electrical Engineering')
+      where('department', '==', 'Electrical Engineering'),
+      where('institution', '==', 'UEMK')
     );
     await assertFails(getDocs(otherDeptQuery));
+
+    // ADR-3: Faculty querying another institution or omitting institution filter fails
+    const otherInstQuery = query(
+      collection(facultyCsDb, 'users'),
+      where('role', '==', 'student'),
+      where('status', '==', 'active'),
+      where('department', '==', 'Computer Science'),
+      where('institution', '==', 'OTHER_INST')
+    );
+    await assertFails(getDocs(otherInstQuery));
+    const missingInstQuery = query(
+      collection(facultyCsDb, 'users'),
+      where('role', '==', 'student'),
+      where('status', '==', 'active'),
+      where('department', '==', 'Computer Science')
+    );
+    await assertFails(getDocs(missingInstQuery));
 
     report(16, 'Faculty queries only students in their department; cross-department student queries fail', true);
   } catch (err) {
@@ -974,6 +993,7 @@ try {
   // -------------------------------------------------------------
   try {
     const students = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'CSE AI',
       year: '2nd Year',
       section: 'Sec C'
@@ -1012,6 +1032,7 @@ try {
   // -------------------------------------------------------------
   try {
     const emptyStudents = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'CSE AI',
       year: '4th Year', // No students exist in 4th Year Sec C
       section: 'Sec C'
@@ -1115,6 +1136,7 @@ try {
     
     // Test fetchStudentsForSection
     const students = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'CSE AI',
       year: '2nd Year',
       section: 'Sec C'

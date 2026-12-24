@@ -86,6 +86,8 @@ export function formatLocalDate(date = new Date()) {
 export async function fetchStudentsForSection({ institution, department, year, section }, dbInstance = db) {
   if (!department) return [];
 
+  const cleanInst = typeof institution === 'string' ? institution.trim() : '';
+
   const CANONICAL_DEPARTMENT_MAP = {
     'CSE AI': 'Computer Science',
     'CSE': 'Computer Science',
@@ -106,37 +108,50 @@ export async function fetchStudentsForSection({ institution, department, year, s
   };
   const canonicalDept = CANONICAL_DEPARTMENT_MAP[department] || department;
 
-  const q = query(
-    collection(dbInstance, 'users'),
+  const constraints = [
     where('role', '==', 'student'),
     where('status', '==', 'active'),
     where('department', '==', canonicalDept)
-  );
+  ];
+  if (cleanInst) {
+    constraints.push(where('institution', '==', cleanInst));
+  }
+
+  const q = query(collection(dbInstance, 'users'), ...constraints);
 
   const snapshot = await getDocs(q);
   const students = [];
 
   const normalize = (str) => String(str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const extractSectionCode = (raw) => {
+    const cleaned = String(raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
+    if (!cleaned) return '';
+    const secMatch = cleaned.match(/^(?:SECTION|SEC)[\s_-]*([A-Z0-9]+)$/);
+    if (secMatch && secMatch[1]) return secMatch[1];
+    const deptMatch = cleaned.match(/^(?:CSE|IT|ECE|EE|ME|CE|BT)[\s_-]+([A-Z0-9]+)$/);
+    if (deptMatch && deptMatch[1]) return deptMatch[1];
+    return cleaned.replace(/[^A-Z0-9]/g, '');
+  };
+
   const targetYear = normalize(year);
-  const targetSec = normalize(section);
-  const targetInst = normalize(institution);
-  const isAllSections = !section || targetSec === 'allsections' || targetSec === 'all' || targetSec === '';
+  const targetSecNorm = normalize(section);
+  const targetSecCode = extractSectionCode(section);
+  const isAllSections = !section || targetSecNorm === 'allsections' || targetSecNorm === 'all' || targetSecNorm === '';
 
   snapshot.forEach(docSnap => {
     const data = docSnap.data();
     const studentYear = normalize(data.year);
-    const studentSec = normalize(data.section);
-    const studentInst = normalize(data.institution);
+    const studentSecCode = extractSectionCode(data.section);
+    const studentInst = typeof data.institution === 'string' ? data.institution.trim() : '';
 
-    const yearMatch = !targetYear || studentYear === targetYear || 
+    const yearMatch = !targetYear || studentYear === targetYear ||
                       studentYear.includes(targetYear) || targetYear.includes(studentYear);
 
-    const secMatch = isAllSections || studentSec === targetSec ||
-                     (targetSec && studentSec.endsWith(targetSec.replace('sec', '').replace('section', ''))) ||
-                     (studentSec && targetSec.endsWith(studentSec.replace('sec', '').replace('section', '')));
+    // Strict canonical section equality (zero .endsWith() suffix matching)
+    const secMatch = isAllSections || (Boolean(targetSecCode) && studentSecCode === targetSecCode);
 
-    const instMatch = !targetInst || !studentInst || studentInst === targetInst ||
-                      targetInst.includes(studentInst) || studentInst.includes(targetInst);
+    // Fail-closed institution equality when target institution is supplied
+    const instMatch = !cleanInst || (Boolean(studentInst) && studentInst === cleanInst);
 
     if (yearMatch && secMatch && instMatch) {
       students.push({

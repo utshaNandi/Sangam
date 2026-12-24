@@ -46,11 +46,22 @@ export function PeopleView({ userProfile, initialTab }) {
     if (showLoading) {
       setIsLoading(true);
     }
+    const directorInst = (userProfile?.institution || '').trim();
+    if (!directorInst) {
+      setError('Your Director profile is missing an assigned institution.');
+      setPendingStudents([]);
+      setActiveStudents([]);
+      setFacultyList([]);
+      setAllocationsList([]);
+      setIsLoading(false);
+      return;
+    }
     try {
-      // 1. Query students from Cloud Firestore as single source of truth
+      // 1. Query students from Cloud Firestore strictly scoped to Director's institution
       const studentsQ = query(
         collection(db, 'users'),
-        where('role', '==', 'student')
+        where('role', '==', 'student'),
+        where('institution', '==', directorInst)
       );
       const snap = await getDocs(studentsQ);
       const rawList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -60,11 +71,12 @@ export function PeopleView({ userProfile, initialTab }) {
       setPendingStudents(pendingList);
       setActiveStudents(activeList);
 
-      // 2. Query faculty members
+      // 2. Query faculty members strictly scoped to Director's institution
       try {
         const facultyQ = query(
           collection(db, 'users'),
-          where('role', '==', 'faculty')
+          where('role', '==', 'faculty'),
+          where('institution', '==', directorInst)
         );
         const facultySnap = await getDocs(facultyQ);
         const deduplicatedFaculty = deduplicateFacultyRecords(facultySnap.docs);
@@ -75,7 +87,6 @@ export function PeopleView({ userProfile, initialTab }) {
 
       // 3. Query teacher allocations
       try {
-        const directorInst = userProfile?.institution || 'UEMK';
         const allocs = await fetchTeacherAllocations({ institution: directorInst });
         setAllocationsList(allocs);
       } catch (aErr) {
@@ -94,11 +105,24 @@ export function PeopleView({ userProfile, initialTab }) {
   useEffect(() => {
     let isMounted = true;
     const loadInitialData = async () => {
+      const directorInst = (userProfile?.institution || '').trim();
+      if (!directorInst) {
+        if (isMounted) {
+          setError('Your Director profile is missing an assigned institution.');
+          setPendingStudents([]);
+          setActiveStudents([]);
+          setFacultyList([]);
+          setAllocationsList([]);
+          setIsLoading(false);
+        }
+        return;
+      }
       try {
-        // Query students
+        // Query students strictly scoped to Director's institution
         const studentsQ = query(
           collection(db, 'users'),
-          where('role', '==', 'student')
+          where('role', '==', 'student'),
+          where('institution', '==', directorInst)
         );
         const snap = await getDocs(studentsQ);
         if (!isMounted) return;
@@ -108,11 +132,12 @@ export function PeopleView({ userProfile, initialTab }) {
         setPendingStudents(pendingList);
         setActiveStudents(activeList);
 
-        // Query faculty
+        // Query faculty strictly scoped to Director's institution
         try {
           const facultyQ = query(
             collection(db, 'users'),
-            where('role', '==', 'faculty')
+            where('role', '==', 'faculty'),
+            where('institution', '==', directorInst)
           );
           const facultySnap = await getDocs(facultyQ);
           if (isMounted) {
@@ -125,7 +150,6 @@ export function PeopleView({ userProfile, initialTab }) {
 
         // Query allocations
         try {
-          const directorInst = userProfile?.institution || 'UEMK';
           const allocs = await fetchTeacherAllocations({ institution: directorInst });
           if (isMounted) {
             setAllocationsList(allocs);

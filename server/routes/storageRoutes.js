@@ -5,6 +5,7 @@ import express from 'express';
 import multer from 'multer';
 import { verifyFirebaseToken } from '../middleware/authMiddleware.js';
 import { googleDriveService, stateManager } from '../services/googleDriveService.js';
+import { normalizeInstitution } from '../utils/academicMatchers.js';
 
 export const storageRouter = express.Router();
 export const assignmentRouter = express.Router();
@@ -23,6 +24,44 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
       return res.status(401).json({
         success: false,
         error: 'Unauthorized: Teacher identity could not be verified.'
+      });
+    }
+
+    // Authoritative server-side role, status, and institution validation before initiating OAuth
+    const db = googleDriveService.getDb();
+    const userSnap = await db.collection('users').doc(teacherUid).get();
+    if (!userSnap.exists) {
+      return res.status(403).json({
+        success: false,
+        code: 'USER_NOT_FOUND',
+        error: 'Forbidden: User profile not found.'
+      });
+    }
+
+    const userData = userSnap.data() || {};
+    const status = String(userData.status || '').toLowerCase().trim();
+    if (status !== 'active') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_INACTIVE',
+        error: 'Forbidden: Account is pending approval or inactive.'
+      });
+    }
+
+    const role = String(userData.role || '').toLowerCase().trim();
+    if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_ROLE',
+        error: 'Forbidden: Only active faculty members or directors can connect Google Drive.'
+      });
+    }
+
+    if (!normalizeInstitution(userData.institution)) {
+      return res.status(403).json({
+        success: false,
+        code: 'MISSING_INSTITUTION',
+        error: 'Forbidden: User profile is missing a valid institution assignment.'
       });
     }
 

@@ -122,7 +122,14 @@ export function getFirebaseAdmin() {
     }
   }
 
-  // Option 4: Project ID only (supports local development, Firebase Auth Emulator, or unauthenticated backend context)
+  // Option 4: Project ID only — allowed ONLY in local development / emulator / test environments
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  if (isProduction) {
+    throw new Error(
+      'FATAL: Firebase Admin SDK cannot initialize without service account credentials in production.'
+    );
+  }
+
   adminApp = initializeApp({
     projectId
   });

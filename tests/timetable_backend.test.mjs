@@ -11,7 +11,7 @@
  * 7. Timetable service functions (fetch, batch save, sort, organize)
  */
 
-import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { initializeTestEnvironment, assertFails } from '@firebase/rules-unit-testing';
 import fs from 'fs';
 import path from 'path';
 import { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where } from 'firebase/firestore';
@@ -887,9 +887,9 @@ try {
     report(33, 'Authorized Director updates existing Period 1 slot successfully', false, err.message);
   }
 
-  // Case 34: Regression - Exact live Director profile (Alex, director20266@gmail.com, UID dxiALBdPABceLbwVviaMnFIsMCE2, no institution field in profile) saves Period 1 successfully
+  // Case 34 (Updated per ADR-3): Director profile WITHOUT institution field is DENIED from saving timetables (fail-closed)
   try {
-    const liveDirectorSlot = {
+    const missingInstSlot = {
       institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
@@ -905,16 +905,63 @@ try {
       teacherName: '',
       updatedBy: 'dxiALBdPABceLbwVviaMnFIsMCE2'
     };
-    const liveRes = await saveTimetableSlot(liveDirectorSlot, liveDirectorDb);
-    const liveSnap = await getDoc(doc(liveDirectorDb, 'timetables', liveRes.id));
-    const liveOk = liveRes.id === 'UEMK_Computer Science_2nd Year_Sec A_Monday_P1' &&
-                   liveSnap.exists() &&
-                   liveSnap.data().period === 1 &&
-                   liveSnap.data().subject === 'Data Structures & Algorithms' &&
-                   liveSnap.data().updatedBy === 'dxiALBdPABceLbwVviaMnFIsMCE2';
-    report(34, 'Regression: Live Director profile without institution field saves Period 1 successfully', liveOk);
+    await assertFails(saveTimetableSlot(missingInstSlot, liveDirectorDb));
+    report(34, 'ADR-3: Director profile without institution field is strictly DENIED from saving Period 1', true);
   } catch (err) {
-    report(34, 'Regression: Live Director profile without institution field saves Period 1 successfully', false, err.message);
+    report(34, 'ADR-3: Director profile without institution field is strictly DENIED from saving Period 1', false, err.message);
+  }
+
+  // Case 34b (ADR-3): Authorized Director WITH valid institution saves Period 1 within their institution successfully
+  try {
+    const validInstSlot = {
+      institution: 'UEMK',
+      department: 'Computer Science',
+      year: '2nd Year',
+      section: 'Sec A',
+      day: 'Monday',
+      period: 1,
+      startTime: '09:30 AM',
+      endTime: '10:15 AM',
+      subject: 'Data Structures & Algorithms',
+      type: 'Lecture',
+      room: 'Room 401',
+      teacherUid: '',
+      teacherName: '',
+      updatedBy: 'dir_uemk_uid'
+    };
+    const res = await saveTimetableSlot(validInstSlot, dirUemkDb);
+    const snap = await getDoc(doc(dirUemkDb, 'timetables', res.id));
+    const ok = res.id === 'UEMK_Computer Science_2nd Year_Sec A_Monday_P1' &&
+               snap.exists() &&
+               snap.data().institution === 'UEMK' &&
+               snap.data().subject === 'Data Structures & Algorithms';
+    report('34b', 'ADR-3: Director with valid institution saves Period 1 within their institution successfully', ok);
+  } catch (err) {
+    report('34b', 'ADR-3: Director with valid institution saves Period 1 within their institution successfully', false, err.message);
+  }
+
+  // Case 34c (ADR-3): Director cannot spoof/override institution to modify another institution's timetable
+  try {
+    const crossInstSlot = {
+      institution: 'OTHER_INST',
+      department: 'Computer Science',
+      year: '2nd Year',
+      section: 'Sec A',
+      day: 'Monday',
+      period: 1,
+      startTime: '09:30 AM',
+      endTime: '10:15 AM',
+      subject: 'Cross Tenant Attempt',
+      type: 'Lecture',
+      room: 'Room 999',
+      teacherUid: '',
+      teacherName: '',
+      updatedBy: 'dir_uemk_uid'
+    };
+    await assertFails(saveTimetableSlot(crossInstSlot, dirUemkDb));
+    report('34c', 'ADR-3: Director cannot override client-supplied institution to write another institution timetable', true);
+  } catch (err) {
+    report('34c', 'ADR-3: Director cannot override client-supplied institution to write another institution timetable', false, err.message);
   }
 
   // Case 35: Unauthorized users attempting to write this slot are strictly denied

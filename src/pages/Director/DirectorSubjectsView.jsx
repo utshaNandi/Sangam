@@ -149,15 +149,20 @@ export default function DirectorSubjectsView({ userProfile, onNavigate, scopedDe
         console.warn('[DirectorSubjectsView] Could not load assignments:', aErr);
       }
 
-      // 3. Fetch faculty list from Firestore
+      // 3. Fetch faculty list from Firestore (institution-scoped per ADR-3)
       try {
-        const facultyQ = query(
-          collection(db, 'users'),
-          where('role', '==', 'faculty')
-        );
-        const facultySnap = await getDocs(facultyQ);
-        const deduplicated = deduplicateFacultyRecords(facultySnap.docs);
-        setFacultyList(deduplicated);
+        if (!institution) {
+          setFacultyList([]);
+        } else {
+          const facultyQ = query(
+            collection(db, 'users'),
+            where('role', '==', 'faculty'),
+            where('institution', '==', institution)
+          );
+          const facultySnap = await getDocs(facultyQ);
+          const deduplicated = deduplicateFacultyRecords(facultySnap.docs);
+          setFacultyList(deduplicated);
+        }
       } catch (fErr) {
         console.warn('[DirectorSubjectsView] Could not load faculty:', fErr);
       }
