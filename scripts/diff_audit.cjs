@@ -13,7 +13,8 @@
  *   node scripts/diff_audit.cjs --test   # Self-tests detection logic with synthetic dummy vectors
  */
 
-const { execSync } = require('child_process');
+const { execSync, spawn } = require('child_process');
+const readline = require('readline');
 const fs = require('fs');
 const path = require('path');
 
@@ -184,26 +185,20 @@ function checkForbiddenFile(filename) {
 }
 
 /**
- * Audit lines from git diff.
+ * Stateful streaming diff auditor — handles arbitrarily large diffs with constant memory.
  */
-function auditDiff(diffText) {
+function createDiffAuditor() {
   const findings = [];
-  if (!diffText || !diffText.trim()) return findings;
-
-  const lines = diffText.split('\n');
   let currentFile = null;
   let currentLineNum = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
+  function processLine(line) {
     // Detect target file from diff header
     if (line.startsWith('diff --git ')) {
       const parts = line.split(' ');
       currentFile = parts[3] ? parts[3].replace(/^b\//, '') : null;
       currentLineNum = 0;
 
-      // Check forbidden file rule on file detection
       if (currentFile) {
         const forbiddenReason = checkForbiddenFile(currentFile);
         if (forbiddenReason) {
@@ -217,39 +212,35 @@ function auditDiff(diffText) {
           });
         }
       }
-      continue;
+      return;
     } else if (line.startsWith('+++ b/')) {
       currentFile = line.replace('+++ b/', '').trim();
       currentLineNum = 0;
-      continue;
+      return;
     }
 
-    if (!currentFile) continue;
+    if (!currentFile) return;
 
-    // Skip ignored extensions and files
     const ext = path.extname(currentFile).toLowerCase();
     if (IGNORED_EXTENSIONS.includes(ext) || IGNORED_FILES.includes(path.basename(currentFile))) {
-      continue;
+      return;
     }
 
-    // Skip the script itself if being edited, to prevent pattern matching its own definitions
     if (currentFile.replace(/\\/g, '/').endsWith('scripts/diff_audit.cjs')) {
-      continue;
+      return;
     }
 
-    // Parse chunk header for line numbers: @@ -l,s +l,s @@
     if (line.startsWith('@@ ')) {
       const match = line.match(/\+([0-9]+)/);
       if (match) {
         currentLineNum = parseInt(match[1], 10) - 1;
       }
-      continue;
+      return;
     }
 
-    // Only inspect added lines
     if (line.startsWith('+') && !line.startsWith('+++')) {
       currentLineNum++;
-      const addedContent = line.slice(1); // strip leading '+'
+      const addedContent = line.slice(1);
 
       for (const pattern of SECRET_PATTERNS) {
         pattern.regex.lastIndex = 0;
@@ -273,7 +264,59 @@ function auditDiff(diffText) {
     }
   }
 
-  return findings;
+  return { processLine, getFindings: () => findings };
+}
+
+/**
+ * Audit lines from an in-memory git diff string.
+ */
+function auditDiff(diffText) {
+  const auditor = createDiffAuditor();
+  if (!diffText || !diffText.trim()) return [];
+  const lines = diffText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    auditor.processLine(lines[i]);
+  }
+  return auditor.getFindings();
+}
+
+/**
+ * Stream a git diff command line-by-line (never hits ENOBUFS regardless of diff size).
+ * Fails closed on spawn errors, non-zero exit codes, or signals.
+ */
+function streamGitDiff(gitArgs) {
+  return new Promise((resolve, reject) => {
+    const auditor = createDiffAuditor();
+    let hasOutput = false;
+    let stderr = '';
+    const child = spawn('git', gitArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      if (line.length > 0) hasOutput = true;
+      auditor.processLine(line);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      rl.close();
+      reject(err);
+    });
+
+    child.on('close', (code, signal) => {
+      rl.close();
+      if (signal) {
+        return reject(new Error(`git ${gitArgs.join(' ')} terminated by signal ${signal}`));
+      }
+      if (code !== 0) {
+        return reject(new Error(`git ${gitArgs.join(' ')} exited with code ${code}: ${stderr.trim()}`));
+      }
+      resolve({ findings: auditor.getFindings(), hasOutput });
+    });
+  });
 }
 
 /**
@@ -443,7 +486,7 @@ new file mode 100644
 // -----------------------------------------------------------------------------
 // MAIN ENTRYPOINT
 // -----------------------------------------------------------------------------
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   const scanAll = args.includes('--all');
   const scanCheck = args.includes('--check');
@@ -464,26 +507,26 @@ function main() {
   } else if (scanCheck) {
     console.log('Mode: Scanning both staged and working tree modifications (--check)...');
     try {
-      const stagedDiff = execSync('git diff --cached --no-color', { encoding: 'utf8' });
-      const unstagedDiff = execSync('git diff --no-color', { encoding: 'utf8' });
-      findings = [...auditDiff(stagedDiff), ...auditDiff(unstagedDiff)];
+      const staged = await streamGitDiff(['diff', '--cached', '--no-color']);
+      const unstaged = await streamGitDiff(['diff', '--no-color']);
+      findings = [...staged.findings, ...unstaged.findings];
     } catch (err) {
-      console.error('Error executing git diff:', err.message);
+      console.error('Error streaming git diff (failing closed):', err.message);
       process.exit(1);
     }
   } else {
     // Default: scan staged changes (ideal for pre-commit)
     console.log('Mode: Scanning staged git changes (--staged)...');
     try {
-      const stagedDiff = execSync('git diff --cached --no-color', { encoding: 'utf8' });
-      if (!stagedDiff.trim()) {
+      const staged = await streamGitDiff(['diff', '--cached', '--no-color']);
+      if (!staged.hasOutput) {
         console.log('ℹ️  No staged changes found to audit.');
         console.log('✅ PASS: Working tree / staged diff is clean.');
         process.exit(0);
       }
-      findings = auditDiff(stagedDiff);
+      findings = staged.findings;
     } catch (err) {
-      console.error('Error executing git diff --cached:', err.message);
+      console.error('Error streaming git diff --cached (failing closed):', err.message);
       process.exit(1);
     }
   }
@@ -512,4 +555,11 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('Scanner fatal error (failing closed):', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { createDiffAuditor, auditDiff, streamGitDiff };
