@@ -14,7 +14,8 @@ import { Icons } from './Icons';
 import { auth } from '../../firebase/config';
 import { 
   fetchStudentsForSection, 
-  savePeriodAttendance, 
+  fetchAttendanceSessionMeta,
+  savePeriodAttendanceWithResult,
   saveSingleStudentAttendance, 
   fetchSessionAttendanceRecords, 
   generateSessionId, 
@@ -1534,9 +1535,11 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
   const [studentsList, setStudentsList] = useState([]);
   const [isLoadingStudents, setIsLoadingStudents] = useState(true);
   const [attendanceData, setAttendanceData] = useState({});
-  const [saveStatus, setSaveStatus] = useState(null); // null | 'saving' | 'saved' | 'error'
+  const [saveStatus, setSaveStatus] = useState(null); // null | 'saving' | 'saved' | 'error' | 'conflict'
   const [errorMessage, setErrorMessage] = useState('');
   const [hasSavedToday, setHasSavedToday] = useState(false);
+  const [sessionVersion, setSessionVersion] = useState({ exists: false, markedAt: null });
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const sessionInfo = {
     institution,
@@ -1571,10 +1574,14 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
         if (isCancelled) return;
         setStudentsList(fetchedStudents);
 
-        // Fetch existing attendance records if marked earlier today (isolated to avoid masking student loading)
+        // Fetch existing attendance records + authoritative session version token for optimistic concurrency
         let existingRecords = {};
+        let sessionMeta = { exists: false, markedAt: null };
         try {
-          existingRecords = await fetchSessionAttendanceRecords(sessionId, institution, canonicalDepartment);
+          [existingRecords, sessionMeta] = await Promise.all([
+            fetchSessionAttendanceRecords(sessionId, institution, canonicalDepartment),
+            fetchAttendanceSessionMeta(sessionId)
+          ]);
         } catch (recErr) {
           console.warn('[Attendance:SessionRecordsQueryError]', {
             code: recErr?.code || 'unknown',
@@ -1587,6 +1594,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
         }
 
         if (isCancelled) return;
+        setSessionVersion({ exists: Boolean(sessionMeta?.exists), markedAt: sessionMeta?.markedAt || null });
 
         if (existingRecords && Object.keys(existingRecords).length > 0) {
           // Preserve previously saved statuses from Firestore
@@ -1635,7 +1643,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
 
     loadAttendanceData();
     return () => { isCancelled = true; };
-  }, [sessionId, canonicalDepartment, effectiveYear, rawSection, userProfile?.uid, userProfile?.institution, userProfile?.department, selectedAllocIndex, allocations?.length]);
+  }, [sessionId, canonicalDepartment, effectiveYear, rawSection, userProfile?.uid, userProfile?.institution, userProfile?.department, selectedAllocIndex, allocations?.length, reloadNonce]);
 
   if (!group && isLoadingAllocations) {
     return (
@@ -1712,11 +1720,17 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
     });
 
     try {
-      await savePeriodAttendance({
+      const saveResult = await savePeriodAttendanceWithResult({
         sessionInfo,
         studentStatuses: payloadMap,
-        teacherUid
+        teacherUid,
+        expectedUpdatedAt: sessionVersion.exists ? sessionVersion.markedAt : null,
+        expectedExists: sessionVersion.exists,
+        rosterMode: 'complete'
       });
+      if (saveResult?.summary?.markedAt) {
+        setSessionVersion({ exists: true, markedAt: saveResult.summary.markedAt });
+      }
       setSaveStatus('saved');
       setHasSavedToday(true);
       setTimeout(() => setSaveStatus(null), 4000);
@@ -1724,6 +1738,19 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
       console.error('Failed to save period attendance:', err);
       if (err?.diagnostic) {
         console.warn('[Attendance Write Diagnostic]:', err.diagnostic);
+      }
+      const isConflict =
+        err?.statusCode === 409 ||
+        err?.code === 'ATTENDANCE_CONFLICT' ||
+        err?.code === 'ROSTER_OUTDATED' ||
+        err?.code === 'MISSING_CONCURRENCY_TOKEN';
+      if (isConflict) {
+        // Preserve ALL unsaved attendanceData so user can review before reloading
+        setSaveStatus('conflict');
+        setErrorMessage(
+          err?.message || 'Attendance or roster was updated elsewhere. Your unsaved edits are preserved — reload the latest attendance to continue.'
+        );
+        return;
       }
       setSaveStatus('error');
       const isPermDenied = err?.code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('permission');
@@ -1788,11 +1815,26 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
 
     return (
       <div className="space-y-4">
-        {/* Error message banner */}
+        {/* Error / conflict message banner */}
         {errorMessage && (
           <div className="p-3 bg-[#EFA9D1]/20 border border-[#EFA9D1]/50 text-[#5e193c] text-xs font-semibold rounded-xl flex items-center justify-between gap-2">
             <span>{errorMessage}</span>
-            <button onClick={() => setErrorMessage('')} className="text-[#5e193c] hover:opacity-80 font-bold text-sm leading-none">✕</button>
+            <div className="flex items-center gap-2 shrink-0">
+              {saveStatus === 'conflict' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaveStatus(null);
+                    setErrorMessage('');
+                    setReloadNonce(n => n + 1);
+                  }}
+                  className="text-xs font-bold text-[#171717] bg-white hover:bg-[#F5F2EA] border border-[#D8D1C3] px-2.5 py-1 rounded-lg transition-colors"
+                >
+                  Reload Latest Attendance
+                </button>
+              )}
+              <button onClick={() => setErrorMessage('')} className="text-[#5e193c] hover:opacity-80 font-bold text-sm leading-none">✕</button>
+            </div>
           </div>
         )}
 

@@ -23,6 +23,7 @@ import storageRoutes, { assignmentRoutes, submissionRoutes, studentRoutes } from
 import announcementRoutes from './server/routes/announcementRoutes.js';
 import studyMaterialRoutes from './server/routes/studyMaterialRoutes.js';
 import subjectRoutes from './server/routes/subjectRoutes.js';
+import attendanceRoutes from './server/routes/attendanceRoutes.js';
 
 const isDemoModeRequested = process.env.SANGAM_DEMO_MODE === 'true';
 if (isDemoModeRequested) {
@@ -780,6 +781,7 @@ app.use('/api/students', studentRoutes);
 app.use('/api/announcements', announcementRoutes);
 app.use('/api/study-materials', studyMaterialRoutes);
 app.use('/api/subjects', subjectRoutes);
+app.use('/api/attendance', attendanceRoutes);
 
 // Global JSON error handler — never leaks stack traces or raw internals in production
 app.use((err, req, res, _next) => {
