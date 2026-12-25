@@ -680,10 +680,12 @@ export async function handleGetStudentSubmissions(req, res) {
       submissions
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to fetch student submissions:', error.message);
-    return res.status(500).json({
+    console.error('[StorageRoutes] Failed to fetch student submissions:', error?.code || error?.name || 'QUERY_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({
       success: false,
-      error: error.message
+      code: error?.code || 'SUBMISSIONS_FETCH_FAILED',
+      error: statusCode >= 500 ? 'Failed to load student submissions. Please try again.' : (error?.message || 'Failed to load student submissions.')
     });
   }
 }
@@ -833,7 +835,9 @@ export async function handleGetAssignmentSubmissions(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'SUBMISSIONS_FETCH_FAILED',
-      error: error.message
+      error: statusCode >= 500
+        ? 'Failed to load assignment submissions. Please try again.'
+        : error.message
     });
   }
 }
@@ -918,11 +922,16 @@ export async function handleGetSectionStudents(req, res) {
   } catch (error) {
     console.error('[StorageRoutes] Failed to fetch section students:', error.message);
     const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
+    const payload = {
       success: false,
       code: error.code || 'STUDENTS_FETCH_FAILED',
-      error: error.message
-    });
+      error: statusCode >= 500
+        ? 'Failed to load section students. Please try again.'
+        : error.message
+    };
+    if (error?.conflictGroupCount !== undefined) payload.conflictGroupCount = error.conflictGroupCount;
+    if (error?.affectedUidCount !== undefined) payload.affectedUidCount = error.affectedUidCount;
+    return res.status(statusCode).json(payload);
   }
 }
 

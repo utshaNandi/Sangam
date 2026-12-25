@@ -2326,16 +2326,22 @@ export class GoogleDriveService {
     }
     const db = this.getDb();
     const submissionsRef = db.collection('submissions');
+    if (typeof submissionsRef.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Submissions cannot be loaded safely.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
+    }
 
     let querySnapshot;
-    if (typeof submissionsRef.where === 'function') {
-      try {
-        querySnapshot = await submissionsRef.where('studentUid', '==', studentUid).get();
-      } catch {
-        querySnapshot = await submissionsRef.get();
-      }
-    } else {
-      querySnapshot = await submissionsRef.get();
+    try {
+      querySnapshot = await submissionsRef.where('studentUid', '==', studentUid).get();
+    } catch (err) {
+      console.error('[GoogleDriveService] Scoped student submissions query failed:', err?.code || err?.name || 'QUERY_FAILED');
+      const wrapped = new Error('Failed to load student submissions. Please try again.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'QUERY_FAILED';
+      throw wrapped;
     }
 
     const results = [];
@@ -2921,19 +2927,27 @@ export class GoogleDriveService {
       throw err;
     }
 
-    // Query submissions collection for this assignmentId
+    // Query submissions collection strictly scoped to this assignmentId (no full-collection fallback)
     const subRef = db.collection('submissions');
-    let subSnap;
-    if (typeof subRef.where === 'function') {
-      try {
-        subSnap = await subRef.where('assignmentId', '==', assignmentId.trim()).get();
-      } catch {
-        subSnap = await subRef.get();
-      }
-    } else {
-      subSnap = await subRef.get();
+    if (typeof subRef.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Submissions cannot be loaded safely.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
     }
 
+    let subSnap;
+    try {
+      subSnap = await subRef.where('assignmentId', '==', assignmentId.trim()).get();
+    } catch (err) {
+      console.error('[GoogleDriveService] Scoped assignment submissions query failed:', err?.code || err?.name || 'QUERY_FAILED');
+      const wrapped = new Error('Failed to load assignment submissions. Please try again.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'QUERY_FAILED';
+      throw wrapped;
+    }
+
+    const trustedInstitution = normalizeInstitution(assignment.institution) || normalizeInstitution(userData.institution);
     const submissions = [];
     if (subSnap && subSnap.forEach) {
       const rawList = [];
@@ -2944,29 +2958,54 @@ export class GoogleDriveService {
         }
       });
 
+      // Deduplicate studentUid references requiring profile enrichment and fetch in bounded getAll() batches
+      const uidsNeedingLookup = [];
+      const seenLookupUids = new Set();
+      for (const item of rawList) {
+        const needsLookup = (!item.studentName || item.studentName === 'Student' || !item.studentRoll) && item.studentUid;
+        if (needsLookup && !seenLookupUids.has(item.studentUid)) {
+          seenLookupUids.add(item.studentUid);
+          uidsNeedingLookup.push(item.studentUid);
+        }
+      }
+
+      const profileMap = new Map();
+      const BATCH_SIZE = 100;
+      for (let i = 0; i < uidsNeedingLookup.length; i += BATCH_SIZE) {
+        const chunkRefs = uidsNeedingLookup
+          .slice(i, i + BATCH_SIZE)
+          .map((uid) => db.collection('users').doc(uid));
+        try {
+          const snaps = typeof db.getAll === 'function'
+            ? await db.getAll(...chunkRefs)
+            : await Promise.all(chunkRefs.map((ref) => ref.get()));
+          for (const stSnap of snaps) {
+            if (!stSnap || !stSnap.exists) continue;
+            const stData = stSnap.data() || {};
+            // Enforce institution isolation on enriched student profile data
+            if (trustedInstitution && !isSameInstitution(stData.institution, trustedInstitution)) continue;
+            profileMap.set(stSnap.id, stData);
+          }
+        } catch (batchErr) {
+          console.warn('[GoogleDriveService] Batched student profile lookup failed:', batchErr?.code || batchErr?.name || 'LOOKUP_FAILED');
+        }
+      }
+
       for (const item of rawList) {
         let studentName = item.studentName;
         let studentRoll = item.studentRoll;
         let studentEmail = item.studentEmail;
 
-        // Resolve missing student details from users collection using studentUid
-        if ((!studentName || studentName === 'Student' || !studentRoll) && item.studentUid) {
-          try {
-            const stSnap = await db.collection('users').doc(item.studentUid).get();
-            if (stSnap.exists) {
-              const stData = stSnap.data();
-              if (!studentName || studentName === 'Student') {
-                studentName = stData.name || (stData.email ? stData.email.split('@')[0] : 'Student');
-              }
-              if (!studentRoll) {
-                studentRoll = stData.roll || stData.enrollmentNo || stData.studentId || '';
-              }
-              if (!studentEmail) {
-                studentEmail = stData.email || '';
-              }
-            }
-          } catch {
-            // Non-blocking
+        const stData = item.studentUid ? profileMap.get(item.studentUid) : null;
+        if (stData) {
+          if (!studentName || studentName === 'Student') {
+            studentName = stData.name || (stData.email ? stData.email.split('@')[0] : 'Student');
+          }
+          if (!studentRoll) {
+            studentRoll = stData.roll || stData.enrollmentNo || stData.studentId || '';
+          }
+          if (!studentEmail) {
+            studentEmail = stData.email || '';
           }
         }
 
@@ -3232,30 +3271,41 @@ export class GoogleDriveService {
       throw err;
     }
 
-    // Query active students
+    // Query active students strictly scoped to the trusted institution (no full-collection fallback)
     const usersRef = db.collection('users');
+    if (typeof usersRef.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Section roster cannot be loaded safely.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
+    }
+
     let snap;
-    if (typeof usersRef.where === 'function') {
-      try {
-        snap = await usersRef.where('role', '==', 'student').get();
-      } catch {
-        snap = await usersRef.get();
-      }
-    } else {
-      snap = await usersRef.get();
+    try {
+      snap = await usersRef
+        .where('role', '==', 'student')
+        .where('status', '==', 'active')
+        .where('institution', '==', trustedInstitution)
+        .get();
+    } catch (err) {
+      console.error('[GoogleDriveService] Scoped section students query failed:', err?.code || err?.name || 'QUERY_FAILED');
+      const wrapped = new Error('Failed to load section students. Please try again.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'QUERY_FAILED';
+      throw wrapped;
     }
 
     const students = [];
     const seenUids = new Set();
-    const seenEmails = new Set();
+    const emailToUids = new Map();
 
     if (snap && snap.forEach) {
       snap.forEach(doc => {
         const d = doc.data();
         if (!d) return;
-        const studentRole = (d.role || '').toLowerCase();
+        const studentRole = String(d.role || '').toLowerCase().trim();
         if (studentRole !== 'student') return;
-        if (d.status && d.status !== 'active') return;
+        if (String(d.status || '').toLowerCase().trim() !== 'active') return;
 
         // Strict fail-closed institution filter using trusted institution
         if (!isSameInstitution(d.institution, trustedInstitution)) return;
@@ -3269,24 +3319,55 @@ export class GoogleDriveService {
         // Section filter
         if (section && d.section && !isMatchingSection(d.section, section)) return;
 
-        const uid = d.uid || doc.id;
-        const email = (d.email || '').toLowerCase().trim();
-        if (seenUids.has(uid) || (email && seenEmails.has(email))) return;
+        const uid = (typeof d.uid === 'string' && d.uid.trim()) ? d.uid.trim() : doc.id;
+        const normEmail = typeof d.email === 'string' ? d.email.trim().toLowerCase() : '';
+
+        if (normEmail) {
+          let uidSet = emailToUids.get(normEmail);
+          if (!uidSet) {
+            uidSet = new Set();
+            emailToUids.set(normEmail, uidSet);
+          }
+          uidSet.add(uid);
+        }
+
+        // Deduplicate genuinely identical UID entries safely
+        if (seenUids.has(uid)) return;
         seenUids.add(uid);
-        if (email) seenEmails.add(email);
 
         students.push({
           id: doc.id,
           uid: uid,
-          name: d.name || (email ? email.split('@')[0] : 'Student'),
+          name: d.name || 'Student',
           roll: d.roll || d.enrollmentNo || d.studentId || '',
           email: d.email || '',
           department: d.department || department || '',
           year: d.year || year || '',
           section: d.section || section || '',
-          institution: d.institution || institution || ''
+          institution: normalizeInstitution(d.institution) || trustedInstitution
         });
       });
+    }
+
+    // Fail closed if distinct active student UIDs share a non-empty normalized email
+    // (never silently drop a UID by alphabetical or document order; zero PII in error).
+    let conflictGroupCount = 0;
+    let affectedUidCount = 0;
+    for (const uidSet of emailToUids.values()) {
+      if (uidSet.size > 1) {
+        conflictGroupCount++;
+        affectedUidCount += uidSet.size;
+      }
+    }
+    if (conflictGroupCount > 0) {
+      const err = new Error(
+        `Conflict: ${conflictGroupCount} ambiguous student identity group(s) detected across ${affectedUidCount} active student profiles sharing an email address. Section roster cannot be returned until duplicate profiles are resolved.`
+      );
+      err.statusCode = 409;
+      err.code = 'ROSTER_IDENTITY_CONFLICT';
+      err.conflictGroupCount = conflictGroupCount;
+      err.affectedUidCount = affectedUidCount;
+      throw err;
     }
 
     // Sort students by roll then name
