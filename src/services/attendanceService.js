@@ -5,12 +5,94 @@ import {
   getDocs, 
   query, 
   where, 
-  writeBatch, 
+  runTransaction,
   setDoc,
   deleteDoc,
   onSnapshot 
 } from 'firebase/firestore';
-import { db } from '../firebase/config.js';
+import { auth, db } from '../firebase/config.js';
+
+function nextMonotonicIsoTimestamp(previousIso = null) {
+  const nowMs = Date.now();
+  if (!previousIso) return new Date(nowMs).toISOString();
+  const prevMs = Date.parse(String(previousIso));
+  if (Number.isNaN(prevMs)) return new Date(nowMs).toISOString();
+  return new Date(Math.max(nowMs, prevMs + 1)).toISOString();
+}
+
+function getApiBaseUrl() {
+  const envUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL);
+  if (typeof envUrl === 'string' && envUrl.trim() !== '') {
+    return envUrl.trim().replace(/\/$/, '');
+  }
+  if (typeof import.meta !== 'undefined' && import.meta.env?.PROD) {
+    return '';
+  }
+  if (typeof window !== 'undefined') {
+    return '';
+  }
+  return 'http://localhost:3001';
+}
+
+async function resolveAuthToken(overrideToken = null) {
+  if (typeof overrideToken === 'string' && overrideToken.trim() !== '') {
+    return overrideToken.trim();
+  }
+  let user = auth?.currentUser;
+  if (!user && auth && typeof auth.onAuthStateChanged === 'function') {
+    user = await new Promise((resolve) => {
+      const unsubscribe = auth.onAuthStateChanged((u) => {
+        if (typeof unsubscribe === 'function') unsubscribe();
+        resolve(u);
+      });
+      setTimeout(() => resolve(null), 2500);
+    });
+  }
+  if (!user) {
+    const err = new Error('You must be signed in to save attendance. Please refresh or sign in again.');
+    err.code = 'unauthenticated';
+    throw err;
+  }
+  return await user.getIdToken();
+}
+
+/**
+ * Strictly parses and validates a teaching period value against TEACHING_PERIODS.
+ * Accepts finite integers or clean numeric integer strings (e.g., 2 or "2").
+ * Rejects booleans, empty/whitespace strings, floats (1.5), break period (5), and out-of-range values.
+ *
+ * @param {number|string} rawPeriod
+ * @returns {number} Validated numeric period
+ */
+export function normalizeTeachingPeriod(rawPeriod) {
+  if (typeof rawPeriod === 'boolean' || rawPeriod === null || rawPeriod === undefined) {
+    throw new Error(`Invalid teaching period: "${rawPeriod}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+  }
+  if (typeof rawPeriod === 'string') {
+    const trimmed = rawPeriod.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`Invalid teaching period: "${rawPeriod}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+    }
+    const parsed = Number(trimmed);
+    if (parsed === BREAK_PERIOD) {
+      throw new Error(`Cannot record attendance for Period ${BREAK_PERIOD}: Period ${BREAK_PERIOD} is reserved as lunch/break and cannot have attendance records.`);
+    }
+    if (!TEACHING_PERIODS.includes(parsed)) {
+      throw new Error(`Invalid teaching period: "${rawPeriod}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+    }
+    return parsed;
+  }
+  if (typeof rawPeriod === 'number' && Number.isInteger(rawPeriod)) {
+    if (rawPeriod === BREAK_PERIOD) {
+      throw new Error(`Cannot record attendance for Period ${BREAK_PERIOD}: Period ${BREAK_PERIOD} is reserved as lunch/break and cannot have attendance records.`);
+    }
+    if (!TEACHING_PERIODS.includes(rawPeriod)) {
+      throw new Error(`Invalid teaching period: "${rawPeriod}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+    }
+    return rawPeriod;
+  }
+  throw new Error(`Invalid teaching period: "${rawPeriod}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+}
 
 /**
  * Generates a stable session ID uniquely identifying the class period session.
@@ -199,139 +281,129 @@ export function deduplicateStudentRoster(students = []) {
 }
 
 /**
- * Persists period attendance for multiple students atomically.
- * Chunks writes in batches of up to 200 items to respect Firestore's 500-op limit.
- * The session metadata document is committed ONLY in the final batch, and any partial
- * chunk writes are rolled back if a later chunk fails.
+ * Saves bulk period attendance atomically through the authenticated Express backend
+ * endpoint (`POST /api/attendance/bulk`) and returns `{ sessionId, summary }`.
+ *
+ * SECURITY & INTEGRITY:
+ * - Never falls back to unsafe direct client Firestore bulk writes on backend failure.
+ * - Server derives authoritative faculty identity, institution, and aggregate totals.
+ * - Enforces optimistic concurrency (`expectedUpdatedAt` / `expectedExists`) on existing sessions.
  */
-export async function savePeriodAttendance({ sessionInfo, studentStatuses, teacherUid }, dbInstance = db) {
-  const { institution, department, year, section, date, period } = sessionInfo || {};
-  const periodNumber = Number(period);
-
-  // Early validation guard: strictly reject break period (Period 5) and any non-teaching period
-  if (!sessionInfo || !TEACHING_PERIODS.includes(periodNumber)) {
-    if (periodNumber === BREAK_PERIOD) {
-      throw new Error(`Cannot record attendance for Period ${BREAK_PERIOD}: Period ${BREAK_PERIOD} is reserved as lunch/break and cannot have attendance records.`);
-    }
-    throw new Error(`Invalid teaching period: "${period}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
+export async function savePeriodAttendanceWithResult({
+  sessionInfo,
+  studentStatuses,
+  teacherUid,
+  expectedUpdatedAt,
+  expectedExists,
+  rosterMode = 'partial',
+  authToken = null,
+  apiBaseUrl = null
+}) {
+  if (!sessionInfo || typeof sessionInfo !== 'object') {
+    throw new Error(`Invalid teaching period: "${sessionInfo?.period}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
   }
-
-  const sessionId = generateSessionId({ ...sessionInfo, period: periodNumber });
-  const markedAt = new Date().toISOString();
+  const periodNumber = normalizeTeachingPeriod(sessionInfo.period);
 
   if (!teacherUid) {
     throw new Error('Teacher UID is required to record attendance.');
   }
 
-  // Strictly validate status and compute exact totals
-  let presentCount = 0;
-  let absentCount = 0;
+  if (!studentStatuses || typeof studentStatuses !== 'object' || Object.keys(studentStatuses).length === 0) {
+    throw new Error('Attendance roster cannot be empty.');
+  }
+
   for (const [studentUid, recordData] of Object.entries(studentStatuses)) {
-    const status = typeof recordData === 'object' ? recordData.status : recordData;
-    if (status === 'Present') {
-      presentCount++;
-    } else if (status === 'Absent') {
-      absentCount++;
-    } else {
+    const status = typeof recordData === 'object' && recordData !== null ? recordData.status : recordData;
+    if (status !== 'Present' && status !== 'Absent') {
       throw new Error(`Invalid attendance status for student ${studentUid}: "${status}". Must be "Present" or "Absent".`);
     }
   }
-  const totalStudents = presentCount + absentCount;
 
-  const entries = Object.entries(studentStatuses);
-  const CHUNK_SIZE = 200;
-  const committedRecordRefs = [];
+  const token = await resolveAuthToken(authToken);
+  const baseUrl = apiBaseUrl !== null ? String(apiBaseUrl).replace(/\/$/, '') : getApiBaseUrl();
 
-  try {
-    for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
-      const chunk = entries.slice(i, i + CHUNK_SIZE);
-      const isLastChunk = (i + CHUNK_SIZE) >= entries.length;
-      const batch = writeBatch(dbInstance);
-      const chunkRefs = [];
-
-      // Write individual student attendance records
-      for (const [studentUid, recordData] of chunk) {
-        const status = typeof recordData === 'object' ? recordData.status : recordData;
-        const studentName = typeof recordData === 'object' ? recordData.name : '';
-        const studentRoll = typeof recordData === 'object' ? recordData.roll : '';
-
-        const recordId = `${sessionId}_${studentUid}`;
-        const recordRef = doc(dbInstance, 'attendance_records', recordId);
-        chunkRefs.push(recordRef);
-
-        const payload = {
-          sessionId,
-          institution,
-          department,
-          year,
-          section,
-          date,
-          period,
-          studentUid,
-          status, // Strictly 'Present' or 'Absent'
-          markedBy: teacherUid,
-          markedAt,
-        };
-        if (studentName) payload.studentName = studentName;
-        if (studentRoll) payload.studentRoll = studentRoll;
-
-        batch.set(recordRef, payload);
-      }
-
-      // Session metadata document is written ONLY in the final batch.
-      // If any prior chunk fails, the session doc is never written,
-      // ensuring partial saves cannot silently appear as a complete session.
-      if (isLastChunk) {
-        const sessionRef = doc(dbInstance, 'attendance_sessions', sessionId);
-        batch.set(sessionRef, {
-          sessionId,
-          institution,
-          department,
-          year,
-          section,
-          date,
-          period,
-          markedBy: teacherUid,
-          markedAt,
-          presentCount,
-          absentCount,
-          totalStudents
-        });
-      }
-
-      await batch.commit();
-      committedRecordRefs.push(...chunkRefs);
-    }
-  } catch (err) {
-    // Attempt rollback of previously committed chunks to prevent partial saves
-    if (committedRecordRefs.length > 0) {
-      try {
-        const rollbackBatch = writeBatch(dbInstance);
-        committedRecordRefs.forEach(ref => rollbackBatch.delete(ref));
-        await rollbackBatch.commit();
-      } catch (rollbackErr) {
-        console.error('Failed to rollback partial attendance records:', rollbackErr);
-      }
-    }
-
-    // Run privacy-preserving write failure diagnostic
-    let diagnostic = null;
-    try {
-      diagnostic = await diagnoseAttendanceWriteError({ sessionInfo, studentStatuses, teacherUid }, err, dbInstance);
-    } catch {
-      // Diagnostic failure shouldn't mask original save error
-    }
-
-    const wrappedError = new Error(`Bulk attendance save failed: ${err.message}. Partial records were reverted.`);
-    wrappedError.code = err?.code || 'permission-denied';
-    wrappedError.originalError = err;
-    if (diagnostic) {
-      wrappedError.diagnostic = diagnostic;
-    }
-    throw wrappedError;
+  const body = {
+    sessionInfo: {
+      institution: sessionInfo.institution,
+      department: sessionInfo.department,
+      year: sessionInfo.year,
+      section: sessionInfo.section,
+      date: sessionInfo.date,
+      period: periodNumber,
+      ...(sessionInfo.subject ? { subject: sessionInfo.subject } : {})
+    },
+    studentStatuses,
+    rosterMode
+  };
+  if (expectedUpdatedAt !== undefined) {
+    body.expectedUpdatedAt = expectedUpdatedAt;
+  }
+  if (expectedExists !== undefined) {
+    body.expectedExists = expectedExists;
   }
 
-  return sessionId;
+  let response;
+  try {
+    response = await fetch(`${baseUrl}/api/attendance/bulk`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify(body)
+    });
+  } catch (networkErr) {
+    const err = new Error(`Failed to reach attendance server: ${networkErr?.message || 'network error'}. Existing attendance was preserved.`);
+    err.code = 'unavailable';
+    throw err;
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data?.success) {
+    const message = data?.error || `Bulk attendance save failed (HTTP ${response.status}).`;
+    const err = new Error(message);
+    err.statusCode = response.status;
+    err.code = data?.code || (response.status === 403 ? 'permission-denied' : 'attendance-save-failed');
+    if (data?.failedStudentUid) err.failedStudentUid = data.failedStudentUid;
+    if (data?.missingActiveCount !== undefined) err.missingActiveCount = data.missingActiveCount;
+    if (data?.activeClassCount !== undefined) err.activeClassCount = data.activeClassCount;
+    throw err;
+  }
+
+  return { sessionId: data.sessionId, summary: data.summary || null };
+}
+
+/**
+ * Backward-compatible wrapper returning `sessionId`.
+ */
+export async function savePeriodAttendance(params) {
+  const result = await savePeriodAttendanceWithResult(params);
+  return result.sessionId;
+}
+
+/**
+ * Reads authoritative session metadata (including `markedAt` version token) for optimistic concurrency.
+ */
+export async function fetchAttendanceSessionMeta(sessionId, dbInstance = db) {
+  if (!sessionId) return { exists: false, markedAt: null };
+  const snap = await getDoc(doc(dbInstance, 'attendance_sessions', sessionId));
+  if (!snap.exists()) {
+    return { exists: false, markedAt: null };
+  }
+  const d = snap.data() || {};
+  return {
+    exists: true,
+    markedAt: typeof d.markedAt === 'string' && d.markedAt.trim() ? d.markedAt.trim() : null,
+    presentCount: d.presentCount,
+    absentCount: d.absentCount,
+    totalStudents: d.totalStudents
+  };
 }
 
 /**
@@ -419,25 +491,13 @@ export async function saveSingleStudentAttendance({
   status, 
   studentName, 
   studentRoll, 
-  teacherUid,
-  allStudentStatuses 
+  teacherUid
 }, dbInstance = db) {
   const { institution, department, year, section, date, period } = sessionInfo || {};
-  const periodNumber = Number(period);
-
-  // Early validation guard: strictly reject break period (Period 5) and any non-teaching period
-  if (!sessionInfo || !TEACHING_PERIODS.includes(periodNumber)) {
-    if (periodNumber === BREAK_PERIOD) {
-      throw new Error(`Cannot record attendance for Period ${BREAK_PERIOD}: Period ${BREAK_PERIOD} is reserved as lunch/break and cannot have attendance records.`);
-    }
+  if (!sessionInfo) {
     throw new Error(`Invalid teaching period: "${period}". Period must be one of [${TEACHING_PERIODS.join(', ')}].`);
   }
-
-  const sessionId = generateSessionId({ ...sessionInfo, period: periodNumber });
-  const recordId = `${sessionId}_${studentUid}`;
-  const recordRef = doc(dbInstance, 'attendance_records', recordId);
-  const sessionRef = doc(dbInstance, 'attendance_sessions', sessionId);
-  const markedAt = new Date().toISOString();
+  const periodNumber = normalizeTeachingPeriod(period);
 
   if (!teacherUid) {
     throw new Error('Teacher UID is required to record attendance.');
@@ -447,73 +507,145 @@ export async function saveSingleStudentAttendance({
     throw new Error(`Invalid attendance status: "${status}". Must be "Present" or "Absent".`);
   }
 
-  // Preserve original session creator if session already exists
-  let sessionCreatorUid = teacherUid;
-  try {
-    const sessionSnap = await getDoc(sessionRef);
-    if (sessionSnap.exists()) {
-      sessionCreatorUid = sessionSnap.data()?.markedBy || teacherUid;
-    }
-  } catch {
-    // Fall back to current teacherUid if session document does not exist yet
-  }
+  const sessionId = generateSessionId({ ...sessionInfo, period: periodNumber });
+  const recordId = `${sessionId}_${studentUid}`;
+  const recordRef = doc(dbInstance, 'attendance_records', recordId);
+  const sessionRef = doc(dbInstance, 'attendance_sessions', sessionId);
 
-  // Recompute consistent session totals
-  let sessionRecords = {};
-  if (allStudentStatuses && typeof allStudentStatuses === 'object' && Object.keys(allStudentStatuses).length > 0) {
-    for (const [uid, stVal] of Object.entries(allStudentStatuses)) {
-      const s = typeof stVal === 'object' ? stVal.status : stVal;
-      if (s === 'Present' || s === 'Absent') {
-        sessionRecords[uid] = s;
+  // Atomically read authoritative session + record state and apply exact delta inside a Firestore transaction.
+  // Never trusts stale caller-supplied aggregate counts; safe under automatic transaction retries.
+  await runTransaction(dbInstance, async (transaction) => {
+    const [sessionSnap, recordSnap] = await Promise.all([
+      transaction.get(sessionRef),
+      transaction.get(recordRef)
+    ]);
+
+    const existingSession = sessionSnap.exists() ? (sessionSnap.data() || {}) : null;
+    const existingRecord = recordSnap.exists() ? (recordSnap.data() || {}) : null;
+    // Strictly advance markedAt even when two edits happen in the same millisecond
+    const markedAt = nextMonotonicIsoTimestamp(existingSession?.markedAt);
+    const previousStatus = existingRecord?.status === 'Present' || existingRecord?.status === 'Absent'
+      ? existingRecord.status
+      : null;
+
+    // Preserve immutable markedBy on existing session; use caller teacherUid when creating a new session
+    const sessionCreatorUid = existingSession?.markedBy || teacherUid;
+
+    // Compute exact counters from authoritative persisted state.
+    // Fail safely on corrupted/inconsistent historical totals instead of concealing via Math.max clamping.
+    let presentCount;
+    let absentCount;
+
+    if (!existingSession) {
+      if (existingRecord) {
+        const err = new Error(
+          'Attendance session summary document is missing for an existing legacy record. Save via bulk attendance reconciliation to rebuild authoritative totals safely.'
+        );
+        err.code = 'SESSION_MISSING_REQUIRES_RECONCILIATION';
+        throw err;
+      }
+      presentCount = status === 'Present' ? 1 : 0;
+      absentCount = status === 'Absent' ? 1 : 0;
+    } else {
+      const storedP = existingSession.presentCount;
+      const storedA = existingSession.absentCount;
+      const storedT = existingSession.totalStudents;
+      const countersValid =
+        typeof storedP === 'number' && Number.isInteger(storedP) && storedP >= 0 &&
+        typeof storedA === 'number' && Number.isInteger(storedA) && storedA >= 0 &&
+        typeof storedT === 'number' && Number.isInteger(storedT) && storedT >= 0 &&
+        storedP + storedA === storedT;
+      if (!countersValid) {
+        const err = new Error(
+          'Existing attendance session totals are inconsistent. Refusing to mask corrupted counters; reconcile via bulk save.'
+        );
+        err.code = 'ATTENDANCE_TOTALS_INCONSISTENT';
+        throw err;
+      }
+
+      presentCount = storedP;
+      absentCount = storedA;
+
+      if (previousStatus === null) {
+        if (status === 'Present') presentCount += 1;
+        else absentCount += 1;
+      } else if (previousStatus !== status) {
+        if (status === 'Present') {
+          if (absentCount === 0) {
+            const err = new Error(
+              'Existing attendance session absentCount is 0 while flipping an Absent record to Present. Reconcile via bulk save.'
+            );
+            err.code = 'ATTENDANCE_TOTALS_INCONSISTENT';
+            throw err;
+          }
+          presentCount += 1;
+          absentCount -= 1;
+        } else {
+          if (presentCount === 0) {
+            const err = new Error(
+              'Existing attendance session presentCount is 0 while flipping a Present record to Absent. Reconcile via bulk save.'
+            );
+            err.code = 'ATTENDANCE_TOTALS_INCONSISTENT';
+            throw err;
+          }
+          absentCount += 1;
+          presentCount -= 1;
+        }
       }
     }
-  } else {
-    sessionRecords = await fetchSessionAttendanceRecords(sessionId, institution, department, dbInstance);
-  }
-  sessionRecords[studentUid] = status;
+    const totalStudents = presentCount + absentCount;
 
-  let presentCount = 0;
-  let absentCount = 0;
-  Object.values(sessionRecords).forEach(val => {
-    if (val === 'Present') presentCount++;
-    else if (val === 'Absent') absentCount++;
+    if (existingRecord) {
+      // Update strictly mutable fields allowed by firestore.rules (preserves existing studentName/studentRoll/subject)
+      transaction.update(recordRef, {
+        status,
+        markedBy: teacherUid,
+        markedAt
+      });
+    } else {
+      const recordPayload = {
+        sessionId,
+        institution,
+        department,
+        year,
+        section,
+        date,
+        period: periodNumber,
+        studentUid,
+        status,
+        markedBy: teacherUid,
+        markedAt,
+      };
+      if (studentName) recordPayload.studentName = studentName;
+      if (studentRoll) recordPayload.studentRoll = studentRoll;
+      transaction.set(recordRef, recordPayload);
+    }
+
+    if (existingSession) {
+      // Update strictly mutable fields allowed by firestore.rules (preserves immutable sessionId/date/period/inst/dept/year/sec/markedBy)
+      transaction.update(sessionRef, {
+        presentCount,
+        absentCount,
+        totalStudents,
+        markedAt
+      });
+    } else {
+      transaction.set(sessionRef, {
+        sessionId,
+        institution,
+        department,
+        year,
+        section,
+        date,
+        period: periodNumber,
+        markedBy: sessionCreatorUid,
+        markedAt,
+        presentCount,
+        absentCount,
+        totalStudents
+      });
+    }
   });
-  const totalStudents = presentCount + absentCount;
-
-  const payload = {
-    sessionId,
-    institution,
-    department,
-    year,
-    section,
-    date,
-    period,
-    studentUid,
-    status, // Strictly validated 'Present' or 'Absent'
-    markedBy: teacherUid,
-    markedAt,
-  };
-  if (studentName) payload.studentName = studentName;
-  if (studentRoll) payload.studentRoll = studentRoll;
-
-  // Atomically persist both the individual record and updated session totals
-  const batch = writeBatch(dbInstance);
-  batch.set(recordRef, payload);
-  batch.set(sessionRef, {
-    sessionId,
-    institution,
-    department,
-    year,
-    section,
-    date,
-    period,
-    markedBy: sessionCreatorUid,
-    markedAt,
-    presentCount,
-    absentCount,
-    totalStudents
-  });
-  await batch.commit();
 
   return recordId;
 }

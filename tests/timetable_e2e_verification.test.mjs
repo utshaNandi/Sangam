@@ -18,9 +18,9 @@ import {
 import {
   createTeacherAllocation,
   fetchTeacherAllocations,
-  savePeriodAttendance,
   fetchStudentsForSection
 } from '../src/services/attendanceService.js';
+import { savePeriodAttendanceDirectForRulesTest as savePeriodAttendance } from './helpers/attendanceRulesTestHelper.mjs';
 
 const rulesPath = path.resolve('firestore.rules');
 const rules = fs.readFileSync(rulesPath, 'utf8');

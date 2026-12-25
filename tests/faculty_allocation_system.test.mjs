@@ -3,7 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where } from 'firebase/firestore';
 import { 
-  savePeriodAttendance, 
   saveSingleStudentAttendance, 
   generateSessionId, 
   fetchStudentsForSection, 
@@ -15,6 +14,7 @@ import {
   buildAcademicHierarchyTree,
   resolveAcademicScope
 } from '../src/services/attendanceService.js';
+import { savePeriodAttendanceDirectForRulesTest as savePeriodAttendance } from './helpers/attendanceRulesTestHelper.mjs';
 
 const buildTree = buildAcademicHierarchyTree;
 
