@@ -1,7 +1,26 @@
 import crypto from 'node:crypto';
 import { OAuth2Client } from 'google-auth-library';
-import { getAdminFirestore } from '../config/firebaseAdmin.js';
+import { getAdminFirestore, isVerifiedDemoMode } from '../config/firebaseAdmin.js';
 import { encrypt, decrypt } from './encryptionService.js';
+import { MockGoogleDriveAdapter } from '../../scripts/demo_drive_adapter.mjs';
+
+let sharedDemoDriveAdapter = null;
+export function isDemoDriveActive() {
+  return process.env.SANGAM_DEMO_MODE === 'true' && isVerifiedDemoMode(process.env);
+}
+export function getDemoDriveAdapter() {
+  if (!isDemoDriveActive()) {
+    throw new Error('DEMO ISOLATION ERROR: MockGoogleDriveAdapter is strictly forbidden outside verified demo mode.');
+  }
+  if (!sharedDemoDriveAdapter) {
+    sharedDemoDriveAdapter = new MockGoogleDriveAdapter({ env: process.env });
+  }
+  return sharedDemoDriveAdapter;
+}
+function extractDemoTeacherUid(accessToken, fallback = 'demo-fac-001') {
+  const raw = String(accessToken || '');
+  return raw.startsWith('mock-demo-token:') ? raw.slice('mock-demo-token:'.length) : fallback;
+}
 import {
   CANONICAL_DEPARTMENT_MAP,
   normalizeInstitution,
@@ -526,6 +545,14 @@ export class GoogleDriveService {
       throw new Error('teacherUid is required to retrieve an access token.');
     }
 
+    if (isDemoDriveActive()) {
+      const record = await this.getIntegration(teacherUid);
+      if (!record || record.status !== 'connected') {
+        throw new Error('No Google Drive integration found for teacher.');
+      }
+      return `mock-demo-token:${teacherUid}`;
+    }
+
     // Handle concurrent refresh requests safely: deduplicate in-flight promises
     if (this.refreshLocks.has(teacherUid)) {
       return await this.refreshLocks.get(teacherUid);
@@ -827,6 +854,12 @@ export class GoogleDriveService {
 
     const targetName = folderName.trim();
 
+    if (isDemoDriveActive()) {
+      const uid = extractDemoTeacherUid(accessToken);
+      const created = getDemoDriveAdapter().createFolder(uid, targetName, { parentFolderId });
+      return { id: created.id, name: created.name, parents: [parentFolderId] };
+    }
+
     if (this.customDriveApi && typeof this.customDriveApi.createSubfolder === 'function') {
       return await this.customDriveApi.createSubfolder(parentFolderId, targetName, accessToken, description);
     }
@@ -893,6 +926,12 @@ export class GoogleDriveService {
 
     const targetName = folderName.trim();
 
+    if (isDemoDriveActive()) {
+      const uid = extractDemoTeacherUid(accessToken, null);
+      const found = getDemoDriveAdapter().findFolderByName(parentFolderId, targetName, uid);
+      return found ? { id: found.id, name: found.name, exists: true } : null;
+    }
+
     if (this.customDriveApi) {
       if (typeof this.customDriveApi.findFolderByName === 'function') {
         return await this.customDriveApi.findFolderByName(parentFolderId, targetName, accessToken);
@@ -946,6 +985,17 @@ export class GoogleDriveService {
       return [];
     }
 
+    if (isDemoDriveActive()) {
+      return getDemoDriveAdapter().listFolderEntries(folderId).map((f) => ({
+        id: f.id,
+        name: f.name,
+        mimeType: f.mimeType,
+        size: Number(f.size || 0),
+        createdTime: f.createdTime,
+        modifiedTime: f.updatedTime || f.createdTime
+      }));
+    }
+
     if (this.customDriveApi) {
       if (typeof this.customDriveApi.listFilesInFolder === 'function') {
         return await this.customDriveApi.listFilesInFolder(folderId, accessToken);
@@ -990,6 +1040,22 @@ export class GoogleDriveService {
   async getFileMetadata(fileId, accessToken) {
     if (!fileId || !accessToken) {
       return null;
+    }
+
+    if (isDemoDriveActive()) {
+      const entry = getDemoDriveAdapter().getEntryMetadata(fileId);
+      if (!entry) return null;
+      return {
+        id: entry.id,
+        name: entry.name,
+        mimeType: entry.mimeType,
+        size: Number(entry.size || 0),
+        trashed: false,
+        exists: true,
+        parents: entry.folderId ? [entry.folderId] : (entry.parentFolderId ? [entry.parentFolderId] : []),
+        createdTime: entry.createdTime || entry.createdAt,
+        modifiedTime: entry.updatedTime || entry.updatedAt || entry.createdAt
+      };
     }
 
     if (this.customDriveApi) {
@@ -1124,6 +1190,11 @@ export class GoogleDriveService {
 
     const targetName = newName.trim();
 
+    if (isDemoDriveActive()) {
+      const updated = getDemoDriveAdapter().renameEntry(fileId, targetName);
+      return { id: updated.id, name: updated.name };
+    }
+
     if (this.customDriveApi) {
       if (typeof this.customDriveApi.updateFileName === 'function') {
         return await this.customDriveApi.updateFileName(fileId, targetName, accessToken);
@@ -1161,6 +1232,21 @@ export class GoogleDriveService {
   async getOrCreateCourseworkFolder(teacherUid, encryptionKey = null) {
     if (!teacherUid || typeof teacherUid !== 'string' || teacherUid.trim() === '') {
       throw new Error('teacherUid is required to manage coursework folder.');
+    }
+
+    if (isDemoDriveActive()) {
+      const record = await this.getIntegration(teacherUid);
+      if (!record || record.status !== 'connected') {
+        throw new Error('No Google Drive integration found for teacher. Please connect Google Drive first.');
+      }
+      const rootFolderId = record.rootFolderId || `mock_root_${teacherUid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      const folder = getDemoDriveAdapter().createFolder(teacherUid, 'Sangam Coursework', { folderId: rootFolderId });
+      const db = this.getDb();
+      await db.collection('faculty_storage_integrations').doc(teacherUid).set(
+        { rootFolderId: folder.id, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+      return { id: folder.id, name: folder.name };
     }
 
     // 1. In-process promise deduplication for concurrent calls on same node instance
@@ -1321,6 +1407,17 @@ export class GoogleDriveService {
     const record = await this.getIntegration(teacherUid);
     if (!record) {
       return { success: true, revoked: false, message: 'No integration found.' };
+    }
+
+    if (isDemoDriveActive()) {
+      getDemoDriveAdapter().disconnect(teacherUid);
+      const db = this.getDb();
+      await db.collection('faculty_storage_integrations').doc(teacherUid).delete();
+      return {
+        success: true,
+        revoked: true,
+        message: 'Mock Google Drive disconnected locally (offline demo mode).'
+      };
     }
 
     let revoked = false;
@@ -1501,6 +1598,18 @@ export class GoogleDriveService {
   async uploadFileToFolder(folderId, fileName, mimeType, fileBuffer, accessToken, metadataExtra = {}) {
     if (!folderId || !fileName || !fileBuffer || !accessToken) {
       throw new Error('folderId, fileName, fileBuffer, and accessToken are required for file upload.');
+    }
+
+    if (isDemoDriveActive()) {
+      const uid = extractDemoTeacherUid(accessToken);
+      const uploaded = getDemoDriveAdapter().uploadFile(uid, {
+        fileName,
+        mimeType: mimeType || 'application/pdf',
+        buffer: Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.from(fileBuffer),
+        folderId,
+        description: metadataExtra?.description || ''
+      });
+      return { id: uploaded.id, name: uploaded.name, mimeType: uploaded.mimeType, size: uploaded.size };
     }
 
     if (this.customDriveApi && typeof this.customDriveApi.uploadFile === 'function') {
@@ -2308,6 +2417,11 @@ export class GoogleDriveService {
   async downloadFile(driveFileId, accessToken) {
     if (!driveFileId || !accessToken) {
       throw new Error('driveFileId and accessToken are required for file download.');
+    }
+
+    if (isDemoDriveActive()) {
+      const { buffer } = getDemoDriveAdapter().downloadByFileId(driveFileId);
+      return buffer;
     }
 
     if (this.customDriveApi) {

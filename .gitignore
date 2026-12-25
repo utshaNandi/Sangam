@@ -18,6 +18,7 @@ dist-ssr
 
 # Firebase emulator local state & debug logs
 .emulator-data/
+firebase-export-*/
 firebase-debug.log
 firestore-debug.log
 auth-debug.log

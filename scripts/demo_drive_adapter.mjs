@@ -335,6 +335,82 @@ export class MockGoogleDriveAdapter {
     return { deleted: true, id };
   }
 
+  findFolderByName(parentFolderId, folderName, teacherUid = null) {
+    assertDemoOrTestRuntime(this.env);
+    const parentId = parentFolderId ? assertSafeIdentifier(parentFolderId, 'parentFolderId') : null;
+    const safeName = sanitizeMockFileName(folderName);
+    const state = this._loadIndex();
+    const match = Object.values(state.folders).find((f) => {
+      if (teacherUid && f.teacherUid !== teacherUid) return false;
+      if (parentId && f.parentFolderId && f.parentFolderId !== parentId) return false;
+      return f.name === safeName;
+    });
+    return match ? { ...match } : null;
+  }
+
+  getEntryMetadata(entryId) {
+    assertDemoOrTestRuntime(this.env);
+    const id = assertSafeIdentifier(entryId, 'entryId');
+    const state = this._loadIndex();
+    if (state.folders[id]) {
+      return { ...state.folders[id], trashed: false };
+    }
+    if (state.files[id]) {
+      return { ...state.files[id], trashed: false };
+    }
+    return null;
+  }
+
+  renameEntry(entryId, newName) {
+    assertDemoOrTestRuntime(this.env);
+    const id = assertSafeIdentifier(entryId, 'entryId');
+    const safeName = sanitizeMockFileName(newName);
+    const state = this._loadIndex();
+    const nowIso = new Date().toISOString();
+    if (state.folders[id]) {
+      state.folders[id] = { ...state.folders[id], name: safeName, updatedAt: nowIso };
+      this._saveIndex(state);
+      return { ...state.folders[id] };
+    }
+    if (state.files[id]) {
+      state.files[id] = { ...state.files[id], name: safeName, updatedTime: nowIso };
+      this._saveIndex(state);
+      return { ...state.files[id] };
+    }
+    const err = new Error(`Mock Drive entry '${id}' not found.`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  downloadByFileId(fileId) {
+    assertDemoOrTestRuntime(this.env);
+    const id = assertSafeIdentifier(fileId, 'fileId');
+    const state = this._loadIndex();
+    const meta = state.files[id];
+    if (!meta) {
+      const err = new Error(`Mock Drive file '${id}' not found.`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const safeStored = assertSafeIdentifier(meta.storedFile, 'storedFile');
+    const targetPath = resolveInsideSandbox(this.filesDir, this.env, safeStored);
+    if (!fs.existsSync(targetPath)) {
+      const err = new Error(`Mock Drive binary for '${id}' is missing.`);
+      err.statusCode = 404;
+      throw err;
+    }
+    return { metadata: { ...meta }, buffer: fs.readFileSync(targetPath) };
+  }
+
+  listFolderEntries(folderId) {
+    assertDemoOrTestRuntime(this.env);
+    const safeFolderId = assertSafeIdentifier(folderId, 'folderId');
+    const state = this._loadIndex();
+    return Object.values(state.files)
+      .filter((f) => f.folderId === safeFolderId)
+      .map((f) => ({ ...f }));
+  }
+
   seedSamplePdf(teacherUid, { fileId, fileName, folderId = null, description = 'Synthetic demo sample PDF' } = {}) {
     assertDemoOrTestRuntime(this.env);
     const id = assertSafeIdentifier(fileId, 'fileId');

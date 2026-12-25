@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:frontend": "node scripts/dev_frontend.mjs",
+    "dev:reset": "node scripts/dev_reset.mjs",
     "server": "node --watch-path=server.js --watch-path=server server.js",
     "build": "vite build",
     "lint": "eslint .",

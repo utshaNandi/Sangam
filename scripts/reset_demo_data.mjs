@@ -10,6 +10,7 @@
  * - Immediately re-seeds the clean synthetic baseline dataset.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEMO_PROJECT_ID } from '../server/config/firebaseAdmin.js';
@@ -19,6 +20,9 @@ import {
   seedDemoData
 } from './seed_demo_data.mjs';
 import { MockGoogleDriveAdapter, DEFAULT_MOCK_DRIVE_ROOT } from './demo_drive_adapter.mjs';
+
+const DEFAULT_EMULATOR_DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.emulator-data');
+const DEFAULT_EXPORT_DIR = path.join(DEFAULT_EMULATOR_DATA_DIR, 'firebase-export');
 
 /**
  * Clears ONLY the `demo-sangam-local` Auth Emulator accounts, Firestore Emulator documents,
@@ -50,9 +54,15 @@ export async function resetDemoData({
     throw new Error(`DEMO RESET ERROR: Failed to clear Firestore Emulator documents (HTTP ${fsRes.status}).`);
   }
 
-  // 3. Clear ONLY the dedicated Mock Drive sandbox directory
+  // 3. Clear ONLY the dedicated Mock Drive sandbox directory (and stale emulator export when using default root)
   const drive = new MockGoogleDriveAdapter({ rootDir: mockDriveRoot, env });
   drive.clearAll();
+  if (path.resolve(mockDriveRoot) === path.resolve(DEFAULT_MOCK_DRIVE_ROOT) && fs.existsSync(DEFAULT_EXPORT_DIR)) {
+    const resolvedExport = path.resolve(DEFAULT_EXPORT_DIR);
+    if (resolvedExport.startsWith(DEFAULT_EMULATOR_DATA_DIR + path.sep)) {
+      fs.rmSync(resolvedExport, { recursive: true, force: true });
+    }
+  }
 
   // 4. Re-seed clean synthetic baseline
   const seedResult = await seedDemoData({ env, now, mockDriveRoot, fetchImpl });

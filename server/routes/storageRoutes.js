@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
-import { googleDriveService, stateManager, isLocalDriveMutationsDisabled } from '../services/googleDriveService.js';
+import { googleDriveService, stateManager, isLocalDriveMutationsDisabled, isDemoDriveActive, getDemoDriveAdapter } from '../services/googleDriveService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
 import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
 
@@ -76,6 +76,16 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
     // 1. Create a cryptographically random, single-use state token bound to teacherUid
     const state = await stateManager.createState(teacherUid);
 
+    // Demo mode: return local offline mock callback URL — NEVER contact Google OAuth
+    if (isDemoDriveActive()) {
+      return res.json({
+        success: true,
+        url: `/api/storage/google/callback?code=mock_demo_oauth_code&state=${encodeURIComponent(state)}`,
+        provider: 'google',
+        mockOnly: true
+      });
+    }
+
     // 2. Generate Google OAuth authorization URL
     const url = googleDriveService.getAuthorizationUrl(state);
 
@@ -108,7 +118,7 @@ router.get('/google/callback', async (req, res) => {
     });
   }
   const { code, state, error } = req.query;
-  let frontendUrl = process.env.FRONTEND_URL;
+  let frontendUrl = isDemoDriveActive() ? 'http://127.0.0.1:5174' : process.env.FRONTEND_URL;
   if (!frontendUrl && process.env.VERCEL) {
     const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || 'esangam.vercel.app';
     frontendUrl = `https://${prodHost}`;
@@ -165,6 +175,45 @@ router.get('/google/callback', async (req, res) => {
   }
 
   try {
+    // Demo mode: complete connection offline via MockGoogleDriveAdapter — never call Google OAuth
+    if (isDemoDriveActive()) {
+      const db = googleDriveService.getDb();
+      const userSnap = await db.collection('users').doc(teacherUid).get();
+      const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+      const accountEmail = userData.email || `${teacherUid}@sangam-demo.example.edu`;
+      const accountName = userData.name || 'Demo Faculty (Mock Drive)';
+      getDemoDriveAdapter().connect(teacherUid, { accountEmail, accountName });
+      const nowIso = new Date().toISOString();
+      await db.collection('faculty_storage_integrations').doc(teacherUid).set({
+        facultyUid: teacherUid,
+        provider: 'google',
+        accountEmail,
+        accountName,
+        status: 'connected',
+        encryptedAccessToken: 'mock-offline-access-placeholder',
+        accessTokenIv: '000000000000000000000000',
+        accessTokenAuthTag: '00000000000000000000000000000000',
+        encryptedRefreshToken: 'mock-offline-refresh-placeholder',
+        refreshTokenIv: '000000000000000000000000',
+        refreshTokenAuthTag: '00000000000000000000000000000000',
+        scope: 'mock-offline-drive-only',
+        tokenExpiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        connectedAt: nowIso,
+        updatedAt: nowIso,
+        lastError: null
+      }, { merge: true });
+
+      if (req.accepts('html')) {
+        return res.redirect(`${frontendUrl}/teacher?storage_status=connected&provider=google`);
+      }
+      return res.json({
+        success: true,
+        message: 'Mock Google Drive connected successfully (offline demo mode).',
+        accountEmail,
+        mockOnly: true
+      });
+    }
+
     // 4. Exchange authorization code for tokens (server-side only)
     const tokens = await googleDriveService.exchangeCodeForTokens(code);
 
@@ -236,7 +285,8 @@ router.get('/status', verifyFirebaseToken, async (req, res) => {
 
     // Validate if the stored integration actually possesses Google Drive scope
     const grantedScopes = (record.scope || '').split(' ');
-    const hasDriveScope = grantedScopes.some(
+    const isDemoMockScope = isDemoDriveActive() && record.scope === 'mock-offline-drive-only';
+    const hasDriveScope = isDemoMockScope || grantedScopes.some(
       (s) => s === 'https://www.googleapis.com/auth/drive.file' || s === 'https://www.googleapis.com/auth/drive'
     );
     const isConnected = record.status === 'connected' && hasDriveScope;
