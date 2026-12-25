@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
-import { googleDriveService, stateManager } from '../services/googleDriveService.js';
+import { googleDriveService, stateManager, isLocalDriveMutationsDisabled } from '../services/googleDriveService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
 import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
 
@@ -20,6 +20,13 @@ const router = storageRouter;
  */
 router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
   try {
+    if (isLocalDriveMutationsDisabled()) {
+      return res.status(403).json({
+        success: false,
+        code: 'LOCAL_DRIVE_MUTATIONS_DISABLED',
+        error: 'Forbidden: Initiating Google Drive OAuth is disabled in local protected mode.'
+      });
+    }
     const teacherUid = req.userId;
     if (!teacherUid) {
       return res.status(401).json({
@@ -93,6 +100,13 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
  * encrypts tokens with AES-256-GCM, and stores integration in Firestore.
  */
 router.get('/google/callback', async (req, res) => {
+  if (isLocalDriveMutationsDisabled()) {
+    return res.status(403).json({
+      success: false,
+      code: 'LOCAL_DRIVE_MUTATIONS_DISABLED',
+      error: 'Forbidden: Google Drive OAuth callback processing is disabled in local protected mode.'
+    });
+  }
   const { code, state, error } = req.query;
   let frontendUrl = process.env.FRONTEND_URL;
   if (!frontendUrl && process.env.VERCEL) {

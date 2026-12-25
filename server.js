@@ -9,7 +9,7 @@ import fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import { getFirebaseAdmin, getAdminFirestore } from './server/config/firebaseAdmin.js';
+import { getFirebaseAdmin, getAdminFirestore, getFirebaseAdminMetadata } from './server/config/firebaseAdmin.js';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from './server/middleware/authMiddleware.js';
 import { validateKey } from './server/services/encryptionService.js';
 import { normalizeInstitution, isSameInstitution } from './server/utils/academicMatchers.js';
@@ -59,6 +59,7 @@ if (process.env.TOKEN_ENCRYPTION_KEY) {
 }
 
 const hasFirebaseAdminCreds = Boolean(
+  (!isProduction && process.env.USE_LOCAL_ADC === 'true') ||
   process.env.GOOGLE_APPLICATION_CREDENTIALS ||
   (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) ||
   process.env.K_SERVICE ||
@@ -159,6 +160,31 @@ const apiRateLimiter = rateLimit({
 });
 
 app.use('/api', apiRateLimiter);
+
+// Development-only read-only safety guard: blocks all mutating API methods
+// when running locally against production data (LOCAL_READ_ONLY_MODE=true).
+// Evaluated dynamically per request so ESM-hoisted test suites (which set NODE_ENV=test
+// after static imports) are never accidentally blocked by a developer's .env.local.
+function checkLocalReadOnlyMode() {
+  const isProdNow = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const isTestNow = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
+  return !isProdNow && !isTestNow && process.env.LOCAL_READ_ONLY_MODE === 'true';
+}
+
+app.use('/api', (req, res, next) => {
+  if (!checkLocalReadOnlyMode()) {
+    return next();
+  }
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    code: 'LOCAL_READ_ONLY_MODE',
+    error: 'Forbidden: Local backend is running in read-only mode to protect production data.'
+  });
+});
 
 // Safe explicit JSON body limit (accommodates current transitional announcement payloads;
 // Phase 4 migrates attachments to Google Drive).
@@ -687,12 +713,24 @@ app.post(
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({
+  const payload = {
     status: 'healthy',
     timestamp: new Date().toISOString(),
     authConfigured: hasFirebaseAdminCreds,
     encryptionConfigured: keyValid
-  });
+  };
+  if (!isProduction) {
+    const meta = getFirebaseAdminMetadata();
+    const roActive = checkLocalReadOnlyMode();
+    payload.readOnlyMode = roActive;
+    payload.driveMutationsDisabled =
+      process.env.DISABLE_GOOGLE_DRIVE_MUTATIONS === 'true' || roActive;
+    payload.oauthCleanupDisabled =
+      process.env.DISABLE_OAUTH_CLEANUP === 'true' || roActive;
+    payload.authMode = meta.authMode;
+    payload.projectId = meta.projectId;
+  }
+  res.json(payload);
 });
 
 // Authenticated session verification endpoint (Protected by verifyFirebaseToken)
@@ -756,12 +794,20 @@ app.use((err, req, res, _next) => {
 });
 
 const PORT = process.env.PORT || 3001;
+const BIND_HOST = process.env.BIND_HOST || (isProduction ? '0.0.0.0' : '127.0.0.1');
 
 let serverInstance = null;
 const isDirectExecution = process.argv[1] && (process.argv[1].endsWith('server.js') || process.argv[1].endsWith('server.mjs'));
 if (isDirectExecution && process.env.NODE_ENV !== 'test') {
-  serverInstance = app.listen(PORT, () => {
-    console.log(`Similarity backend running on port ${PORT}`);
+  if (!isProduction && process.env.USE_LOCAL_ADC === 'true') {
+    const adminApp = getFirebaseAdmin();
+    const meta = getFirebaseAdminMetadata();
+    console.log(
+      `[FirebaseAdmin] Initialized local impersonated ADC for project '${adminApp.options.projectId || meta.projectId}' as '${meta.impersonatedServiceAccount}'.`
+    );
+  }
+  serverInstance = app.listen(PORT, BIND_HOST, () => {
+    console.log(`Sangam backend running at http://${BIND_HOST}:${PORT}${checkLocalReadOnlyMode() ? ' (READ-ONLY MODE)' : ''}`);
   });
 
   const gracefulShutdown = (signal) => {

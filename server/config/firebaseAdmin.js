@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import dotenv from 'dotenv';
 import { getApps, initializeApp, cert, applicationDefault } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -11,6 +13,8 @@ if (fs.existsSync('.env.local')) {
 }
 
 let adminApp = null;
+let initializedAuthMode = 'uninitialized';
+let initializedServiceAccount = null;
 
 /**
  * Resolves the configured Firebase project ID.
@@ -29,8 +33,54 @@ export function getProjectId() {
 }
 
 /**
+ * Resolves the standard gcloud Application Default Credentials file location
+ * without setting or mutating GOOGLE_APPLICATION_CREDENTIALS.
+ */
+function getDefaultAdcPath() {
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    return path.join(process.env.APPDATA, 'gcloud', 'application_default_credentials.json');
+  }
+  return path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json');
+}
+
+/**
+ * Safely inspects ONLY non-secret metadata (type and impersonated service account email)
+ * from the local gcloud ADC JSON file. Never returns tokens or source credentials.
+ */
+export function inspectLocalAdcFile() {
+  const adcPath = getDefaultAdcPath();
+  if (!fs.existsSync(adcPath)) {
+    return { exists: false, type: null, impersonatedServiceAccount: null };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(adcPath, 'utf8'));
+    const type = typeof parsed?.type === 'string' ? parsed.type : null;
+    let impersonatedServiceAccount = null;
+    if (typeof parsed?.service_account_impersonation_url === 'string') {
+      const match = parsed.service_account_impersonation_url.match(/serviceAccounts\/([^:]+):/);
+      impersonatedServiceAccount = match ? match[1] : null;
+    }
+    return { exists: true, type, impersonatedServiceAccount };
+  } catch {
+    return { exists: true, type: 'unreadable', impersonatedServiceAccount: null };
+  }
+}
+
+/**
+ * Returns non-secret metadata about the initialized Firebase Admin credential mode.
+ */
+export function getFirebaseAdminMetadata() {
+  return {
+    projectId: getProjectId(),
+    authMode: initializedAuthMode,
+    impersonatedServiceAccount: initializedServiceAccount
+  };
+}
+
+/**
  * Initializes and returns the Firebase Admin SDK App instance.
  * Supports multiple standard credential sources:
+ * 0. Explicit dev-only impersonated ADC (USE_LOCAL_ADC=true, non-prod only, refuses personal creds).
  * 1. File path via GOOGLE_APPLICATION_CREDENTIALS (loads cert synchronously).
  * 2. Individual environment variables (FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY).
  * 3. Google Cloud hosting platform default credentials (ADC) for GCP runtimes.
@@ -45,6 +95,7 @@ export function getFirebaseAdmin() {
   }
 
   const projectId = getProjectId();
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
 
   // Populate standard environment variables for Google Auth / Firebase libraries
   if (!process.env.GOOGLE_CLOUD_PROJECT) {
@@ -55,6 +106,47 @@ export function getFirebaseAdmin() {
   }
   if (!process.env.FIREBASE_PROJECT_ID) {
     process.env.FIREBASE_PROJECT_ID = projectId;
+  }
+
+  // Option 0: Explicit development-only impersonated ADC (no private key, never uses cert())
+  if (!isProduction && process.env.NODE_ENV !== 'test' && process.env.TEST_MODE !== 'true' && process.env.USE_LOCAL_ADC === 'true') {
+    if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      throw new Error(
+        'FATAL: Unset GOOGLE_APPLICATION_CREDENTIALS when USE_LOCAL_ADC=true. ADC files must not be passed to cert().'
+      );
+    }
+
+    const adcMeta = inspectLocalAdcFile();
+    if (!adcMeta.exists) {
+      throw new Error(
+        'FATAL: USE_LOCAL_ADC=true, but gcloud Application Default Credentials file was not found.'
+      );
+    }
+    if (adcMeta.type !== 'impersonated_service_account') {
+      throw new Error(
+        `FATAL: Refusing local ADC of type '${adcMeta.type}'. Only 'impersonated_service_account' is allowed (personal credentials are blocked).`
+      );
+    }
+    if (!adcMeta.impersonatedServiceAccount) {
+      throw new Error(
+        'FATAL: Local impersonated ADC file is missing a valid service_account_impersonation_url identity.'
+      );
+    }
+
+    const expectedSa = (process.env.LOCAL_ADC_EXPECTED_SERVICE_ACCOUNT || '').trim().toLowerCase();
+    if (expectedSa && adcMeta.impersonatedServiceAccount.toLowerCase() !== expectedSa) {
+      throw new Error(
+        `FATAL: Impersonated service account '${adcMeta.impersonatedServiceAccount}' does not match expected '${expectedSa}'.`
+      );
+    }
+
+    adminApp = initializeApp({
+      credential: applicationDefault(),
+      projectId
+    });
+    initializedAuthMode = 'local_impersonated_adc';
+    initializedServiceAccount = adcMeta.impersonatedServiceAccount;
+    return adminApp;
   }
 
   // Option 1: File path via GOOGLE_APPLICATION_CREDENTIALS
@@ -69,6 +161,7 @@ export function getFirebaseAdmin() {
         credential,
         projectId
       });
+      initializedAuthMode = 'service_account_file';
       return adminApp;
     } catch (error) {
       console.warn('[FirebaseAdmin] Failed to initialize with GOOGLE_APPLICATION_CREDENTIALS:', error.message);
@@ -98,6 +191,7 @@ export function getFirebaseAdmin() {
         }),
         projectId
       });
+      initializedAuthMode = 'service_account_env';
       return adminApp;
     } catch (error) {
       console.warn('[FirebaseAdmin] Failed to initialize with individual service account variables:', error.message);
@@ -116,6 +210,7 @@ export function getFirebaseAdmin() {
         credential: applicationDefault(),
         projectId
       });
+      initializedAuthMode = 'gcp_adc';
       return adminApp;
     } catch (error) {
       console.warn('[FirebaseAdmin] Failed to initialize with GCP applicationDefault:', error.message);
@@ -123,7 +218,6 @@ export function getFirebaseAdmin() {
   }
 
   // Option 4: Project ID only — allowed ONLY in local development / emulator / test environments
-  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   if (isProduction) {
     throw new Error(
       'FATAL: Firebase Admin SDK cannot initialize without service account credentials in production.'
@@ -133,6 +227,7 @@ export function getFirebaseAdmin() {
   adminApp = initializeApp({
     projectId
   });
+  initializedAuthMode = 'project_id_only';
   return adminApp;
 }
 
@@ -156,5 +251,7 @@ export default {
   getProjectId,
   getFirebaseAdmin,
   getAdminAuth,
-  getAdminFirestore
+  getAdminFirestore,
+  inspectLocalAdcFile,
+  getFirebaseAdminMetadata
 };

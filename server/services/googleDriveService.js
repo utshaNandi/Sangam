@@ -89,6 +89,7 @@ export class OAuthStateManager {
    * @returns {Promise<string>} 64-character hexadecimal state token.
    */
   async createState(teacherUid, customDb = null) {
+    assertLocalDriveMutationsAllowed('OAuth state creation');
     if (!teacherUid || typeof teacherUid !== 'string' || teacherUid.trim() === '') {
       throw new Error('teacherUid is required to generate OAuth state.');
     }
@@ -230,10 +231,32 @@ export class OAuthStateManager {
   }
 }
 
+export function isLocalDriveMutationsDisabled() {
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const isTest = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
+  if (isProd || isTest) return false;
+  return process.env.DISABLE_GOOGLE_DRIVE_MUTATIONS === 'true' || process.env.LOCAL_READ_ONLY_MODE === 'true';
+}
+
+function assertLocalDriveMutationsAllowed(actionLabel = 'Google Drive token operation') {
+  if (isLocalDriveMutationsDisabled()) {
+    const err = new Error(
+      `Forbidden: ${actionLabel} is disabled in local protected mode to prevent modifying production credentials.`
+    );
+    err.statusCode = 403;
+    err.code = 'LOCAL_DRIVE_MUTATIONS_DISABLED';
+    throw err;
+  }
+}
+
 export const stateManager = new OAuthStateManager();
 
-// Run periodic cleanup every 15 minutes (non-blocking)
-if (process.env.NODE_ENV !== 'test') {
+// Run periodic cleanup every 15 minutes (non-blocking), disabled in test/local read-only mode
+const isOAuthCleanupDisabled =
+  process.env.NODE_ENV === 'test' ||
+  process.env.DISABLE_OAUTH_CLEANUP === 'true' ||
+  process.env.LOCAL_READ_ONLY_MODE === 'true';
+if (!isOAuthCleanupDisabled) {
   setInterval(() => stateManager.cleanup().catch(() => { }), 15 * 60 * 1000).unref();
 }
 
@@ -419,6 +442,7 @@ export class GoogleDriveService {
    * @param {string} [encryptionKey=null] - Optional encryption key override for testing.
    */
   async saveIntegration(teacherUid, integrationData, encryptionKey = null) {
+    assertLocalDriveMutationsAllowed('Google Drive token creation/overwrite');
     const { tokens, profile } = integrationData;
 
     if (!tokens.access_token) {
@@ -538,6 +562,7 @@ export class GoogleDriveService {
       }
 
       // 2. Token is expired or near expiry (<= 5 min) -> refresh credentials server-side
+      assertLocalDriveMutationsAllowed('Google Drive token refresh');
       if (!record.encryptedRefreshToken || !record.refreshTokenIv || !record.refreshTokenAuthTag) {
         throw new Error('Cannot refresh access token: missing encrypted refresh token.');
       }
@@ -1299,6 +1324,7 @@ export class GoogleDriveService {
     }
 
     let revoked = false;
+    assertLocalDriveMutationsAllowed('Google Drive token deletion/revocation');
 
     // Attempt to decrypt refresh or access token and revoke with Google
     try {
