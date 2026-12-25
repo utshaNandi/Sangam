@@ -1,5 +1,5 @@
 import { SimilarityCheckView } from './SimilarityCheckView';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   uploadAssignmentPdf, 
   getStudentAssignments, 
@@ -13,7 +13,8 @@ import { classes, students, assignments, teacherProfile, markPeriodAttendance } 
 import { Icons } from './Icons';
 import { auth } from '../../firebase/config';
 import { 
-  fetchStudentsForSection, 
+  fetchStudentsForSection,
+  fetchAttendanceRoster,
   fetchAttendanceSessionMeta,
   savePeriodAttendanceWithResult,
   saveSingleStudentAttendance, 
@@ -26,6 +27,7 @@ import {
   BREAK_PERIOD
 } from '../../services/attendanceService';
 import { subscribeClassTimetable, VALID_DAYS } from '../../services/timetableService.js';
+import { normalizeInstitution, getCanonicalDepartment } from '../../utils/academicMatchers.js';
 
 const CANONICAL_DEPARTMENT_MAP = {
   'CSE AI': 'Computer Science',
@@ -1498,48 +1500,31 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
   const rawSection = (group?.path && group.path.length >= 6) 
     ? group.path[5] 
     : (sec.includes('·') ? sec.split('·')[0].trim() : (sec === 'All Sections' ? (activeAlloc?.section || 'Sec A') : sec));
-  const institution = userProfile?.institution || group?.path?.[0] || activeAlloc?.institution || 'UEMK';
-
-  // Canonical mapping from academic hierarchy display branch to Firestore department names
-  const CANONICAL_DEPARTMENT_MAP = {
-    'CSE AI': 'Computer Science',
-    'CSE': 'Computer Science',
-    'Computer Science': 'Computer Science',
-    'IT': 'Information Technology',
-    'Information Technology': 'Information Technology',
-    'ECE': 'Electronics & Communication',
-    'Electronics & Communication': 'Electronics & Communication',
-    'EE': 'Electrical Engineering',
-    'Electrical Engineering': 'Electrical Engineering',
-    'ME': 'Mechanical Engineering',
-    'Mechanical Engineering': 'Mechanical Engineering',
-    'CE': 'Civil Engineering',
-    'Civil Engineering': 'Civil Engineering',
-    'BT': 'Biotechnology',
-    'Biotechnology': 'Biotechnology',
-    'Management': 'Management'
-  };
+  const institution = normalizeInstitution(userProfile?.institution) || normalizeInstitution(activeAlloc?.institution) || normalizeInstitution(group?.path?.[0]) || '';
 
   // Canonical department for Firestore querying, session documents, and rules authorization
-  const canonicalDepartment = CANONICAL_DEPARTMENT_MAP[displayBranch] || userProfile?.department || displayBranch;
-  const date = getTodayDateString();
+  const canonicalDepartment = getCanonicalDepartment(displayBranch) || userProfile?.department || displayBranch;
+  const date = getTodayDateString(new Date(), { institution });
   const teacherUid = userProfile?.uid || auth?.currentUser?.uid || '';
 
-  // Manual teaching period selection: initialized with current period if valid teaching period,
-  // falling back safely to the first teaching period (P1) if currently break period or outside teaching hours.
+  // Manual teaching period selection: initialized from minute-accurate institutional period.
+  // During break (Period 5) or outside teaching hours, stays null so no invalid or unintended
+  // period is automatically selected or submitted.
   const [selectedPeriod, setSelectedPeriod] = useState(() => {
-    const cur = getCurrentPeriod();
-    return (TEACHING_PERIODS && TEACHING_PERIODS.includes(cur)) ? cur : (TEACHING_PERIODS?.[0] || 1);
+    const cur = getCurrentPeriod(new Date(), { institution });
+    return (TEACHING_PERIODS && TEACHING_PERIODS.includes(cur)) ? cur : null;
   });
 
   const [studentsList, setStudentsList] = useState([]);
   const [isLoadingStudents, setIsLoadingStudents] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [attendanceData, setAttendanceData] = useState({});
   const [saveStatus, setSaveStatus] = useState(null); // null | 'saving' | 'saved' | 'error' | 'conflict'
   const [errorMessage, setErrorMessage] = useState('');
   const [hasSavedToday, setHasSavedToday] = useState(false);
   const [sessionVersion, setSessionVersion] = useState({ exists: false, markedAt: null });
   const [reloadNonce, setReloadNonce] = useState(0);
+  const loadRequestIdRef = useRef(0);
 
   const sessionInfo = {
     institution,
@@ -1549,11 +1534,15 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
     date,
     period: selectedPeriod
   };
-  const sessionId = generateSessionId(sessionInfo);
+  const sessionId = (selectedPeriod && TEACHING_PERIODS.includes(selectedPeriod))
+    ? generateSessionId(sessionInfo)
+    : '';
 
   // Load active approved students and existing session records
   useEffect(() => {
     let isCancelled = false;
+    const reqId = ++loadRequestIdRef.current;
+    const isStale = () => isCancelled || reqId !== loadRequestIdRef.current;
 
     async function loadAttendanceData() {
       if (!group && (!allocations || allocations.length === 0)) {
@@ -1561,18 +1550,29 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
         return;
       }
 
-      setIsLoadingStudents(true);
+      // Immediately clear previous class/period state so stale data cannot be shown or submitted
+      setAttendanceData({});
+      setHasSavedToday(false);
+      setSessionVersion({ exists: false, markedAt: null });
+      setSaveStatus(null);
+      setLoadFailed(false);
       setErrorMessage('');
+
+      if (!sessionId) {
+        setIsLoadingStudents(false);
+        return;
+      }
+
+      setIsLoadingStudents(true);
       try {
-        const fetchedStudents = await fetchStudentsForSection({
+        const fetchedStudents = await fetchAttendanceRoster({
           institution,
           department: canonicalDepartment,
           year: effectiveYear,
           section: rawSection
         });
 
-        if (isCancelled) return;
-        setStudentsList(fetchedStudents);
+        if (isStale()) return;
 
         // Fetch existing attendance records + authoritative session version token for optimistic concurrency
         let existingRecords = {};
@@ -1583,6 +1583,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
             fetchAttendanceSessionMeta(sessionId)
           ]);
         } catch (recErr) {
+          if (isStale()) return;
           console.warn('[Attendance:SessionRecordsQueryError]', {
             code: recErr?.code || 'unknown',
             message: recErr?.message || String(recErr),
@@ -1591,9 +1592,16 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
             queryDepartment: canonicalDepartment,
             authUid: auth?.currentUser?.uid || null
           });
+          setStudentsList(fetchedStudents);
+          setAttendanceData({});
+          setSessionVersion({ exists: false, markedAt: null });
+          setLoadFailed(true);
+          setErrorMessage('Could not load existing attendance records or session metadata for this period. Saving is disabled until you retry and load the latest data.');
+          return;
         }
 
-        if (isCancelled) return;
+        if (isStale()) return;
+        setStudentsList(fetchedStudents);
         setSessionVersion({ exists: Boolean(sessionMeta?.exists), markedAt: sessionMeta?.markedAt || null });
 
         if (existingRecords && Object.keys(existingRecords).length > 0) {
@@ -1605,7 +1613,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
           setAttendanceData(mergedData);
           setHasSavedToday(true);
         } else {
-          // Default all loaded students to Present
+          // Verified empty session — safe to default all loaded students to Present
           const initData = {};
           fetchedStudents.forEach(st => {
             initData[st.id] = 'Present';
@@ -1614,7 +1622,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
           setHasSavedToday(false);
         }
       } catch (err) {
-        if (!isCancelled) {
+        if (!isStale()) {
           console.error('[Attendance:StudentRosterQueryError]', {
             code: err?.code || 'unknown',
             message: err?.message || String(err),
@@ -1632,10 +1640,14 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
           const cleanMsg = isPermDenied
             ? 'Permission denied: You are not authorized to view student records for this department.'
             : 'Could not load students. Please verify connection and permissions.';
+          setStudentsList([]);
+          setAttendanceData({});
+          setSessionVersion({ exists: false, markedAt: null });
+          setLoadFailed(true);
           setErrorMessage(cleanMsg);
         }
       } finally {
-        if (!isCancelled) {
+        if (!isStale()) {
           setIsLoadingStudents(false);
         }
       }
@@ -1700,6 +1712,14 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
 
   const handleSaveAttendance = async () => {
     if (studentsList.length === 0) return;
+    if (loadFailed) {
+      setErrorMessage('Cannot save attendance because existing session data failed to load. Click "Retry Loading" first.');
+      return;
+    }
+    if (!selectedPeriod || !TEACHING_PERIODS.includes(Number(selectedPeriod))) {
+      setErrorMessage('Please select a valid teaching period (1–4 or 6–9) before saving attendance.');
+      return;
+    }
     if (!teacherUid) {
       setErrorMessage('Cannot save attendance: Authenticated faculty account required.');
       return;
@@ -1786,6 +1806,42 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
             <p className="text-[#171717] font-bold text-sm">Loading attendance roster for {displayBranch}...</p>
           </div>
           <p className="text-xs text-[#858174]">Fetching student records and past session data from Firestore.</p>
+        </div>
+      );
+    }
+
+    if (!selectedPeriod || !TEACHING_PERIODS.includes(Number(selectedPeriod))) {
+      return (
+        <div className="bg-white/80 rounded-[24px] border border-[#D8D1C3] p-10 text-center shadow-xs">
+          <p className="text-[#171717] font-bold mb-1">No Active Teaching Period</p>
+          <p className="text-xs text-[#858174]">It is currently a break or outside teaching hours. Select a valid teaching period above (Period 1–4 or 6–9) to view or record attendance.</p>
+        </div>
+      );
+    }
+
+    if (loadFailed) {
+      return (
+        <div className="space-y-4">
+          <div className="p-4 bg-[#EFA9D1]/20 border border-[#EFA9D1]/50 text-[#5e193c] text-xs font-semibold rounded-2xl flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <span className="text-sm">⚠️</span>
+              <div>
+                <p className="font-bold mb-0.5">Could Not Load Attendance Data</p>
+                <p className="leading-relaxed">{errorMessage || 'Existing attendance records or session metadata could not be loaded. Saving is disabled to protect existing records.'}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadFailed(false);
+                setErrorMessage('');
+                setReloadNonce(n => n + 1);
+              }}
+              className="shrink-0 text-xs font-bold text-[#171717] bg-white hover:bg-[#F5F2EA] border border-[#D8D1C3] px-3 py-1.5 rounded-lg transition-colors"
+            >
+              Retry Loading
+            </button>
+          </div>
         </div>
       );
     }
@@ -1886,7 +1942,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
               type="button"
               id="save-attendance-btn"
               onClick={handleSaveAttendance} 
-              disabled={saveStatus === 'saving' || studentsList.length === 0}
+              disabled={saveStatus === 'saving' || isLoadingStudents || loadFailed || !selectedPeriod || studentsList.length === 0}
               className="px-5 py-2 bg-[#171717] hover:bg-[#2b2b2b] text-[#F8F3E6] text-xs font-bold rounded-xl shadow-xs hover:shadow transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 active:scale-95"
             >
               {saveStatus === 'saving' ? (
@@ -1956,7 +2012,7 @@ export function AttendanceView({ group, userProfile, allocations = [], isLoading
           <button 
             type="button"
             onClick={handleSaveAttendance} 
-            disabled={saveStatus === 'saving' || studentsList.length === 0}
+            disabled={saveStatus === 'saving' || isLoadingStudents || loadFailed || !selectedPeriod || studentsList.length === 0}
             className="w-full sm:w-auto px-6 py-2.5 bg-[#171717] hover:bg-[#2b2b2b] text-[#F8F3E6] text-xs font-bold rounded-xl shadow-xs hover:shadow transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 active:scale-95"
           >
             {saveStatus === 'saving' ? (

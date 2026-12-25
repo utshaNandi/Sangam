@@ -1071,6 +1071,7 @@ try {
     let rejectedByRules = false;
     try {
       await fetchStudentsForSection({
+        institution: 'UEMK',
         department: 'CSE AI',
         year: '2nd Year',
         section: 'Sec C'
@@ -1115,6 +1116,7 @@ try {
     let unwhitelistedRejected = false;
     try {
       await fetchStudentsForSection({
+        institution: 'UEMK',
         department: 'CSE AI',
         year: '2nd Year',
         section: 'Sec C'
@@ -1192,6 +1194,7 @@ try {
     let miskeyedRejected = false;
     try {
       await fetchStudentsForSection({
+        institution: 'UEMK',
         department: 'CSE AI',
         year: '2nd Year',
         section: 'Sec C'

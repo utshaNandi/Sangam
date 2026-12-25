@@ -22,12 +22,13 @@ export default function AcademicSpacesView({
 }) {
   // Strictly rely on real allocations passed from backend
   const effectiveAllocations = Array.isArray(allocations) ? allocations : [];
-  const tree = buildAcademicHierarchyTree(effectiveAllocations, userProfile?.institution || 'UEMK');
+  const tree = buildAcademicHierarchyTree(effectiveAllocations, userProfile?.institution || null);
   const [selectedGroup, setSelectedGroup] = useState(null);
 
   useEffect(() => {
     if (studyMaterialHandoff?.department && studyMaterialHandoff?.year) {
-      const inst = userProfile?.institution || 'UEMK';
+      const inst = (userProfile?.institution || '').trim();
+      if (!inst) return;
       setSelectedGroup({
         name: "Study Material",
         isStudyMaterial: true,
@@ -48,7 +49,7 @@ export default function AcademicSpacesView({
   };
 
   const primaryDept = effectiveAllocations[0]?.department || userProfile?.department || 'CSE AI';
-  const inst = userProfile?.institution || 'UEMK';
+  const inst = (userProfile?.institution || '').trim();
 
   const [expandedPaths, setExpandedPaths] = useState(() => {
     if (embedded) {
