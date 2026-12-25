@@ -940,7 +940,7 @@ try {
     assert.strictEqual(serialized.includes('refreshTokenAuthTag'), false);
   });
 
-  await runAsyncTest('[REGRESSION] 4.10: Regression: POST /api/similarity handles PDF multipart uploads and unlinks files', async () => {
+  await runAsyncTest('[REGRESSION] 4.10: Regression: POST /api/similarity requires Firebase Auth (401 without token)', async () => {
     const formData = new FormData();
     const pdfBlobA = new Blob(['%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF'], { type: 'application/pdf' });
     const pdfBlobB = new Blob(['%PDF-1.4\n2 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF'], { type: 'application/pdf' });
@@ -953,10 +953,10 @@ try {
       body: formData
     });
 
-    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.status, 401);
     const data = await res.json();
-    assert.strictEqual(data.success, true);
-    assert.ok(data.report);
+    assert.strictEqual(data.success, false);
+    assert.ok(data.error.includes('Missing Authorization header'));
   });
 
   await runAsyncTest('[INTEGRATION] 4.11: POST /api/storage/google/init-folder requires Firebase Auth (401 without token)', async () => {

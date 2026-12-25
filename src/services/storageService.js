@@ -2,8 +2,11 @@ import { auth } from '../firebase/config.js';
 
 /**
  * Returns the configured Express backend base URL.
- * Defaults to http://localhost:3001 in local development.
- * In a production reverse-proxy environment, VITE_API_BASE_URL can be set to '' or the production origin.
+ * - In production Vite builds, returns '' for same-origin relative URLs on Vercel.
+ * - In browser dev environments, returns '' so requests go through the Vite /api proxy
+ *   (controlled by VITE_DEV_API_PROXY_TARGET: localhost:3001 or https://esangam.vercel.app).
+ * - In Node.js / test environments (where window is undefined), defaults to http://localhost:3001.
+ * - If VITE_API_BASE_URL is explicitly configured, it is honored.
  */
 export function getApiBaseUrl() {
   const envUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL);
@@ -14,7 +17,11 @@ export function getApiBaseUrl() {
   if (typeof import.meta !== 'undefined' && import.meta.env?.PROD) {
     return '';
   }
-  // In local development or test environments, default to http://localhost:3001
+  // In browser dev environments, use relative URLs ('') so Vite dev proxy handles routing cleanly
+  if (typeof window !== 'undefined') {
+    return '';
+  }
+  // In Node.js / test environments, default to http://localhost:3001
   return 'http://localhost:3001';
 }
 
@@ -151,7 +158,7 @@ export async function uploadAssignmentPdf({
     throw err;
   }
 
-  const MAX_SIZE = 10 * 1024 * 1024; // 10MB
+  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
   if (file.size > MAX_SIZE) {
     const err = new Error('The selected PDF file exceeds the 10MB limit.');
     err.code = 'LIMIT_FILE_SIZE';
@@ -272,7 +279,7 @@ export async function submitStudentAssignment({
     throw err;
   }
 
-  const MAX_SIZE = 10 * 1024 * 1024; // 10MB
+  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
   if (file.size > MAX_SIZE) {
     const err = new Error('The selected PDF file exceeds the 10MB limit.');
     err.code = 'LIMIT_FILE_SIZE';

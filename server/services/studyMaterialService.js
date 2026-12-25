@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
+import { googleDriveService } from './googleDriveService.js';
 import {
-  googleDriveService,
+  normalizeInstitution,
+  isSameInstitution,
+  assertSameInstitution,
   isMatchingDepartment,
-  isMatchingSection
-} from './googleDriveService.js';
-import { isMatchingYear } from './announcementService.js';
+  isMatchingSection,
+  isMatchingYear
+} from '../utils/academicMatchers.js';
+import { validatePdfBuffer } from '../utils/fileValidation.js';
 import { subjectService } from './subjectService.js';
 
 export const VALID_STUDY_MATERIAL_CATEGORIES = [
@@ -482,6 +486,15 @@ export class StudyMaterialService {
       throw err;
     }
 
+    const callerInstitution = normalizeInstitution(userData.institution);
+    if (!callerInstitution) {
+      const err = new Error('Forbidden: User profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
+    assertSameInstitution(callerInstitution, subjectData.institution, 'Forbidden: Subject belongs to another institution.');
+
     // 5. Verify Teacher's Class Allocation (unless Director)
     if (role === 'faculty' || role === 'teacher') {
       const allocsSnap = await db.collection('teacher_allocations')
@@ -490,10 +503,10 @@ export class StudyMaterialService {
 
       const activeAllocations = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a.authorized !== false);
+        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
 
       const hasClassAllocation = activeAllocations.some(alloc => {
-        const instOk = !alloc.institution || alloc.institution === subjectData.institution;
+        const instOk = isSameInstitution(alloc.institution, callerInstitution);
         const deptOk = isMatchingDepartment(alloc.department, department);
         const yrOk = isMatchingYear(alloc.year, year);
         const secOk = !isSectionScope || !alloc.section || isMatchingSection(alloc.section, section);
@@ -559,7 +572,7 @@ export class StudyMaterialService {
       subjectId: subjectData.id || subjectId,
       subjectName: subjectData.name || '',
       subjectCode: subjectData.code || '',
-      institution: userData.institution || subjectData.institution || 'UEMK',
+      institution: callerInstitution,
       department,
       year,
       scope,
@@ -630,10 +643,15 @@ export class StudyMaterialService {
     const role = (caller.role || '').toLowerCase();
     const db = this.getDb();
 
-    let queryRef = db.collection('study_materials');
-    if (caller.institution) {
-      queryRef = queryRef.where('institution', '==', caller.institution);
+    const callerInstitution = normalizeInstitution(caller.institution);
+    if (!callerInstitution) {
+      const err = new Error('Forbidden: User profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
     }
+
+    let queryRef = db.collection('study_materials').where('institution', '==', callerInstitution);
     if (subjectId) {
       queryRef = queryRef.where('subjectId', '==', subjectId.trim());
     }
@@ -653,7 +671,7 @@ export class StudyMaterialService {
       //    - Section-specific materials: Strictly require matching section.
       materials = materials.filter(m => {
         if (!m.isPublished) return false;
-        if (caller.institution && m.institution && caller.institution !== m.institution) return false;
+        if (!isSameInstitution(callerInstitution, m.institution)) return false;
         if (!isMatchingDepartment(caller.department, m.department)) return false;
         if (!isMatchingYear(caller.year, m.year)) return false;
 
@@ -668,13 +686,13 @@ export class StudyMaterialService {
     } else if (role === 'faculty' || role === 'teacher') {
       // Teachers see:
       // 1. All materials they authored (published and unpublished).
-      // 2. Published materials for their department.
+      // 2. Published materials for their department within the same institution.
       materials = materials.filter(m => {
+        if (!isSameInstitution(callerInstitution, m.institution)) return false;
         const isAuthor = m.teacherUid === callerUid;
         if (isAuthor) return true;
 
         if (!m.isPublished) return false;
-        if (caller.institution && m.institution && caller.institution !== m.institution) return false;
         return isMatchingDepartment(caller.department, m.department);
       });
 
@@ -792,18 +810,23 @@ export class StudyMaterialService {
       throw err;
     }
 
-    const db = this.getDb();
-    let queryRef = db.collection('study_materials');
-
-    if (caller.institution) {
-      queryRef = queryRef.where('institution', '==', caller.institution);
+    const callerInstitution = normalizeInstitution(caller.institution);
+    if (!callerInstitution) {
+      const err = new Error('Forbidden: User profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
     }
+
+    const db = this.getDb();
+    let queryRef = db.collection('study_materials').where('institution', '==', callerInstitution);
     if (subjectId) {
       queryRef = queryRef.where('subjectId', '==', subjectId.trim());
     }
 
     const snapshot = await queryRef.get();
     let materials = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    materials = materials.filter(m => isSameInstitution(callerInstitution, m.institution));
 
     // Role-based scoping for faculty/teacher
     if (role === 'faculty' || role === 'teacher') {
@@ -925,16 +948,20 @@ export class StudyMaterialService {
       throw err;
     }
 
+    const callerInstitution = normalizeInstitution(caller.institution);
+    if (!callerInstitution) {
+      const err = new Error('Forbidden: Student profile is missing a valid institution assignment.');
+      err.statusCode = 403;
+      err.code = 'MISSING_INSTITUTION';
+      throw err;
+    }
+
     const studentDept = caller.department || department;
     const studentYear = caller.year || year;
     const studentSec = caller.section || section;
 
     const db = this.getDb();
-    let queryRef = db.collection('study_materials');
-
-    if (caller.institution) {
-      queryRef = queryRef.where('institution', '==', caller.institution);
-    }
+    let queryRef = db.collection('study_materials').where('institution', '==', callerInstitution);
     if (subjectId) {
       queryRef = queryRef.where('subjectId', '==', subjectId.trim());
     }
@@ -942,9 +969,9 @@ export class StudyMaterialService {
     const snapshot = await queryRef.get();
     let materials = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
 
-    // Filter strictly to student's academic scope
+    // Filter strictly to student's academic scope (fail-closed institution)
     materials = materials.filter(m => {
-      if (caller.institution && m.institution && caller.institution !== m.institution) return false;
+      if (!isSameInstitution(callerInstitution, m.institution)) return false;
       if (!isMatchingDepartment(studentDept, m.department)) return false;
       if (!isMatchingYear(studentYear, m.year)) return false;
 
@@ -1035,18 +1062,14 @@ export class StudyMaterialService {
       }
     }
 
-    // Role-based access validation
+    // Role-based access validation (fail-closed institution isolation)
+    assertSameInstitution(caller.institution, material.institution, 'Forbidden: Institution mismatch.');
+
     if (role === 'student') {
       if (!material.isPublished) {
         const err = new Error('Forbidden: This study material is not published.');
         err.statusCode = 403;
         err.code = 'MATERIAL_UNPUBLISHED';
-        throw err;
-      }
-      if (caller.institution && material.institution && caller.institution !== material.institution) {
-        const err = new Error('Forbidden: Institution mismatch.');
-        err.statusCode = 403;
-        err.code = 'FORBIDDEN_SCOPE';
         throw err;
       }
       if (!isMatchingDepartment(caller.department, material.department)) {
@@ -1075,21 +1098,18 @@ export class StudyMaterialService {
           err.code = 'MATERIAL_UNPUBLISHED';
           throw err;
         }
-        if (caller.institution && material.institution && caller.institution !== material.institution) {
-          const err = new Error('Forbidden: Institution mismatch.');
+        if (!isMatchingDepartment(caller.department, material.department)) {
+          const err = new Error('Forbidden: Department mismatch.');
           err.statusCode = 403;
           err.code = 'FORBIDDEN_SCOPE';
           throw err;
         }
       }
-    } else {
-      // Director: Institution check
-      if (caller.institution && material.institution && caller.institution !== material.institution) {
-        const err = new Error('Forbidden: Institution mismatch.');
-        err.statusCode = 403;
-        err.code = 'FORBIDDEN_SCOPE';
-        throw err;
-      }
+    } else if (role !== 'director' && role !== 'admin') {
+      const err = new Error('Forbidden: Insufficient role to access study material.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
     }
 
     // Authoritative live Drive verification for Drive-backed materials
@@ -1220,6 +1240,13 @@ export class StudyMaterialService {
 
     const material = docSnap.data();
 
+    // Fail-closed institution boundary check
+    assertSameInstitution(
+      caller.institution,
+      material.institution,
+      'Forbidden: Cannot modify publication status for a study material in another institution.'
+    );
+
     // Authority Check: Owning teacher or Director only
     const isOwner = material.teacherUid === callerUid;
     const isDirector = role === 'director' || role === 'admin';
@@ -1342,6 +1369,13 @@ export class StudyMaterialService {
     }
 
     const material = docSnap.data();
+
+    // Fail-closed institution boundary check
+    assertSameInstitution(
+      caller.institution,
+      material.institution,
+      'Forbidden: Cannot delete a study material belonging to another institution.'
+    );
 
     // Authority Check: Owning teacher or Director only
     const isOwner = material.teacherUid === callerUid;
@@ -1548,30 +1582,11 @@ export class StudyMaterialService {
       throw err;
     }
 
-    if (!fileBuffer || !Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
-      const err = new Error('A valid, non-empty PDF file buffer is required.');
-      err.statusCode = 400;
-      err.code = 'INVALID_FILE';
-      throw err;
-    }
-
-    const cleanFileName = (originalFileName || 'document.pdf').trim();
-    const isPdf = cleanFileName.toLowerCase().endsWith('.pdf') || (mimeType && mimeType.toLowerCase().includes('pdf'));
-    if (!isPdf) {
-      const err = new Error('Only PDF documents (.pdf) are supported in the Faculty Drive Library.');
-      err.statusCode = 400;
-      err.code = 'INVALID_FILE_TYPE';
-      throw err;
-    }
-
-    const actualSize = fileSize || fileBuffer.length;
-    const MAX_SIZE = 25 * 1024 * 1024; // 25 MB
-    if (actualSize > MAX_SIZE) {
-      const err = new Error('File size exceeds maximum allowed limit of 25MB.');
-      err.statusCode = 413;
-      err.code = 'FILE_TOO_LARGE';
-      throw err;
-    }
+    const validated = validatePdfBuffer(fileBuffer, originalFileName, mimeType, {
+      maxSizeBytes: 25 * 1024 * 1024
+    });
+    const cleanFileName = validated.originalFileName;
+    const actualSize = fileSize || validated.fileSize;
 
     if (!subjectId || typeof subjectId !== 'string' || !subjectId.trim()) {
       const err = new Error('subjectId is required.');
@@ -1775,6 +1790,12 @@ export class StudyMaterialService {
       throw err;
     }
 
+    assertSameInstitution(
+      userData.institution,
+      subject.institution,
+      'Forbidden: Cannot publish study material for a subject in another institution.'
+    );
+
     // Verify teacher's class allocation in teacher_allocations (unless Director)
     if (role === 'faculty' || role === 'teacher') {
       const allocsSnap = await db.collection('teacher_allocations')
@@ -1783,10 +1804,10 @@ export class StudyMaterialService {
 
       const activeAllocations = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a.authorized !== false);
+        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
 
       const hasClassAllocation = activeAllocations.some(alloc => {
-        const instOk = !alloc.institution || alloc.institution === subject.institution;
+        const instOk = isSameInstitution(alloc.institution, subject.institution);
         const deptOk = isMatchingDepartment(alloc.department, subject.department);
         const yrOk = isMatchingYear(alloc.year, subject.year);
         const secOk = !isSectionScope || !alloc.section || isMatchingSection(alloc.section, cleanSection);

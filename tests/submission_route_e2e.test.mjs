@@ -647,7 +647,7 @@ async function runAll() {
       assert.strictEqual(res.json.status, 'healthy');
     });
 
-    await runTest('6.6: POST /api/similarity handles multipart upload and unlinks files', async () => {
+    await runTest('6.6: POST /api/similarity requires Firebase Auth (401 without token)', async () => {
       const boundary = `----SimBoundary${Date.now()}`;
       const partA = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="fileA"; filename="a.pdf"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4 fileA content\r\n`);
       const partB = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="fileB"; filename="b.pdf"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4 fileB content\r\n--${boundary}--\r\n`);
@@ -661,8 +661,8 @@ async function runAll() {
         body
       });
 
-      // Without Gemini API key it returns 500 or AI error, but the route is reached and parses multipart correctly
-      assert.ok([200, 500].includes(res.status), `Similarity route must be reached (received ${res.status})`);
+      assert.strictEqual(res.status, 401, `Unauthenticated similarity route must return 401 (received ${res.status})`);
+      assert.strictEqual(res.json?.success, false);
     });
 
   } finally {

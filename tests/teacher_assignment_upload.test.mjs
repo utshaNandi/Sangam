@@ -1440,7 +1440,7 @@ try {
     assert.strictEqual(res.json.status, 'healthy');
   });
 
-  await runAsyncTest('[REGRESSION] 6.2: POST /api/similarity processes PDF multipart upload and unlinks files', async () => {
+  await runAsyncTest('[REGRESSION] 6.2: POST /api/similarity requires Firebase Auth (401 without token)', async () => {
     const fileA = createMinimalPdfBuffer('Doc A content');
     const fileB = createMinimalPdfBuffer('Doc B content');
 
@@ -1463,9 +1463,8 @@ try {
       body
     });
 
-    assert.strictEqual(res.statusCode, 200);
-    assert.strictEqual(res.json.success, true);
-    assert.ok(res.json.report);
+    assert.strictEqual(res.statusCode, 401);
+    assert.strictEqual(res.json.success, false);
   });
 } finally {
   await stopTestServer();

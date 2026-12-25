@@ -214,6 +214,7 @@ async function runTestSuite() {
     alloc_sarah_1: {
       id: 'alloc_sarah_1',
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
       section: 'Section A',
@@ -223,6 +224,7 @@ async function runTestSuite() {
     alloc_sarah_empty: {
       id: 'alloc_sarah_empty',
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '3rd Year',
       section: 'Section C',

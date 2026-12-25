@@ -1,156 +1,35 @@
 import crypto from 'node:crypto';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
 import {
-  CANONICAL_DEPARTMENT_MAP as BASE_CANONICAL_DEPARTMENT_MAP,
-  isMatchingDepartment as baseIsMatchingDepartment,
-  isMatchingSection
-} from './googleDriveService.js';
+  CANONICAL_DEPARTMENT_MAP,
+  normalizeDeptStr,
+  getCanonicalDepartment,
+  getDepartmentAliases,
+  isSameInstitution,
+  normalizeInstitution,
+  isMatchingDepartment,
+  isMatchingSection,
+  isMatchingYear
+} from '../utils/academicMatchers.js';
+import {
+  validateAnnouncementAttachmentUrl,
+  sanitizeFileName,
+  MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES,
+  MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES
+} from '../utils/fileValidation.js';
 
-export const CANONICAL_DEPARTMENT_MAP = {
-  ...BASE_CANONICAL_DEPARTMENT_MAP,
-  'Computer Science and Engineering': 'Computer Science',
-  'Computer Science & Engineering': 'Computer Science',
-  'Electronics and Communication Engineering': 'Electronics & Communication',
-  'Electronics & Communication Engineering': 'Electronics & Communication',
-  'Electronics and Communication': 'Electronics & Communication',
-  'Mechanical': 'Mechanical Engineering',
-  'Civil': 'Civil Engineering',
-  'Electrical': 'Electrical Engineering',
-  'Biotech': 'Biotechnology',
-  'Information Tech': 'Information Technology',
-  'CSE': 'Computer Science',
-  'IT': 'Information Technology',
-  'ECE': 'Electronics & Communication',
-  'EE': 'Electrical Engineering',
-  'ME': 'Mechanical Engineering',
-  'CE': 'Civil Engineering',
-  'BT': 'Biotechnology'
+const ALLOWED_ANNOUNCEMENT_CATEGORIES = new Set([
+  'general', 'academic', 'routine', 'exam', 'event', 'administrative', 'notice'
+]);
+
+export {
+  CANONICAL_DEPARTMENT_MAP,
+  normalizeDeptStr,
+  getCanonicalDepartment,
+  getDepartmentAliases
 };
 
-export const normalizeDeptStr = (str) =>
-  String(str || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-
-export function getCanonicalDepartment(dept) {
-  if (!dept) return '';
-  const norm = normalizeDeptStr(dept);
-
-  if (norm === 'cse' || norm === 'computerscience' || norm === 'computerscienceandengineering' || norm === 'computerscienceengineering' || norm === 'cseengineering' || norm === 'cs') {
-    return 'Computer Science';
-  }
-  if (norm === 'cseai' || norm === 'computerscienceartificialintelligence' || norm === 'computerscienceengineeringartificialintelligence') {
-    return 'Computer Science';
-  }
-  if (norm === 'it' || norm === 'informationtechnology' || norm === 'informationtech' || norm === 'itengineering' || norm === 'infotech') {
-    return 'Information Technology';
-  }
-  if (
-    norm === 'ece' ||
-    norm === 'electronicscommunication' ||
-    norm === 'electronicsandcommunication' ||
-    norm === 'electronicsandcommunicationengineering' ||
-    norm === 'electronicscommunicationengineering' ||
-    norm === 'eceengineering'
-  ) {
-    return 'Electronics & Communication';
-  }
-  if (norm === 'ee' || norm === 'electrical' || norm === 'electricalengineering' || norm === 'eeengineering') {
-    return 'Electrical Engineering';
-  }
-  if (norm === 'me' || norm === 'mech' || norm === 'mechanical' || norm === 'mechanicalengineering' || norm === 'meengineering') {
-    return 'Mechanical Engineering';
-  }
-  if (norm === 'ce' || norm === 'civil' || norm === 'civilengineering' || norm === 'ceengineering') {
-    return 'Civil Engineering';
-  }
-  if (norm === 'bt' || norm === 'biotech' || norm === 'biotechnology' || norm === 'biotechnologyengineering' || norm === 'btengineering') {
-    return 'Biotechnology';
-  }
-  if (norm === 'management' || norm === 'businessadministration' || norm === 'mba' || norm === 'bba' || norm === 'business' || norm === 'mgmt') {
-    return 'Management';
-  }
-
-  const direct = CANONICAL_DEPARTMENT_MAP[dept];
-  if (direct) return direct;
-
-  for (const [key, val] of Object.entries(CANONICAL_DEPARTMENT_MAP)) {
-    if (normalizeDeptStr(key) === norm) {
-      return val;
-    }
-  }
-
-  return String(dept).trim();
-}
-
-/**
- * Returns all recognized alias strings for a given department.
- */
-export function getDepartmentAliases(dept) {
-  if (!dept) return [];
-  const c = getCanonicalDepartment(dept);
-  const normC = normalizeDeptStr(c);
-  const normD = normalizeDeptStr(dept);
-  const set = new Set();
-  set.add(dept);
-  if (c) set.add(c);
-
-  for (const [key, val] of Object.entries(CANONICAL_DEPARTMENT_MAP)) {
-    if (
-      normalizeDeptStr(val) === normC ||
-      normalizeDeptStr(key) === normC ||
-      normalizeDeptStr(val) === normD ||
-      normalizeDeptStr(key) === normD
-    ) {
-      set.add(key);
-      set.add(val);
-    }
-  }
-  return Array.from(set);
-}
-
-/**
- * Checks if two department names match directly or via canonical department aliases.
- */
-export function isMatchingDepartment(d1, d2) {
-  if (!d1 || !d2) return false;
-  if (d1 === d2) return true;
-  const n1 = normalizeDeptStr(d1);
-  const n2 = normalizeDeptStr(d2);
-  if (n1 === n2) return true;
-
-  const c1 = getCanonicalDepartment(d1);
-  const c2 = getCanonicalDepartment(d2);
-  if (c1 && c2 && normalizeDeptStr(c1) === normalizeDeptStr(c2)) return true;
-
-  const m1 = CANONICAL_DEPARTMENT_MAP[d1] || d1;
-  const m2 = CANONICAL_DEPARTMENT_MAP[d2] || d2;
-  if (m1 === m2 || normalizeDeptStr(m1) === normalizeDeptStr(m2)) return true;
-
-  return Boolean(baseIsMatchingDepartment(d1, d2));
-}
-
-/**
- * Authoritatively compares two year strings (e.g. '1st Year' vs '1st Year', '1st' vs '1st Year', '1' vs '1st Year').
- *
- * @param {string} y1
- * @param {string} y2
- * @returns {boolean}
- */
-export function isMatchingYear(y1, y2) {
-  if (!y1 || !y2) return false;
-  const s1 = String(y1).trim().toLowerCase();
-  const s2 = String(y2).trim().toLowerCase();
-  if (s1 === s2) return true;
-
-  // Extract digits (e.g. 1 from '1st Year' or '1')
-  const d1 = s1.match(/\d+/)?.[0];
-  const d2 = s2.match(/\d+/)?.[0];
-  if (d1 && d2 && d1 === d2) {
-    return true;
-  }
-  return false;
-}
+export { isMatchingDepartment, isMatchingYear, isMatchingSection };
 
 /**
  * Normalizes an announcement timestamp into epoch milliseconds.
@@ -286,9 +165,9 @@ export function isValidActiveAllocation(data, teacherUid = null, institution = n
     }
   }
 
-  // 6. Institution matching: cannot authorize an allocation from a different institution
-  if (institution && data.institution) {
-    if (String(data.institution).trim() !== String(institution).trim()) {
+  // 6. Institution matching (fail-closed when expected institution is supplied)
+  if (institution) {
+    if (!isSameInstitution(institution, data.institution)) {
       return false;
     }
   }
@@ -615,7 +494,9 @@ export class AnnouncementService {
       throw err;
     }
 
-    // Attachment validation
+    // Strict transitional attachment validation (ADR-4):
+    // HTTPS external URLs only, blocked dangerous schemes, inline data URIs restricted
+    // to PNG/JPEG/WebP/PDF base64 <= 500 KB decoded with magic-byte check, plus aggregate cap.
     let sanitizedAttachments = [];
     if (attachments !== undefined && attachments !== null) {
       if (!Array.isArray(attachments)) {
@@ -630,6 +511,7 @@ export class AnnouncementService {
         err.code = 'TOO_MANY_ATTACHMENTS';
         throw err;
       }
+      let totalInlineDecodedBytes = 0;
       for (const att of attachments) {
         if (!att || typeof att !== 'object') {
           const err = new Error('Each attachment must be an object.');
@@ -637,26 +519,47 @@ export class AnnouncementService {
           err.code = 'INVALID_ATTACHMENT';
           throw err;
         }
-        const name = typeof att.name === 'string' ? att.name.trim().slice(0, 255) : 'attachment';
-        const type = typeof att.type === 'string' ? att.type.trim().toLowerCase() : 'application/octet-stream';
+        const name = sanitizeFileName(typeof att.name === 'string' ? att.name.trim().slice(0, 255) : 'attachment', 'attachment');
+        const declaredType = typeof att.type === 'string' ? att.type.trim().toLowerCase() : 'application/octet-stream';
         const size = Number.isFinite(att.size) && att.size >= 0 ? Math.floor(att.size) : 0;
-        const url = typeof att.url === 'string' ? att.url.trim() : typeof att.dataUrl === 'string' ? att.dataUrl.trim() : '';
+        const rawUrl = typeof att.url === 'string' ? att.url.trim() : typeof att.dataUrl === 'string' ? att.dataUrl.trim() : '';
 
-        if (size > 10 * 1024 * 1024) {
+        if (size > MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES) {
           const err = new Error(`Attachment '${name}' exceeds maximum allowed size of 10MB.`);
           err.statusCode = 400;
           err.code = 'ATTACHMENT_TOO_LARGE';
           throw err;
         }
 
+        const validated = validateAnnouncementAttachmentUrl(rawUrl, declaredType);
+        if (validated.isInline) {
+          totalInlineDecodedBytes += validated.decodedBytes;
+          if (totalInlineDecodedBytes > MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES) {
+            const err = new Error('Total inline attachment payload exceeds maximum allowed limit (700 KB decoded).');
+            err.statusCode = 400;
+            err.code = 'ATTACHMENT_PAYLOAD_TOO_LARGE';
+            throw err;
+          }
+        }
+
         sanitizedAttachments.push({
           id: String(att.id || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).trim(),
           name,
           size,
-          type,
-          url
+          type: validated.isInline ? validated.type : declaredType,
+          url: validated.url
         });
       }
+    }
+
+    const normalizedCategory = typeof category === 'string' && category.trim()
+      ? category.trim().toLowerCase()
+      : 'general';
+    if (!ALLOWED_ANNOUNCEMENT_CATEGORIES.has(normalizedCategory)) {
+      const err = new Error(`Invalid announcement category '${category}'.`);
+      err.statusCode = 400;
+      err.code = 'INVALID_CATEGORY';
+      throw err;
     }
 
     if (!content || typeof content !== 'string' || !content.trim()) {
@@ -875,7 +778,7 @@ export class AnnouncementService {
       authorRole: role,
       authorEmail: profile.email || '',
       priority: priority === 'urgent' ? 'urgent' : 'normal',
-      category: typeof category === 'string' && category.trim() ? category.trim().toLowerCase() : 'general',
+      category: normalizedCategory,
       attachments: sanitizedAttachments,
       createdAt: nowIso,
       updatedAt: nowIso
@@ -1150,8 +1053,8 @@ export class AnnouncementService {
   isUserAuthorizedToRead(profile, announcement, teacherAllocations = []) {
     if (!profile || !announcement) return false;
 
-    // 1. Institution boundary: user must belong to the same institution
-    if (!profile.institution || profile.institution !== announcement.institution) {
+    // 1. Institution boundary: user and announcement must both have matching non-empty institution
+    if (!isSameInstitution(profile.institution, announcement.institution)) {
       return false;
     }
 

@@ -410,7 +410,7 @@ try {
     assert.ok(data.error.includes('Missing Authorization header'));
   });
 
-  await runAsyncTest('4.3: Regression test: POST /api/similarity processes PDF multipart upload and unlinks files', async () => {
+  await runAsyncTest('4.3: Regression test: POST /api/similarity now requires Firebase Auth (401 without token)', async () => {
     const formData = new FormData();
     const pdfBlobA = new Blob(['%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF'], { type: 'application/pdf' });
     const pdfBlobB = new Blob(['%PDF-1.4\n2 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF'], { type: 'application/pdf' });
@@ -423,12 +423,10 @@ try {
       body: formData
     });
 
-    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.status, 401);
     const data = await res.json();
-    assert.strictEqual(data.success, true);
-    assert.ok(data.report, 'Report should be returned');
-    assert.ok('overallSimilarity' in data.report);
-    assert.ok('recommendation' in data.report);
+    assert.strictEqual(data.success, false);
+    assert.ok(data.error.includes('Missing Authorization header'));
   });
 } finally {
   await new Promise((resolve) => testServer.close(resolve));

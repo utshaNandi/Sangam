@@ -678,18 +678,21 @@ try {
   // -------------------------------------------------------------
   try {
     const meStudents = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'Mechanical Engineering',
       year: '3rd Year',
       section: 'Sec A'
     }, facultyMeDb);
 
     const csStudents = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'CSE AI',
       year: '2nd Year',
       section: 'Sec C'
     }, facultyCsDb);
 
     const ceStudents = await fetchStudentsForSection({
+      institution: 'UEMK',
       department: 'Civil Engineering',
       year: '4th Year',
       section: 'Sec A'

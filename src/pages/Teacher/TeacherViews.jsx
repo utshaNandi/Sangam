@@ -911,8 +911,8 @@ export function AssignmentsView({ group, userProfile, allocations = [] }) {
 
   
   if (viewingAssignment && comparingPair) {
-    const {stA, stB, score, sharedPassage, fakeContentA, fakeContentB, report} = comparingPair;
-    
+    const { stA, stB, report } = comparingPair;
+
     return (
       <div className="space-y-6 animate-hero-fade-up relative z-10" style={{ animationDuration: '400ms' }}>
         <div className="flex justify-between items-center">
@@ -927,10 +927,13 @@ export function AssignmentsView({ group, userProfile, allocations = [] }) {
             </div>
           </div>
         </div>
-        
-        {report && (
+
+        {report ? (
           <div className="bg-white/80 rounded-[24px] border border-[#D8D1C3] p-6 shadow-xs mt-6">
-            <h3 className="text-lg font-bold text-[#171717] mb-4">Similarity Overview</h3>
+            <h3 className="text-lg font-bold text-[#171717] mb-1">AI-Assisted Similarity Overview</h3>
+            <p className="text-xs text-[#858174] font-medium mb-4">
+              {report.disclaimer || 'AI-assisted similarity assessment only. Not verified plagiarism detection against an external corpus.'}
+            </p>
             <div className="flex flex-col md:flex-row gap-8 mb-6">
                <div className="flex flex-col">
                   <span className="text-xs font-bold text-[#858174] uppercase tracking-wider mb-1">Overall</span>
@@ -957,10 +960,17 @@ export function AssignmentsView({ group, userProfile, allocations = [] }) {
                <div className="flex flex-col ml-auto text-right">
                   <span className="text-xs font-bold text-[#858174] uppercase tracking-wider mb-1">Details</span>
                   <span className="text-sm font-bold text-[#171717]">Matching Sections: {report.matchingSections}</span>
-                  <span className="text-sm font-bold text-[#171717]">Pages: {report.matchingPages}</span>
+                  <span className="text-sm font-bold text-[#171717]">Pages: {report.matchingPages || 'N/A'}</span>
                   <span className={`text-xs font-bold mt-2 px-3 py-1 rounded-lg inline-block border ${report.overallSimilarity > 50 ? 'bg-[#EFA9D1]/30 text-[#5e193c] border-[#EFA9D1]/60' : 'bg-white text-[#171717] border-[#D8D1C3]'}`}>{report.recommendation || (report.overallSimilarity > 50 ? 'Review recommended' : 'Low similarity')}</span>
                </div>
             </div>
+          </div>
+        ) : (
+          <div className="bg-white/80 rounded-[24px] border border-[#D8D1C3] p-6 shadow-xs mt-6">
+            <h3 className="text-lg font-bold text-[#171717] mb-1">Analysis Unavailable</h3>
+            <p className="text-sm text-[#858174] font-medium">
+              No verified similarity report is available for this submission pair.
+            </p>
           </div>
         )}
 
@@ -968,32 +978,26 @@ export function AssignmentsView({ group, userProfile, allocations = [] }) {
            <div className="bg-white/90 rounded-[24px] border border-[#D8D1C3] p-6 shadow-xs overflow-y-auto max-h-[600px] custom-scrollbar">
              <h4 className="font-bold text-[#171717] mb-4 pb-2 border-b border-[#D8D1C3]/60">{stA.name}'s Submission</h4>
              <div className="text-sm text-[#171717] space-y-6 leading-relaxed font-medium">
-               {report && report.evidence ? report.evidence.map((ev, i) => (
+               {report && Array.isArray(report.evidence) && report.evidence.length > 0 ? report.evidence.map((ev, i) => (
                  <div key={i} className="mb-4">
                    <p className="text-xs font-bold text-[#858174] mb-1 uppercase tracking-wider">{ev.sharedPassage}</p>
                    <p className="bg-[#FDFBF7] text-[#171717] p-3 rounded-xl border border-[#D8D1C3]">{ev.contentA}</p>
                  </div>
                )) : (
-                 <>
-                   <p>...<span className="bg-[#F3D75E]/30 text-[#171717] px-1 rounded border border-[#F3D75E]/60">{sharedPassage}</span>...</p>
-                   <p>{fakeContentA}</p>
-                 </>
+                 <p className="text-sm text-[#858174] italic">No verified matching excerpts are available for this submission.</p>
                )}
              </div>
            </div>
            <div className="bg-white/90 rounded-[24px] border border-[#D8D1C3] p-6 shadow-xs overflow-y-auto max-h-[600px] custom-scrollbar">
              <h4 className="font-bold text-[#171717] mb-4 pb-2 border-b border-[#D8D1C3]/60">{stB.name}'s Submission</h4>
              <div className="text-sm text-[#171717] space-y-6 leading-relaxed font-medium">
-               {report && report.evidence ? report.evidence.map((ev, i) => (
+               {report && Array.isArray(report.evidence) && report.evidence.length > 0 ? report.evidence.map((ev, i) => (
                  <div key={i} className="mb-4">
                    <p className="text-xs font-bold text-[#858174] mb-1 uppercase tracking-wider">{ev.sharedPassage}</p>
                    <p className="bg-[#FDFBF7] text-[#171717] p-3 rounded-xl border border-[#D8D1C3]">{ev.contentB}</p>
                  </div>
                )) : (
-                 <>
-                   <p>...<span className="bg-[#F3D75E]/30 text-[#171717] px-1 rounded border border-[#F3D75E]/60">{sharedPassage}</span>...</p>
-                   <p>{fakeContentB}</p>
-                 </>
+                 <p className="text-sm text-[#858174] italic">No verified matching excerpts are available for this submission.</p>
                )}
              </div>
            </div>

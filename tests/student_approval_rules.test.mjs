@@ -251,11 +251,12 @@ try {
   // Test 5: Authorized Director can list pending students and approve with valid assignments
   // -------------------------------------------------------------
   try {
-    // 5a. Director lists pending students
+    // 5a. Director lists pending students within their authorized institution (ADR-3)
     const querySnap = await assertSucceeds(getDocs(query(
       collection(directorDb, 'users'),
       where('role', '==', 'student'),
-      where('status', '==', 'pending_approval')
+      where('status', '==', 'pending_approval'),
+      where('institution', '==', 'UEMK')
     )));
     const foundPending = querySnap.docs.some(d => d.id === 'pending_student_uid_03');
 
@@ -727,7 +728,14 @@ try {
   // Test 20: Authorized Director can list all student profiles by role and differentiate active vs pending
   // -------------------------------------------------------------
   try {
-    const studentsSnap = await assertSucceeds(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'))));
+    const studentsSnap = await assertSucceeds(getDocs(query(
+      collection(directorDb, 'users'),
+      where('role', '==', 'student'),
+      where('institution', '==', 'UEMK')
+    )));
+    // ADR-3: Broad cross-institution query without institution filter MUST be denied
+    await assertFails(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'))));
+    await assertFails(getDocs(query(collection(directorDb, 'users'), where('role', '==', 'student'), where('institution', '==', 'OTHER_INST'))));
     const students = studentsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
     const hasPending = students.some(s => s.status === 'pending_approval');
     const hasActive = students.some(s => s.status === 'active');
@@ -738,6 +746,82 @@ try {
     report(20, 'Authorized Director can query students by role and active students are excluded from pending', hasPending && hasActive && activeAreNotPending);
   } catch (err) {
     report(20, 'Authorized Director can query students by role and active students are excluded from pending', false, err.message);
+  }
+
+  // -------------------------------------------------------------
+  // Test 21: ADR-3: users create requires non-empty, non-whitespace institution
+  // -------------------------------------------------------------
+  try {
+    const baseUser = {
+      uid: 'new_applicant_21',
+      name: 'Applicant Test',
+      email: 'applicant21@sangam.edu',
+      role: 'faculty',
+      status: 'pending_approval',
+      createdAt: new Date().toISOString()
+    };
+    const appCtx = testEnv.authenticatedContext('new_applicant_21', { email: 'applicant21@sangam.edu' });
+    const appDb = appCtx.firestore();
+
+    await assertFails(setDoc(doc(appDb, 'users', 'new_applicant_21'), baseUser));
+    await assertFails(setDoc(doc(appDb, 'users', 'new_applicant_21'), { ...baseUser, institution: '' }));
+    await assertFails(setDoc(doc(appDb, 'users', 'new_applicant_21'), { ...baseUser, institution: '   ' }));
+    await assertSucceeds(setDoc(doc(appDb, 'users', 'new_applicant_21'), { ...baseUser, institution: 'UEMK' }));
+
+    report(21, 'ADR-3: New user profile creation rejects missing/empty/whitespace institution and allows valid institution', true);
+  } catch (err) {
+    report(21, 'ADR-3: New user profile creation requires non-empty institution', false, err.message);
+  }
+
+  // -------------------------------------------------------------
+  // Test 22: ADR-3: Cross-institution Director cannot approve a UEMK student
+  // -------------------------------------------------------------
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const adminDb = context.firestore();
+    await setDoc(doc(adminDb, 'authorized_staff', 'other.dir@other.edu'), { role: 'director', authorized: true });
+    await setDoc(doc(adminDb, 'users', 'other_dir_22'), {
+      uid: 'other_dir_22',
+      name: 'Other Inst Director',
+      email: 'other.dir@other.edu',
+      role: 'director',
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      institution: 'OTHER_INST'
+    });
+    await setDoc(doc(adminDb, 'users', 'pending_uemk_22'), {
+      uid: 'pending_uemk_22',
+      name: 'Pending UEMK Student',
+      email: 'pend22@sangam.edu',
+      role: 'student',
+      status: 'pending_approval',
+      createdAt: new Date().toISOString(),
+      institution: 'UEMK'
+    });
+    await setDoc(doc(adminDb, 'authorized_staff', 'noinst.dir@sangam.edu'), { role: 'director', authorized: true });
+    await setDoc(doc(adminDb, 'users', 'noinst_dir_22'), {
+      uid: 'noinst_dir_22',
+      name: 'No Inst Director',
+      email: 'noinst.dir@sangam.edu',
+      role: 'director',
+      status: 'active',
+      createdAt: new Date().toISOString()
+    });
+  });
+
+  try {
+    const otherDirDb = testEnv.authenticatedContext('other_dir_22', { email: 'other.dir@other.edu' }).firestore();
+    const noInstDirDb = testEnv.authenticatedContext('noinst_dir_22', { email: 'noinst.dir@sangam.edu' }).firestore();
+
+    await assertFails(updateDoc(doc(otherDirDb, 'users', 'pending_uemk_22'), {
+      status: 'active', department: 'Computer Science', year: '1st Year', section: 'Sec A'
+    }));
+    await assertFails(updateDoc(doc(noInstDirDb, 'users', 'pending_uemk_22'), {
+      status: 'active', department: 'Computer Science', year: '1st Year', section: 'Sec A'
+    }));
+
+    report(22, 'ADR-3: Cross-institution and missing-institution Directors cannot approve UEMK students', true);
+  } catch (err) {
+    report(22, 'ADR-3: Cross-institution Director approval block', false, err.message);
   }
 
 } finally {

@@ -14,6 +14,11 @@ process.env.GOOGLE_REDIRECT_URI = 'http://localhost:3001/api/storage/google/call
 process.env.FRONTEND_URL = 'http://localhost:5173';
 process.env.MAX_SUBMISSION_FILE_SIZE = String(512 * 1024); // 512 KB limit for fast testing
 
+// Deterministic, time-independent relative due date fixtures (avoids hardcoded calendar expiry)
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FUTURE_DUE_DATE = new Date(Date.now() + 30 * DAY_MS).toISOString().slice(0, 10);
+const PAST_DUE_DATE = new Date(Date.now() - 30 * DAY_MS).toISOString().slice(0, 10);
+
 import {
   googleDriveService,
   GoogleDriveService,
@@ -348,7 +353,7 @@ function seedBaselineRecords(mockDb, mockDrive) {
       section: 'Sec C',
       subject: 'DSA',
       title: 'Binary Trees Implementation',
-      dueDate: '2026-11-20',
+      dueDate: FUTURE_DUE_DATE,
       storageProvider: 'google',
       driveFileId: 'asg_file_trees_01',
       driveFileName: 'Assignment_Binary_Trees.pdf',
@@ -370,7 +375,7 @@ function seedBaselineRecords(mockDb, mockDrive) {
       section: 'Sec C',
       subject: 'DSA',
       title: 'Recursion Basics',
-      dueDate: '2026-10-01', // definitely in the past relative to 2026-10-16
+      dueDate: PAST_DUE_DATE,
       storageProvider: 'google',
       driveFileId: 'asg_file_recursion_01',
       driveFileName: 'Assignment_Recursion.pdf',
@@ -392,7 +397,7 @@ function seedBaselineRecords(mockDb, mockDrive) {
       section: 'Sec C',
       subject: 'AI',
       title: 'Neural Networks 101',
-      dueDate: '2026-11-20',
+      dueDate: FUTURE_DUE_DATE,
       storageProvider: 'google',
       driveFileId: 'asg_file_nn_01',
       driveFileName: 'Assignment_NN.pdf',
@@ -673,7 +678,7 @@ async function runAllTests() {
       department: 'CSE AI',
       year: '2nd Year',
       section: 'Sec C',
-      dueDate: '2026-11-20'
+      dueDate: FUTURE_DUE_DATE
       // missing teacherUid
     });
 
