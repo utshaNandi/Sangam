@@ -56,9 +56,9 @@ test('Single active student is returned intact with all profile metadata preserv
 });
 
 // ---------------------------------------------------------------------
-// Test 3: Deduplication of Test Student when both active and obsolete profiles are present
+// Test 3: Distinct active UIDs sharing an email MUST fail closed (no silent UID dropping)
 // ---------------------------------------------------------------------
-test('Deduplication keeps active student qfQnw... and excludes duplicate by email', () => {
+test('Distinct active UIDs sharing an email throw ROSTER_IDENTITY_CONFLICT without exposing email', () => {
   const students = [
     {
       id: 'qfQnwVbU6ZWbXyc0LxasTeBNRq13',
@@ -84,17 +84,22 @@ test('Deduplication keeps active student qfQnw... and excludes duplicate by emai
     }
   ];
 
-  const result = deduplicateStudentRoster(students);
-  assert.equal(result.length, 1, 'Roster must contain exactly 1 student');
-  assert.equal(result[0].uid, 'qfQnwVbU6ZWbXyc0LxasTeBNRq13');
-  assert.equal(result[0].name, 'Test Student');
-  assert.equal(result.some(s => s.uid === 'MXE8Ip0nD4YnLPGIfyjALctKR7n2'), false, 'Obsolete UID MXE8I... must not appear');
+  assert.throws(
+    () => deduplicateStudentRoster(students),
+    (err) => {
+      assert.equal(err.code, 'ROSTER_IDENTITY_CONFLICT');
+      assert.equal(err.conflictGroupCount, 1);
+      assert.equal(err.affectedUidCount, 2);
+      assert.equal(err.message.toLowerCase().includes('test_student_1791818183865@test.com'), false, 'Error must not expose email');
+      return true;
+    }
+  );
 });
 
 // ---------------------------------------------------------------------
-// Test 4: Deduplication with mixed email casing and whitespace
+// Test 4: Mixed email casing and whitespace still trigger conflict detection
 // ---------------------------------------------------------------------
-test('Deduplication normalizes email casing and trims whitespace', () => {
+test('Distinct UIDs sharing email with mixed casing/whitespace throw ROSTER_IDENTITY_CONFLICT', () => {
   const students = [
     {
       id: 'qfQnwVbU6ZWbXyc0LxasTeBNRq13',
@@ -112,15 +117,16 @@ test('Deduplication normalizes email casing and trims whitespace', () => {
     }
   ];
 
-  const result = deduplicateStudentRoster(students);
-  assert.equal(result.length, 1);
-  assert.equal(result[0].uid, 'qfQnwVbU6ZWbXyc0LxasTeBNRq13');
+  assert.throws(
+    () => deduplicateStudentRoster(students),
+    (err) => err.code === 'ROSTER_IDENTITY_CONFLICT' && !err.message.toLowerCase().includes('@test.com')
+  );
 });
 
 // ---------------------------------------------------------------------
-// Test 5: Multi-student roster preserves all distinct students sorted alphabetically
+// Test 5: Multi-student roster preserves all distinct students with unique or missing emails
 // ---------------------------------------------------------------------
-test('Multi-student roster preserves distinct students and sorts them by name', () => {
+test('Multi-student roster preserves distinct students including missing/empty/whitespace emails', () => {
   const students = [
     {
       id: 'qfQnwVbU6ZWbXyc0LxasTeBNRq13',
@@ -138,22 +144,31 @@ test('Multi-student roster preserves distinct students and sorts them by name', 
       id: 'student_bob',
       uid: 'student_bob_uid',
       name: 'Bob Smith',
-      email: 'bob.smith@uemk.edu'
+      email: ''
     },
-    // Duplicate of Alice
     {
-      id: 'student_alice_dup',
-      uid: 'student_alice_dup_uid',
-      name: 'Alice Johnson Duplicate',
-      email: 'alice.johnson@uemk.edu'
+      id: 'student_carol',
+      uid: 'student_carol_uid',
+      name: 'Carol Lee',
+      email: '   '
+    },
+    {
+      id: 'student_dan',
+      uid: 'student_dan_uid',
+      name: 'Dan Roy',
+      email: null
+    },
+    {
+      id: 'student_eve',
+      uid: 'student_eve_uid',
+      name: 'Eve Ray'
     }
   ];
 
   const result = deduplicateStudentRoster(students);
-  assert.equal(result.length, 3, 'Must contain exactly 3 distinct students');
+  assert.equal(result.length, 6, 'Distinct UIDs with missing/empty/null/whitespace emails must never be collapsed');
   assert.equal(result[0].name, 'Alice Johnson');
-  assert.equal(result[1].name, 'Bob Smith');
-  assert.equal(result[2].name, 'Test Student');
+  assert.equal(result[5].name, 'Test Student');
 });
 
 // ---------------------------------------------------------------------

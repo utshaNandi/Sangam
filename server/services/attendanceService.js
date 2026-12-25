@@ -250,6 +250,242 @@ function areSessionCountersConsistent(sessionData) {
   );
 }
 
+/**
+ * Shared single-source-of-truth student eligibility predicate for BOTH
+ * GET /api/attendance/roster and POST /api/attendance/bulk (rosterMode='complete').
+ */
+export function isStudentEligibleForClass(studentData, { institution, department, year, section }) {
+  if (!studentData || typeof studentData !== 'object') return false;
+  if (String(studentData.role || '').toLowerCase().trim() !== 'student') return false;
+  if (String(studentData.status || '').toLowerCase().trim() !== 'active') return false;
+  if (!isSameInstitution(studentData.institution, institution)) return false;
+  if (!isMatchingDepartment(studentData.department, department)) return false;
+  if (!studentData.year || !isMatchingYear(studentData.year, year)) return false;
+  if (!studentData.section || !isMatchingSection(studentData.section, section)) return false;
+  return true;
+}
+
+/**
+ * Detects distinct active student UIDs sharing the same non-empty normalized email within
+ * the trusted institution. Fails closed with 409 ROSTER_IDENTITY_CONFLICT without ever
+ * exposing email addresses, names, or other personal information in errors or logs.
+ *
+ * - Identical UIDs appearing multiple times do NOT conflict (safely deduplicated by UID).
+ * - Missing, null, empty, or whitespace emails are ignored and never collapsed.
+ * - Cross-institution duplicate emails never conflict (filtered by scope.institution).
+ * - Inactive/pending legacy profiles do not block an active student.
+ */
+export function assertNoDuplicateEmailUidConflict(docs, scope, { targetUids = null } = {}) {
+  const emailToUids = new Map();
+  for (const docSnap of docs) {
+    const d = typeof docSnap.data === 'function' ? (docSnap.data() || {}) : (docSnap || {});
+    if (String(d.role || '').toLowerCase().trim() !== 'student') continue;
+    if (String(d.status || '').toLowerCase().trim() !== 'active') continue;
+    if (!isSameInstitution(d.institution, scope.institution)) continue;
+
+    const rawId = docSnap.id || d.uid || '';
+    const uid = typeof d.uid === 'string' && d.uid.trim() ? d.uid.trim() : String(rawId).trim();
+    if (!uid) continue;
+
+    const normEmail = typeof d.email === 'string' ? d.email.trim().toLowerCase() : '';
+    if (!normEmail) continue;
+
+    let set = emailToUids.get(normEmail);
+    if (!set) {
+      set = new Set();
+      emailToUids.set(normEmail, set);
+    }
+    set.add(uid);
+  }
+
+  let conflictGroupCount = 0;
+  let affectedUidCount = 0;
+  for (const uidSet of emailToUids.values()) {
+    if (uidSet.size <= 1) continue;
+    if (targetUids) {
+      let touchesTarget = false;
+      for (const uid of uidSet) {
+        if (targetUids.has(uid)) {
+          touchesTarget = true;
+          break;
+        }
+      }
+      if (!touchesTarget) continue;
+    }
+    conflictGroupCount++;
+    affectedUidCount += uidSet.size;
+  }
+
+  if (conflictGroupCount > 0) {
+    throw createHttpError(
+      409,
+      'ROSTER_IDENTITY_CONFLICT',
+      `Conflict: ${conflictGroupCount} ambiguous student identity group(s) detected across ${affectedUidCount} active student profiles sharing an email address. Attendance cannot be loaded or saved until duplicate profiles are resolved.`,
+      { conflictGroupCount, affectedUidCount }
+    );
+  }
+}
+
+/**
+ * Selects eligible class students from a Firestore QuerySnapshot using canonical UID as the
+ * primary identity, returning minimum attendance-required fields only (no email/PII).
+ *
+ * - Identical UID entries are safely deduplicated.
+ * - Distinct active UIDs sharing the same non-empty normalized email within the trusted
+ *   institution fail closed with 409 ROSTER_IDENTITY_CONFLICT (never guessed by name/doc/date).
+ * - Missing, empty, null, or whitespace emails never cause students to be collapsed.
+ */
+export function selectEligibleClassStudents(snapshot, scope) {
+  const allDocs = [];
+  const candidates = [];
+  snapshot.forEach((docSnap) => {
+    allDocs.push(docSnap);
+    const d = docSnap.data() || {};
+    if (!isStudentEligibleForClass(d, scope)) return;
+    const uid = typeof d.uid === 'string' && d.uid.trim() ? d.uid.trim() : docSnap.id;
+    const name = typeof d.name === 'string' && d.name.trim()
+      ? d.name.trim()
+      : 'Student';
+    const roll = typeof d.roll === 'string' && d.roll.trim()
+      ? d.roll.trim()
+      : uid.substring(0, 8);
+    candidates.push({
+      id: docSnap.id,
+      uid,
+      name,
+      roll,
+      department: d.department || scope.department,
+      year: d.year || scope.year,
+      section: d.section || scope.section,
+      institution: normalizeInstitution(d.institution) || scope.institution
+    });
+  });
+
+  // Deduplicate genuinely identical UID entries safely
+  candidates.sort((a, b) => {
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) return nameCmp;
+    return a.id.localeCompare(b.id);
+  });
+
+  const unique = [];
+  const seenUids = new Set();
+  for (const item of candidates) {
+    if (seenUids.has(item.uid)) continue;
+    seenUids.add(item.uid);
+    unique.push(item);
+  }
+
+  // Fail closed if ANY eligible student UID shares a normalized email with another active UID
+  // in the same trusted institution (no email/PII leaked in error).
+  if (seenUids.size > 0) {
+    assertNoDuplicateEmailUidConflict(allDocs, scope, { targetUids: seenUids });
+  }
+
+  return unique;
+}
+
+/**
+ * Shared fail-closed faculty & allocation authorization check used by BOTH
+ * GET /api/attendance/roster and POST /api/attendance/bulk.
+ * Pass `transaction` when running inside a Firestore transaction.
+ */
+async function verifyFacultyClassAccess(db, {
+  transaction = null,
+  callerUid,
+  callerEmail = '',
+  requestedInstitution,
+  department,
+  year,
+  section
+}) {
+  const readDoc = (ref) => (transaction ? transaction.get(ref) : ref.get());
+
+  // 1. Authoritative caller profile read
+  const userSnap = await readDoc(db.collection('users').doc(callerUid));
+  if (!userSnap.exists) {
+    throw createHttpError(403, 'USER_NOT_FOUND', 'Forbidden: User profile not found.');
+  }
+  const facultyData = userSnap.data() || {};
+  const status = String(facultyData.status || '').toLowerCase().trim();
+  if (status !== 'active') {
+    throw createHttpError(403, 'ACCOUNT_INACTIVE', 'Forbidden: Account is pending approval or inactive.');
+  }
+  const role = String(facultyData.role || '').toLowerCase().trim();
+  if (role !== 'faculty' && role !== 'teacher') {
+    throw createHttpError(403, 'FORBIDDEN_ROLE', 'Forbidden: Only active authorized faculty members can access class attendance.');
+  }
+
+  const trustedInstitution = normalizeInstitution(facultyData.institution);
+  if (!trustedInstitution) {
+    throw createHttpError(403, 'MISSING_INSTITUTION', 'Forbidden: Authenticated faculty profile is missing a valid institution.');
+  }
+  if (requestedInstitution !== undefined && requestedInstitution !== null && String(requestedInstitution).trim() !== '') {
+    if (!isSameInstitution(trustedInstitution, requestedInstitution)) {
+      throw createHttpError(403, 'FORBIDDEN_INSTITUTION', 'Forbidden: Requested institution does not match your authenticated institution.');
+    }
+  }
+
+  // 2. Staff whitelist + candidate allocation reads
+  const emailLower = String(facultyData.email || callerEmail || '').toLowerCase().trim();
+  const candidateAllocIds = new Set([
+    `${callerUid}_${department}_${year}_${section}`,
+    `${callerUid}_${year}_${section}`
+  ]);
+  for (const alias of getDeptAliases(department)) {
+    candidateAllocIds.add(`${callerUid}_${alias}_${year}_${section}`);
+  }
+  const allocRefs = [...candidateAllocIds].map((id) => db.collection('teacher_allocations').doc(id));
+
+  const [staffSnap, roleSnap, ...allocSnaps] = await Promise.all([
+    emailLower ? readDoc(db.collection('authorized_staff').doc(emailLower)) : Promise.resolve({ exists: false }),
+    emailLower ? readDoc(db.collection('authorized_roles').doc(emailLower)) : Promise.resolve({ exists: false }),
+    ...allocRefs.map((r) => readDoc(r))
+  ]);
+
+  const whitelisted =
+    (staffSnap.exists && isValidWhitelistEntry(staffSnap.data(), 'faculty')) ||
+    (roleSnap.exists && isValidWhitelistEntry(roleSnap.data(), 'faculty'));
+  if (!whitelisted) {
+    throw createHttpError(403, 'STAFF_NOT_AUTHORIZED', 'Forbidden: Faculty account is not in the authorized staff whitelist.');
+  }
+
+  let allocated = false;
+  for (const snap of allocSnaps) {
+    if (!snap.exists) continue;
+    const d = snap.data() || {};
+    if (d.authorized !== true) continue;
+    if (d.teacherUid !== callerUid) continue;
+    if (!isSameInstitution(d.institution, trustedInstitution)) continue;
+    const allocDept = d.department || facultyData.department;
+    if (!isMatchingDepartment(allocDept, department)) continue;
+    if (!isMatchingYear(d.year, year)) continue;
+    if (!isMatchingSection(d.section, section)) continue;
+    allocated = true;
+    break;
+  }
+  if (!allocated) {
+    // Profile-level match mirroring firestore.rules isFacultyAuthorizedForClass
+    if (
+      facultyData.year && isMatchingYear(facultyData.year, year) &&
+      facultyData.section && isMatchingSection(facultyData.section, section) &&
+      isMatchingDepartment(facultyData.department, department) &&
+      isSameInstitution(facultyData.institution, trustedInstitution)
+    ) {
+      allocated = true;
+    }
+  }
+  if (!allocated) {
+    throw createHttpError(
+      403,
+      'UNAUTHORIZED_ALLOCATION',
+      `Forbidden: Faculty member lacks an active authorized allocation for ${department} • ${year} • ${section}.`
+    );
+  }
+
+  return { facultyData, trustedInstitution };
+}
+
 export class AttendanceBulkService {
   constructor() {
     this.customDb = null;
@@ -270,6 +506,72 @@ export class AttendanceBulkService {
       throw createHttpError(503, 'DATABASE_UNAVAILABLE', 'Database is unavailable. Attendance save failed closed.');
     }
     return db;
+  }
+
+  /**
+   * Returns the authoritative eligible student roster for an authorized faculty class.
+   * Uses the exact same authorization checks and eligibility/deduplication rules as
+   * POST /api/attendance/bulk (rosterMode='complete'), so legacy stored department aliases
+   * (e.g., 'CSE AI' vs 'Computer Science') remain 100% consistent without loosening
+   * firestore.rules.
+   *
+   * Returns minimal attendance fields only (no email, phone, credentials, or extra fields).
+   */
+  async getAttendanceRoster({
+    callerUid,
+    callerEmail = '',
+    institution: requestedInstitution,
+    department: rawDepartment,
+    year: rawYear,
+    section: rawSection
+  }) {
+    if (!callerUid || typeof callerUid !== 'string' || !callerUid.trim()) {
+      throw createHttpError(401, 'UNAUTHORIZED', 'Unauthorized: User identity could not be verified.');
+    }
+
+    const department = sanitizeOptionalString(rawDepartment, 100, 'department');
+    const year = sanitizeOptionalString(rawYear, 50, 'year');
+    const section = sanitizeOptionalString(rawSection, 50, 'section');
+    const cleanReqInst = requestedInstitution === undefined || requestedInstitution === null || requestedInstitution === ''
+      ? undefined
+      : sanitizeOptionalString(requestedInstitution, 100, 'institution');
+
+    if (!department || !year || !section) {
+      throw createHttpError(400, 'MISSING_CLASS_SCOPE', 'department, year, and section query parameters are required.');
+    }
+
+    const db = this.getDb();
+    const { trustedInstitution } = await verifyFacultyClassAccess(db, {
+      callerUid,
+      callerEmail,
+      requestedInstitution: cleanReqInst,
+      department,
+      year,
+      section
+    });
+
+    // Scoped to authenticated institution + active student population only (never scans all users)
+    const classStudentsSnap = await db.collection('users')
+      .where('role', '==', 'student')
+      .where('status', '==', 'active')
+      .where('institution', '==', trustedInstitution)
+      .get();
+
+    const students = selectEligibleClassStudents(classStudentsSnap, {
+      institution: trustedInstitution,
+      department,
+      year,
+      section
+    });
+
+    return {
+      students,
+      institution: trustedInstitution,
+      department,
+      year,
+      section,
+      count: students.length
+    };
   }
 
   /**
@@ -324,87 +626,16 @@ export class AttendanceBulkService {
     // Perform ALL authorization, whitelist, allocation, subject, roster, and concurrency reads
     // INSIDE the Firestore transaction so mid-save revocations cannot permit unauthorized writes.
     const txResult = await db.runTransaction(async (transaction) => {
-      // 1. Authoritative caller profile read
-      const userSnap = await transaction.get(db.collection('users').doc(callerUid));
-      if (!userSnap.exists) {
-        throw createHttpError(403, 'USER_NOT_FOUND', 'Forbidden: User profile not found.');
-      }
-      const facultyData = userSnap.data() || {};
-      const status = String(facultyData.status || '').toLowerCase().trim();
-      if (status !== 'active') {
-        throw createHttpError(403, 'ACCOUNT_INACTIVE', 'Forbidden: Account is pending approval or inactive.');
-      }
-      const role = String(facultyData.role || '').toLowerCase().trim();
-      if (role !== 'faculty' && role !== 'teacher') {
-        throw createHttpError(403, 'FORBIDDEN_ROLE', 'Forbidden: Only active authorized faculty members can record bulk attendance.');
-      }
-
-      const trustedInstitution = normalizeInstitution(facultyData.institution);
-      if (!trustedInstitution) {
-        throw createHttpError(403, 'MISSING_INSTITUTION', 'Forbidden: Authenticated faculty profile is missing a valid institution.');
-      }
-      if (sessionInfo.institution !== undefined && sessionInfo.institution !== null && String(sessionInfo.institution).trim() !== '') {
-        if (!isSameInstitution(trustedInstitution, sessionInfo.institution)) {
-          throw createHttpError(403, 'FORBIDDEN_INSTITUTION', 'Forbidden: Requested institution does not match your authenticated institution.');
-        }
-      }
-
-      // 2. Staff whitelist + candidate allocation reads INSIDE transaction
-      const emailLower = String(facultyData.email || callerEmail || '').toLowerCase().trim();
-      const candidateAllocIds = new Set([
-        `${callerUid}_${department}_${year}_${section}`,
-        `${callerUid}_${year}_${section}`
-      ]);
-      for (const alias of getDeptAliases(department)) {
-        candidateAllocIds.add(`${callerUid}_${alias}_${year}_${section}`);
-      }
-      const allocRefs = [...candidateAllocIds].map((id) => db.collection('teacher_allocations').doc(id));
-
-      const [staffSnap, roleSnap, ...allocSnaps] = await Promise.all([
-        emailLower ? transaction.get(db.collection('authorized_staff').doc(emailLower)) : Promise.resolve({ exists: false }),
-        emailLower ? transaction.get(db.collection('authorized_roles').doc(emailLower)) : Promise.resolve({ exists: false }),
-        ...allocRefs.map((r) => transaction.get(r))
-      ]);
-
-      const whitelisted =
-        (staffSnap.exists && isValidWhitelistEntry(staffSnap.data(), 'faculty')) ||
-        (roleSnap.exists && isValidWhitelistEntry(roleSnap.data(), 'faculty'));
-      if (!whitelisted) {
-        throw createHttpError(403, 'STAFF_NOT_AUTHORIZED', 'Forbidden: Faculty account is not in the authorized staff whitelist.');
-      }
-
-      let allocated = false;
-      for (const snap of allocSnaps) {
-        if (!snap.exists) continue;
-        const d = snap.data() || {};
-        if (d.authorized !== true) continue;
-        if (d.teacherUid !== callerUid) continue;
-        if (!isSameInstitution(d.institution, trustedInstitution)) continue;
-        const allocDept = d.department || facultyData.department;
-        if (!isMatchingDepartment(allocDept, department)) continue;
-        if (!isMatchingYear(d.year, year)) continue;
-        if (!isMatchingSection(d.section, section)) continue;
-        allocated = true;
-        break;
-      }
-      if (!allocated) {
-        // Profile-level match mirroring firestore.rules isFacultyAuthorizedForClass
-        if (
-          facultyData.year && isMatchingYear(facultyData.year, year) &&
-          facultyData.section && isMatchingSection(facultyData.section, section) &&
-          isMatchingDepartment(facultyData.department, department) &&
-          isSameInstitution(facultyData.institution, trustedInstitution)
-        ) {
-          allocated = true;
-        }
-      }
-      if (!allocated) {
-        throw createHttpError(
-          403,
-          'UNAUTHORIZED_ALLOCATION',
-          `Forbidden: Faculty member lacks an active authorized allocation for ${department} • ${year} • ${section}.`
-        );
-      }
+      // 1-2. Shared authoritative profile, institution, whitelist, and allocation check INSIDE transaction
+      const { trustedInstitution } = await verifyFacultyClassAccess(db, {
+        transaction,
+        callerUid,
+        callerEmail,
+        requestedInstitution: sessionInfo.institution,
+        department,
+        year,
+        section
+      });
 
       // 3. Optional subject validation INSIDE transaction (when supplied)
       if (subject) {
@@ -460,19 +691,18 @@ export class AttendanceBulkService {
       const recordsQuery = db.collection('attendance_records').where('sessionId', '==', sessionId);
       const studentRefs = roster.map((entry) => db.collection('users').doc(entry.studentUid));
 
-      // 4. Read session + existing session records + every submitted student inside transaction
+      // 4. Read session + existing session records + every submitted student + active institution students inside tx
+      //    (Single batched scoped query — zero N+1 or per-student Auth lookups; verifies identity uniqueness too.)
       const [sessionSnap, existingRecordsSnap, studentSnaps, classStudentsSnap] = await Promise.all([
         transaction.get(sessionRef),
         transaction.get(recordsQuery),
         transaction.getAll(...studentRefs),
-        rosterMode === 'complete'
-          ? transaction.get(
-              db.collection('users')
-                .where('role', '==', 'student')
-                .where('status', '==', 'active')
-                .where('institution', '==', trustedInstitution)
-            )
-          : Promise.resolve(null)
+        transaction.get(
+          db.collection('users')
+            .where('role', '==', 'student')
+            .where('status', '==', 'active')
+            .where('institution', '==', trustedInstitution)
+        )
       ]);
 
       const existingSession = sessionSnap.exists ? (sessionSnap.data() || {}) : null;
@@ -590,24 +820,24 @@ export class AttendanceBulkService {
         }
       }
 
-      // 7. Complete roster verification when rosterMode === 'complete'
-      //    Prevents silently excluding newly joined active students or submitting an incomplete class roster.
+      // 7. Identity uniqueness & complete-roster verification (shared with GET /api/attendance/roster)
+      //    - On BOTH 'complete' and 'partial', fails closed (409 ROSTER_IDENTITY_CONFLICT) if any
+      //      targeted student UID shares a normalized email with another active UID in the same institution.
+      //    - On 'complete', also fails closed (409 ROSTER_OUTDATED) if any eligible student UID is omitted.
       let missingActiveCount = 0;
       let activeClassCount = null;
-      if (classStudentsSnap) {
-        const missingUids = [];
-        let matchedActive = 0;
-        classStudentsSnap.forEach((docSnap) => {
-          const d = docSnap.data() || {};
-          if (!isMatchingDepartment(d.department, department)) return;
-          if (!d.year || !isMatchingYear(d.year, year)) return;
-          if (!d.section || !isMatchingSection(d.section, section)) return;
-          matchedActive++;
-          if (!submittedUidSet.has(docSnap.id)) {
-            missingUids.push(docSnap.id);
-          }
-        });
-        activeClassCount = matchedActive;
+      const scopeObj = {
+        institution: trustedInstitution,
+        department,
+        year,
+        section
+      };
+      if (rosterMode === 'complete') {
+        const eligibleStudents = selectEligibleClassStudents(classStudentsSnap, scopeObj);
+        const missingUids = eligibleStudents
+          .filter((st) => !submittedUidSet.has(st.id) && !submittedUidSet.has(st.uid))
+          .map((st) => st.uid);
+        activeClassCount = eligibleStudents.length;
         missingActiveCount = missingUids.length;
         if (missingActiveCount > 0) {
           throw createHttpError(
@@ -617,6 +847,8 @@ export class AttendanceBulkService {
             { missingActiveCount, activeClassCount }
           );
         }
+      } else {
+        assertNoDuplicateEmailUidConflict(classStudentsSnap.docs, scopeObj, { targetUids: submittedUidSet });
       }
 
       // 8. Build authoritative status map from ALL persisted session records

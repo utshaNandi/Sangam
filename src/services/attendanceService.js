@@ -11,6 +11,106 @@ import {
   onSnapshot 
 } from 'firebase/firestore';
 import { auth, db } from '../firebase/config.js';
+import { DEFAULT_PERIOD_TIMINGS } from './timetableService.js';
+import {
+  normalizeInstitution,
+  getCanonicalDepartment,
+  isMatchingDepartment,
+  isMatchingYear,
+  isMatchingSection
+} from '../utils/academicMatchers.js';
+
+/**
+ * Explicit institutional timezone registry.
+ * Never silently assigns another institution's timezone without an established policy.
+ */
+export const INSTITUTION_TIMEZONES = Object.freeze({
+  UEMK: 'Asia/Kolkata'
+});
+
+/**
+ * Returns the configured IANA timezone for an institution, or null if none is established.
+ */
+export function getInstitutionTimezone(institution) {
+  const cleanInst = normalizeInstitution(institution);
+  if (!cleanInst) return null;
+  return INSTITUTION_TIMEZONES[cleanInst] || null;
+}
+
+function resolveTimeZoneOption(options) {
+  if (!options) return null;
+  if (typeof options === 'string') {
+    const trimmed = options.trim();
+    return trimmed || null;
+  }
+  if (typeof options === 'object') {
+    if (typeof options.timeZone === 'string' && options.timeZone.trim()) {
+      return options.timeZone.trim();
+    }
+    if (options.institution) {
+      return getInstitutionTimezone(options.institution);
+    }
+  }
+  return null;
+}
+
+function getDateTimePartsInTimeZone(date, timeZone) {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = formatter.formatToParts(date);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hourRaw = Number(map.hour);
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: hourRaw === 24 ? 0 : hourRaw,
+    minute: Number(map.minute)
+  };
+}
+
+function parseClockTimeToMinutes(timeStr) {
+  if (typeof timeStr !== 'string') return null;
+  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!match) return null;
+  let hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const meridiem = match[3].toUpperCase();
+  if (hours < 1 || hours > 12 || minutes < 0 || minutes > 59) return null;
+  if (meridiem === 'AM') {
+    if (hours === 12) hours = 0;
+  } else {
+    if (hours !== 12) hours += 12;
+  }
+  return hours * 60 + minutes;
+}
+
+const TEACHING_PERIOD_WINDOWS = Object.freeze(
+  DEFAULT_PERIOD_TIMINGS
+    .filter((slot) => slot.period !== 5)
+    .map((slot) => ({
+      period: slot.period,
+      startMinutes: parseClockTimeToMinutes(slot.startTime),
+      endMinutes: parseClockTimeToMinutes(slot.endTime)
+    }))
+    .filter((w) => w.startMinutes !== null && w.endMinutes !== null)
+);
+
+function createClientValidationError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
 
 function nextMonotonicIsoTimestamp(previousIso = null) {
   const nowMs = Date.now();
@@ -110,26 +210,56 @@ export function generateSessionId({ institution, department, year, section, date
 }
 
 /**
- * Maps the current clock hour to college schedule period (1-9).
- * Period 5 is lunch/break.
+ * Returns the active teaching period number using minute-accurate boundaries from
+ * DEFAULT_PERIOD_TIMINGS (half-open intervals [startMinutes, endMinutes)).
+ *
+ * Returns null during Break Period 5 (12:30 PM – 01:15 PM) and outside teaching hours
+ * (before 09:30 AM, at/after 04:15 PM, after 5 PM, midnight).
+ *
+ * Pass `{ institution }` (e.g., `{ institution: 'UEMK' }` → Asia/Kolkata) or `{ timeZone }`
+ * to evaluate independently of the user's device timezone.
  */
-export function getCurrentPeriod(date = new Date()) {
-  const hour = date.getHours();
-  if (hour < 10) return 1;
-  if (hour === 10) return 2;
-  if (hour === 11) return 3;
-  if (hour === 12) return 4;
-  if (hour === 13) return 6;
-  if (hour === 14) return 7;
-  if (hour === 15) return 8;
-  if (hour === 16) return 9;
-  return 1;
+export function getCurrentPeriod(date = new Date(), options = {}) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new RangeError('Invalid Date passed to getCurrentPeriod.');
+  }
+  const timeZone = resolveTimeZoneOption(options);
+  let hour;
+  let minute;
+  if (timeZone) {
+    const parts = getDateTimePartsInTimeZone(date, timeZone);
+    hour = parts.hour;
+    minute = parts.minute;
+  } else {
+    hour = date.getHours();
+    minute = date.getMinutes();
+  }
+
+  const totalMinutes = hour * 60 + minute;
+  for (const win of TEACHING_PERIOD_WINDOWS) {
+    if (totalMinutes >= win.startMinutes && totalMinutes < win.endMinutes) {
+      return win.period;
+    }
+  }
+  return null;
 }
 
 /**
- * Returns today's date formatted as YYYY-MM-DD in local time.
+ * Returns a date formatted as YYYY-MM-DD.
+ * When `{ institution }` resolves to a configured institutional timezone (e.g., UEMK → Asia/Kolkata)
+ * or `{ timeZone }` is explicitly supplied, formats strictly in that timezone independently of
+ * device timezone. Otherwise formats in device local time (preserving existing behavior for
+ * unconfigured/demo institutions).
  */
-export function getTodayDateString(date = new Date()) {
+export function getTodayDateString(date = new Date(), options = {}) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new RangeError('Invalid Date passed to getTodayDateString.');
+  }
+  const timeZone = resolveTimeZoneOption(options);
+  if (timeZone) {
+    const parts = getDateTimePartsInTimeZone(date, timeZone);
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  }
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
@@ -139,18 +269,25 @@ export function getTodayDateString(date = new Date()) {
 /**
  * Safely parses a YYYY-MM-DD date string into a local Date object set to local midnight (00:00:00).
  * Avoids UTC timezone conversion skew across non-UTC regions (such as India UTC+05:30).
+ * Strictly validates calendar dates (e.g., rejects 2026-02-30, 2026-13-01, empty strings) by
+ * returning an Invalid Date instead of silently rolling over or substituting today's date.
  */
 export function parseLocalDate(dateStr) {
-  if (!dateStr || typeof dateStr !== 'string') return new Date();
-  const parts = dateStr.split('-');
-  if (parts.length === 3 && parts[0].length === 4) {
-    const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    d.setHours(0, 0, 0, 0);
-    return d;
+  if (!dateStr || typeof dateStr !== 'string') return new Date(NaN);
+  const trimmed = dateStr.trim();
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    const dt = new Date(y, m - 1, d);
+    dt.setHours(0, 0, 0, 0);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) {
+      return new Date(NaN);
+    }
+    return dt;
   }
-  const fallback = new Date(dateStr);
-  fallback.setHours(0, 0, 0, 0);
-  return fallback;
+  return new Date(NaN);
 }
 
 /**
@@ -162,90 +299,137 @@ export function formatLocalDate(date = new Date()) {
 }
 
 /**
+ * Fetches the authoritative eligible student roster for an authorized faculty class via
+ * GET /api/attendance/roster (matching backend complete-roster validation exactly,
+ * including stored legacy department aliases such as 'CSE AI').
+ *
+ * Never falls back to unrestricted client Firestore queries on error.
+ */
+export async function fetchAttendanceRoster({
+  institution,
+  department,
+  year,
+  section,
+  authToken = null,
+  apiBaseUrl = null
+} = {}) {
+  const cleanInst = normalizeInstitution(institution);
+  const cleanDept = typeof department === 'string' ? department.trim() : '';
+  const cleanYear = typeof year === 'string' ? year.trim() : '';
+  const cleanSection = typeof section === 'string' ? section.trim() : '';
+
+  if (!cleanInst || !cleanDept || !cleanYear || !cleanSection) {
+    throw createClientValidationError(
+      'invalid-argument',
+      'institution, department, year, and section are all required to load the attendance roster.'
+    );
+  }
+
+  const token = await resolveAuthToken(authToken);
+  const baseUrl = apiBaseUrl !== null ? String(apiBaseUrl).replace(/\/$/, '') : getApiBaseUrl();
+  const params = new URLSearchParams({
+    institution: cleanInst,
+    department: cleanDept,
+    year: cleanYear,
+    section: cleanSection
+  });
+
+  let response;
+  try {
+    response = await fetch(`${baseUrl}/api/attendance/roster?${params.toString()}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`
+      },
+      cache: 'no-store'
+    });
+  } catch (networkErr) {
+    const err = new Error(`Failed to reach attendance server: ${networkErr?.message || 'network error'}.`);
+    err.code = 'unavailable';
+    throw err;
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data?.success || !Array.isArray(data.students)) {
+    const err = new Error(data?.error || `Failed to load attendance roster (HTTP ${response.status}).`);
+    err.statusCode = response.status;
+    err.code = data?.code || (response.status === 403 ? 'permission-denied' : 'attendance-roster-failed');
+    if (data?.conflictGroupCount !== undefined) err.conflictGroupCount = data.conflictGroupCount;
+    if (data?.affectedUidCount !== undefined) err.affectedUidCount = data.affectedUidCount;
+    throw err;
+  }
+
+  return data.students;
+}
+
+/**
  * Fetches active, approved students from Firestore matching teacher's department.
  * Further filters by institution, year and section if specified.
  */
-export async function fetchStudentsForSection({ institution, department, year, section }, dbInstance = db) {
-  if (!department) return [];
+export async function fetchStudentsForSection({ institution, department, year, section } = {}, dbInstance = db) {
+  const cleanDept = typeof department === 'string' ? department.trim() : '';
+  if (!cleanDept) return [];
 
-  const cleanInst = typeof institution === 'string' ? institution.trim() : '';
-
-  const CANONICAL_DEPARTMENT_MAP = {
-    'CSE AI': 'Computer Science',
-    'CSE': 'Computer Science',
-    'Computer Science': 'Computer Science',
-    'IT': 'Information Technology',
-    'Information Technology': 'Information Technology',
-    'ECE': 'Electronics & Communication',
-    'Electronics & Communication': 'Electronics & Communication',
-    'EE': 'Electrical Engineering',
-    'Electrical Engineering': 'Electrical Engineering',
-    'ME': 'Mechanical Engineering',
-    'Mechanical Engineering': 'Mechanical Engineering',
-    'CE': 'Civil Engineering',
-    'Civil Engineering': 'Civil Engineering',
-    'BT': 'Biotechnology',
-    'Biotechnology': 'Biotechnology',
-    'Management': 'Management'
-  };
-  const canonicalDept = CANONICAL_DEPARTMENT_MAP[department] || department;
-
-  const constraints = [
-    where('role', '==', 'student'),
-    where('status', '==', 'active'),
-    where('department', '==', canonicalDept)
-  ];
-  if (cleanInst) {
-    constraints.push(where('institution', '==', cleanInst));
+  const cleanInst = normalizeInstitution(institution);
+  if (!cleanInst) {
+    throw createClientValidationError(
+      'invalid-argument',
+      'Institution is required to load student rosters (fail-closed tenant isolation).'
+    );
   }
 
-  const q = query(collection(dbInstance, 'users'), ...constraints);
+  const canonicalDept = getCanonicalDepartment(cleanDept);
+
+  // Query keeps exact canonical department equality to remain compatible with firestore.rules
+  // (users allow list requires resource.data.department == getFacultyData().department).
+  const q = query(
+    collection(dbInstance, 'users'),
+    where('role', '==', 'student'),
+    where('status', '==', 'active'),
+    where('institution', '==', cleanInst),
+    where('department', '==', canonicalDept)
+  );
 
   const snapshot = await getDocs(q);
   const students = [];
 
-  const normalize = (str) => String(str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const extractSectionCode = (raw) => {
-    const cleaned = String(raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
-    if (!cleaned) return '';
-    const secMatch = cleaned.match(/^(?:SECTION|SEC)[\s_-]*([A-Z0-9]+)$/);
-    if (secMatch && secMatch[1]) return secMatch[1];
-    const deptMatch = cleaned.match(/^(?:CSE|IT|ECE|EE|ME|CE|BT)[\s_-]+([A-Z0-9]+)$/);
-    if (deptMatch && deptMatch[1]) return deptMatch[1];
-    return cleaned.replace(/[^A-Z0-9]/g, '');
-  };
-
-  const targetYear = normalize(year);
-  const targetSecNorm = normalize(section);
-  const targetSecCode = extractSectionCode(section);
-  const isAllSections = !section || targetSecNorm === 'allsections' || targetSecNorm === 'all' || targetSecNorm === '';
+  const cleanYear = typeof year === 'string' ? year.trim() : '';
+  const cleanSection = typeof section === 'string' ? section.trim() : '';
+  const targetSecNorm = cleanSection.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const isAllSections = !cleanSection || targetSecNorm === 'allsections' || targetSecNorm === 'all';
 
   snapshot.forEach(docSnap => {
-    const data = docSnap.data();
-    const studentYear = normalize(data.year);
-    const studentSecCode = extractSectionCode(data.section);
-    const studentInst = typeof data.institution === 'string' ? data.institution.trim() : '';
+    const data = docSnap.data() || {};
+    if (String(data.role || '').toLowerCase().trim() !== 'student') return;
+    if (String(data.status || '').toLowerCase().trim() !== 'active') return;
 
-    const yearMatch = !targetYear || studentYear === targetYear ||
-                      studentYear.includes(targetYear) || targetYear.includes(studentYear);
+    const studentInst = normalizeInstitution(data.institution);
+    if (!studentInst || studentInst !== cleanInst) return;
+    if (!isMatchingDepartment(data.department, canonicalDept)) return;
 
-    // Strict canonical section equality (zero .endsWith() suffix matching)
-    const secMatch = isAllSections || (Boolean(targetSecCode) && studentSecCode === targetSecCode);
+    // Strict canonical year matching (never uses substring .includes(); missing year excluded when year filter is set)
+    const yearMatch = !cleanYear || isMatchingYear(data.year, cleanYear);
 
-    // Fail-closed institution equality when target institution is supplied
-    const instMatch = !cleanInst || (Boolean(studentInst) && studentInst === cleanInst);
+    // Strict canonical section matching (zero .endsWith(); missing section excluded when specific section is set)
+    const secMatch = isAllSections || isMatchingSection(data.section, cleanSection);
 
-    if (yearMatch && secMatch && instMatch) {
+    if (yearMatch && secMatch) {
       students.push({
         id: docSnap.id,
         uid: data.uid || docSnap.id,
         name: data.name || data.email?.split('@')[0] || 'Student',
         roll: data.roll || data.uid?.substring(0, 8) || docSnap.id.substring(0, 8),
         email: data.email || '',
-        department: data.department || department,
-        year: data.year || year,
-        section: data.section || section,
-        institution: data.institution || institution || '',
+        department: data.department || canonicalDept,
+        year: data.year || '',
+        section: data.section || '',
+        institution: studentInst,
       });
     }
   });
@@ -254,8 +438,13 @@ export async function fetchStudentsForSection({ institution, department, year, s
 }
 
 /**
- * Deduplicates an array of student roster entries by email and UID,
- * ensuring no duplicate active students appear on attendance rosters.
+ * Deduplicates an array of student roster entries using canonical student UID as the primary identity.
+ *
+ * - Genuinely identical UID entries are safely deduplicated (keeping first occurrence).
+ * - Distinct active UIDs sharing the same non-empty normalized email fail closed with
+ *   ROSTER_IDENTITY_CONFLICT (never guessing by name, array order, or creation timestamp,
+ *   and never exposing email addresses in the error message).
+ * - Missing, empty, null, or whitespace emails never cause unrelated students to be collapsed.
  *
  * @param {Array<Object>} students
  * @returns {Array<Object>}
@@ -263,18 +452,49 @@ export async function fetchStudentsForSection({ institution, department, year, s
 export function deduplicateStudentRoster(students = []) {
   if (!Array.isArray(students)) return [];
   const uniqueStudents = [];
-  const seenEmails = new Set();
   const seenUids = new Set();
+  const emailToUids = new Map();
 
   for (const st of students) {
-    const email = (st.email || '').trim().toLowerCase();
-    const uid = (st.uid || st.id || '').trim();
-    if ((email && seenEmails.has(email)) || (uid && seenUids.has(uid))) {
+    if (!st || typeof st !== 'object') continue;
+    const uid = typeof st.uid === 'string' && st.uid.trim()
+      ? st.uid.trim()
+      : (typeof st.id === 'string' ? st.id.trim() : '');
+    const email = typeof st.email === 'string' ? st.email.trim().toLowerCase() : '';
+
+    if (email && uid) {
+      let uidSet = emailToUids.get(email);
+      if (!uidSet) {
+        uidSet = new Set();
+        emailToUids.set(email, uidSet);
+      }
+      uidSet.add(uid);
+    }
+
+    if (uid && seenUids.has(uid)) {
       continue;
     }
-    if (email) seenEmails.add(email);
     if (uid) seenUids.add(uid);
     uniqueStudents.push(st);
+  }
+
+  let conflictGroupCount = 0;
+  let affectedUidCount = 0;
+  for (const uidSet of emailToUids.values()) {
+    if (uidSet.size > 1) {
+      conflictGroupCount++;
+      affectedUidCount += uidSet.size;
+    }
+  }
+  if (conflictGroupCount > 0) {
+    const err = createClientValidationError(
+      'ROSTER_IDENTITY_CONFLICT',
+      `Conflict: ${conflictGroupCount} ambiguous student identity group(s) detected across ${affectedUidCount} active student profiles sharing an email address. Attendance cannot be loaded or saved until duplicate profiles are resolved.`
+    );
+    err.statusCode = 409;
+    err.conflictGroupCount = conflictGroupCount;
+    err.affectedUidCount = affectedUidCount;
+    throw err;
   }
 
   return uniqueStudents.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -373,6 +593,8 @@ export async function savePeriodAttendanceWithResult({
     if (data?.failedStudentUid) err.failedStudentUid = data.failedStudentUid;
     if (data?.missingActiveCount !== undefined) err.missingActiveCount = data.missingActiveCount;
     if (data?.activeClassCount !== undefined) err.activeClassCount = data.activeClassCount;
+    if (data?.conflictGroupCount !== undefined) err.conflictGroupCount = data.conflictGroupCount;
+    if (data?.affectedUidCount !== undefined) err.affectedUidCount = data.affectedUidCount;
     throw err;
   }
 
@@ -391,8 +613,9 @@ export async function savePeriodAttendance(params) {
  * Reads authoritative session metadata (including `markedAt` version token) for optimistic concurrency.
  */
 export async function fetchAttendanceSessionMeta(sessionId, dbInstance = db) {
-  if (!sessionId) return { exists: false, markedAt: null };
-  const snap = await getDoc(doc(dbInstance, 'attendance_sessions', sessionId));
+  const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!cleanSessionId) return { exists: false, markedAt: null };
+  const snap = await getDoc(doc(dbInstance, 'attendance_sessions', cleanSessionId));
   if (!snap.exists()) {
     return { exists: false, markedAt: null };
   }
@@ -511,6 +734,49 @@ export async function saveSingleStudentAttendance({
   const recordId = `${sessionId}_${studentUid}`;
   const recordRef = doc(dbInstance, 'attendance_records', recordId);
   const sessionRef = doc(dbInstance, 'attendance_sessions', sessionId);
+
+  // Pre-transaction fail-closed identity check (single scoped users query — no N+1/Auth calls).
+  // Rejects distinct active student UIDs sharing the same normalized email within the same
+  // institution & canonical department. Note: cross-alias email checks across legacy departments
+  // are enforced server-side in GET /api/attendance/roster and POST /api/attendance/bulk.
+  const cleanInst = normalizeInstitution(institution);
+  const canonicalDept = department ? getCanonicalDepartment(department) : '';
+  if (cleanInst && canonicalDept) {
+    const targetSnap = await getDoc(doc(dbInstance, 'users', studentUid));
+    if (targetSnap.exists()) {
+      const targetEmail = typeof targetSnap.data()?.email === 'string'
+        ? targetSnap.data().email.trim().toLowerCase()
+        : '';
+      if (targetEmail) {
+        const deptStudentsSnap = await getDocs(query(
+          collection(dbInstance, 'users'),
+          where('role', '==', 'student'),
+          where('status', '==', 'active'),
+          where('institution', '==', cleanInst),
+          where('department', '==', canonicalDept)
+        ));
+        const collidingUids = new Set([studentUid]);
+        deptStudentsSnap.forEach((docSnap) => {
+          const d = docSnap.data() || {};
+          const em = typeof d.email === 'string' ? d.email.trim().toLowerCase() : '';
+          if (em && em === targetEmail) {
+            const uid = typeof d.uid === 'string' && d.uid.trim() ? d.uid.trim() : docSnap.id;
+            collidingUids.add(uid);
+          }
+        });
+        if (collidingUids.size > 1) {
+          const err = createClientValidationError(
+            'ROSTER_IDENTITY_CONFLICT',
+            `Conflict: 1 ambiguous student identity group(s) detected across ${collidingUids.size} active student profiles sharing an email address. Attendance cannot be saved until duplicate profiles are resolved.`
+          );
+          err.statusCode = 409;
+          err.conflictGroupCount = 1;
+          err.affectedUidCount = collidingUids.size;
+          throw err;
+        }
+      }
+    }
+  }
 
   // Atomically read authoritative session + record state and apply exact delta inside a Firestore transaction.
   // Never trusts stale caller-supplied aggregate counts; safe under automatic transaction retries.
@@ -655,28 +921,25 @@ export async function saveSingleStudentAttendance({
  * Scoped by institution and department to satisfy Firestore list security rules.
  */
 export async function fetchSessionAttendanceRecords(sessionId, institution, department, dbInstance = db) {
-  if (!sessionId) return {};
-  
-  const CANONICAL_DEPARTMENT_MAP = {
-    'CSE AI': 'Computer Science',
-    'CSE': 'Computer Science',
-  };
-  const canonicalDept = department ? (CANONICAL_DEPARTMENT_MAP[department] || department) : department;
+  const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  const cleanInst = normalizeInstitution(institution);
+  const cleanDept = typeof department === 'string' ? department.trim() : '';
 
-  let q;
-  if (institution && canonicalDept) {
-    q = query(
-      collection(dbInstance, 'attendance_records'),
-      where('sessionId', '==', sessionId),
-      where('institution', '==', institution),
-      where('department', '==', canonicalDept)
-    );
-  } else {
-    q = query(
-      collection(dbInstance, 'attendance_records'),
-      where('sessionId', '==', sessionId)
+  if (!cleanSessionId || !cleanInst || !cleanDept) {
+    throw createClientValidationError(
+      'invalid-argument',
+      'sessionId, institution, and department are all required to query attendance records safely.'
     );
   }
+
+  const canonicalDept = getCanonicalDepartment(cleanDept);
+
+  const q = query(
+    collection(dbInstance, 'attendance_records'),
+    where('sessionId', '==', cleanSessionId),
+    where('institution', '==', cleanInst),
+    where('department', '==', canonicalDept)
+  );
 
   const snapshot = await getDocs(q);
   const result = {};
@@ -693,10 +956,11 @@ export async function fetchSessionAttendanceRecords(sessionId, institution, depa
  * Subscribes to real-time attendance records for a specific student.
  */
 export function subscribeStudentAttendance(studentUid, onUpdate, onError) {
-  if (!studentUid) return () => {};
+  const cleanStudentUid = typeof studentUid === 'string' ? studentUid.trim() : '';
+  if (!cleanStudentUid) return () => {};
   const q = query(
     collection(db, 'attendance_records'),
-    where('studentUid', '==', studentUid)
+    where('studentUid', '==', cleanStudentUid)
   );
   return onSnapshot(
     q,
@@ -826,12 +1090,11 @@ export function calculateAttendanceMetrics(periodData = {}, options = {}) {
     if (!dateStr) return;
 
     const dateObj = parseLocalDate(dateStr);
-    if (!isNaN(dateObj.getTime())) {
-      if (!options?.includeFuture && dateObj > todayDate) return;
-      if (options?.startDate && dateObj < options.startDate) return;
-      if (options?.endDate && dateObj > options.endDate) return;
-      if (typeof options?.filter === 'function' && !options.filter(dateObj, dateStr)) return;
-    }
+    if (isNaN(dateObj.getTime())) return;
+    if (!options?.includeFuture && dateObj > todayDate) return;
+    if (options?.startDate && dateObj < options.startDate) return;
+    if (options?.endDate && dateObj > options.endDate) return;
+    if (typeof options?.filter === 'function' && !options.filter(dateObj, dateStr)) return;
 
     const periods = periodData[dateStr] || {};
     const status = getDayAttendanceStatus(periods);
@@ -945,25 +1208,28 @@ export async function deleteTeacherAllocation(allocId, dbInstance = db) {
  * Directors can query within their institution; faculty can query their own.
  */
 export async function fetchTeacherAllocations({ institution, teacherUid } = {}, dbInstance = db) {
+  const cleanInst = normalizeInstitution(institution);
+  const cleanTeacherUid = typeof teacherUid === 'string' ? teacherUid.trim() : '';
+
+  if (!cleanInst) {
+    throw createClientValidationError(
+      'invalid-argument',
+      'Institution is required to fetch teacher allocations (full-collection and unscoped queries are forbidden).'
+    );
+  }
+
   let q;
-  if (institution && teacherUid) {
+  if (cleanTeacherUid) {
     q = query(
       collection(dbInstance, 'teacher_allocations'),
-      where('institution', '==', institution),
-      where('teacherUid', '==', teacherUid)
-    );
-  } else if (institution) {
-    q = query(
-      collection(dbInstance, 'teacher_allocations'),
-      where('institution', '==', institution)
-    );
-  } else if (teacherUid) {
-    q = query(
-      collection(dbInstance, 'teacher_allocations'),
-      where('teacherUid', '==', teacherUid)
+      where('institution', '==', cleanInst),
+      where('teacherUid', '==', cleanTeacherUid)
     );
   } else {
-    q = collection(dbInstance, 'teacher_allocations');
+    q = query(
+      collection(dbInstance, 'teacher_allocations'),
+      where('institution', '==', cleanInst)
+    );
   }
 
   const snapshot = await getDocs(q);
@@ -978,24 +1244,27 @@ export async function fetchTeacherAllocations({ institution, teacherUid } = {}, 
 }
 
 /**
- * Subscribes to real-time class allocations for a specific teacher.
+ * Subscribes to real-time class allocations for a specific teacher within their institution.
  */
-export function subscribeTeacherAllocations({ institution, teacherUid }, onUpdate, onError, dbInstance = db) {
-  if (!teacherUid) return () => {};
+export function subscribeTeacherAllocations({ institution, teacherUid } = {}, onUpdate, onError, dbInstance = db) {
+  const cleanInst = normalizeInstitution(institution);
+  const cleanTeacherUid = typeof teacherUid === 'string' ? teacherUid.trim() : '';
 
-  let q;
-  if (institution) {
-    q = query(
-      collection(dbInstance, 'teacher_allocations'),
-      where('institution', '==', institution),
-      where('teacherUid', '==', teacherUid)
-    );
-  } else {
-    q = query(
-      collection(dbInstance, 'teacher_allocations'),
-      where('teacherUid', '==', teacherUid)
-    );
+  if (!cleanInst || !cleanTeacherUid) {
+    if (typeof onError === 'function') {
+      onError(createClientValidationError(
+        'invalid-argument',
+        'Both institution and teacherUid are required to subscribe to teacher allocations.'
+      ));
+    }
+    return () => {};
   }
+
+  const q = query(
+    collection(dbInstance, 'teacher_allocations'),
+    where('institution', '==', cleanInst),
+    where('teacherUid', '==', cleanTeacherUid)
+  );
 
   return onSnapshot(
     q,
@@ -1069,15 +1338,16 @@ export function resolveAcademicScope(group, defaultAlloc = null) {
  * Builds a dynamic hierarchy tree from a list of teacher allocations.
  * Returns an empty tree when allocations are empty or not provided.
  */
-export function buildAcademicHierarchyTree(allocList, defaultInstitution = 'UEMK') {
+export function buildAcademicHierarchyTree(allocList, defaultInstitution = null) {
   const tree = {};
   if (!Array.isArray(allocList)) return tree;
+  const fallbackInst = normalizeInstitution(defaultInstitution);
   allocList.forEach(alloc => {
-    const inst = alloc.institution || defaultInstitution;
-    const dept = alloc.department;
-    const yr = alloc.year;
-    const sec = alloc.section;
-    if (!dept || !yr || !sec) return;
+    const inst = normalizeInstitution(alloc?.institution) || fallbackInst;
+    const dept = alloc?.department;
+    const yr = alloc?.year;
+    const sec = alloc?.section;
+    if (!inst || !dept || !yr || !sec) return;
     if (!tree[inst]) tree[inst] = {};
     if (!tree[inst][dept]) tree[inst][dept] = {};
     if (!tree[inst][dept][yr]) tree[inst][dept][yr] = {};
