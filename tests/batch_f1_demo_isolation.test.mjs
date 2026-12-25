@@ -397,33 +397,70 @@ await test('10. vite.config.js uses dedicated 5174/3002, attaches backend gate p
   assert.equal(demoCfg.define['import.meta.env.VITE_SANGAM_DEMO_MODE'], '"true"');
   assert.equal(demoCfg.define['import.meta.env.VITE_USE_EMULATORS'], '"true"');
 
-  // Verify the demo backend gate plugin exists and fails closed when port 3002 has no demo backend
+  // Verify the demo backend gate plugin fails closed on unreachable/non-demo backends
+  // and forwards ONLY for a verified demo-sangam-local backend — independent of whether port 3002 is live.
   const gatePlugin = demoCfg.plugins.find((p) => p && p.name === 'sangam-demo-backend-gate');
   assert.ok(gatePlugin, 'Expected sangam-demo-backend-gate plugin in frontend-demo mode');
-  let registeredMiddleware = null;
-  gatePlugin.configureServer({
-    middlewares: {
-      use(route, fn) {
-        if (route === '/api') registeredMiddleware = fn;
-      }
-    }
-  });
-  assert.equal(typeof registeredMiddleware, 'function');
+  const origFetch = globalThis.fetch;
+  try {
+    const createMiddleware = () => {
+      let mw = null;
+      gatePlugin.configureServer({
+        middlewares: {
+          use(route, fn) {
+            if (route === '/api') mw = fn;
+          }
+        }
+      });
+      return mw;
+    };
+    const makeRes = () => ({
+      statusCode: 200,
+      headers: {},
+      body: '',
+      setHeader(k, v) { this.headers[k] = v; },
+      end(chunk) { this.body = String(chunk || ''); }
+    });
 
-  // Use an unused loopback port via mocked configureServer test (target 3002 — ensure no prod backend accepted)
-  let nextCalled = false;
-  let body = '';
-  const mockRes = {
-    statusCode: 200,
-    headers: {},
-    setHeader(k, v) { this.headers[k] = v; },
-    end(chunk) { body = String(chunk || ''); }
-  };
-  await registeredMiddleware({}, mockRes, () => { nextCalled = true; });
-  assert.equal(nextCalled, false);
-  assert.equal(mockRes.statusCode, 503);
-  const gatePayload = JSON.parse(body);
-  assert.equal(gatePayload.code, 'DEMO_BACKEND_NOT_VERIFIED');
+    // Case A: Unreachable backend -> 503 DEMO_BACKEND_NOT_VERIFIED
+    globalThis.fetch = async () => { throw new Error('ECONNREFUSED'); };
+    const mwUnreachable = createMiddleware();
+    assert.equal(typeof mwUnreachable, 'function');
+    let nextCalled = false;
+    const resA = makeRes();
+    await mwUnreachable({}, resA, () => { nextCalled = true; });
+    assert.equal(nextCalled, false);
+    assert.equal(resA.statusCode, 503);
+    assert.equal(JSON.parse(resA.body).code, 'DEMO_BACKEND_NOT_VERIFIED');
+
+    // Case B: Non-demo backend listening on 3002 -> 503 DEMO_BACKEND_NOT_VERIFIED
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'healthy', demoMode: false, projectId: 'sangam-30ac8', authMode: 'local_impersonated_adc' })
+    });
+    const mwFake = createMiddleware();
+    nextCalled = false;
+    const resB = makeRes();
+    await mwFake({}, resB, () => { nextCalled = true; });
+    assert.equal(nextCalled, false);
+    assert.equal(resB.statusCode, 503);
+    assert.equal(JSON.parse(resB.body).code, 'DEMO_BACKEND_NOT_VERIFIED');
+
+    // Case C: Verified demo backend -> calls next()
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'healthy', demoMode: true, projectId: 'demo-sangam-local', authMode: 'local_demo_emulator' })
+    });
+    const mwOk = createMiddleware();
+    nextCalled = false;
+    const resC = makeRes();
+    await mwOk({}, resC, () => { nextCalled = true; });
+    assert.equal(nextCalled, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 
   // Build forbidden
   assert.throws(
