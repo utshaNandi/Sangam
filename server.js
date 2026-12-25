@@ -545,7 +545,7 @@ function handleSimilarityFileUpload(req, res, next) {
 }
 
 // Modular Similarity Engine Class (fail-closed: zero mock/fallback scores in production)
-class SimilarityEngine {
+export class SimilarityEngine {
   async analyze(fileAPath, fileBPath) {
     const fileABuffer = await fs.promises.readFile(fileAPath);
     const fileBBuffer = await fs.promises.readFile(fileBPath);
@@ -569,6 +569,16 @@ class SimilarityEngine {
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    // 1.5. Always keep external AI disabled in offline demo mode (even if stray env vars exist)
+    if (isDemoModeRequested || process.env.SANGAM_DEMO_MODE === 'true') {
+      const err = new Error(
+        'AI-assisted similarity analysis is disabled in offline demo mode. No external AI requests are permitted and no simulated scores are generated.'
+      );
+      err.statusCode = 503;
+      err.code = 'AI_DEMO_DISABLED';
+      throw err;
     }
 
     // 2. Explicit authorization gate before sending student submissions to external AI
