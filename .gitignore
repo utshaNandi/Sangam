@@ -16,6 +16,14 @@ dist-ssr
 !.env.example
 .env.local
 
+# Firebase emulator local state & debug logs
+.emulator-data/
+firebase-export-*/
+firebase-debug.log
+firestore-debug.log
+auth-debug.log
+ui-debug.log
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -6,10 +6,95 @@ import { getApps, initializeApp, cert, applicationDefault } from 'firebase-admin
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
-// Ensure environment variables are loaded immediately in local development
-dotenv.config();
-if (fs.existsSync('.env.local')) {
-  dotenv.config({ path: '.env.local' });
+export const DEMO_PROJECT_ID = 'demo-sangam-local';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
+
+function isLoopbackEmulatorHost(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value.includes('://') || value.includes('/')) return false;
+  const parts = value.split(':');
+  if (parts.length !== 2) return false;
+  const host = parts[0].trim().toLowerCase();
+  const port = Number(parts[1].trim());
+  return LOOPBACK_HOSTS.has(host) && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Strictly validates that the backend environment satisfies every condition
+ * required for offline, credential-free local emulator demo mode.
+ * Throws loudly on any violation (never falls back to production or ADC).
+ */
+export function assertValidDemoBackendConfig(env = process.env) {
+  if (env.NODE_ENV === 'production' || Boolean(env.VERCEL)) {
+    throw new Error('DEMO ISOLATION ERROR: SANGAM_DEMO_MODE is strictly forbidden in production.');
+  }
+  if (env.SANGAM_DEMO_MODE !== 'true') {
+    throw new Error('DEMO ISOLATION ERROR: SANGAM_DEMO_MODE must equal "true".');
+  }
+  const projectId = String(env.FIREBASE_PROJECT_ID || '').trim();
+  if (projectId !== DEMO_PROJECT_ID) {
+    throw new Error(
+      `DEMO ISOLATION ERROR: Demo backend requires exact FIREBASE_PROJECT_ID='${DEMO_PROJECT_ID}' (got '${projectId || '(empty)'}').`
+    );
+  }
+  if (!isLoopbackEmulatorHost(env.FIREBASE_AUTH_EMULATOR_HOST)) {
+    throw new Error(
+      `DEMO ISOLATION ERROR: FIREBASE_AUTH_EMULATOR_HOST must be a valid loopback host:port (got '${env.FIREBASE_AUTH_EMULATOR_HOST || '(empty)'}').`
+    );
+  }
+  if (!isLoopbackEmulatorHost(env.FIRESTORE_EMULATOR_HOST)) {
+    throw new Error(
+      `DEMO ISOLATION ERROR: FIRESTORE_EMULATOR_HOST must be a valid loopback host:port (got '${env.FIRESTORE_EMULATOR_HOST || '(empty)'}').`
+    );
+  }
+  // Refuse conflicting project identifiers in surrounding shell environment
+  for (const key of ['GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'VITE_FIREBASE_PROJECT_ID']) {
+    const val = String(env[key] || '').trim();
+    if (val && val !== DEMO_PROJECT_ID) {
+      throw new Error(
+        `DEMO ISOLATION ERROR: Conflicting ${key}='${val}' detected in SANGAM_DEMO_MODE. Expected '${DEMO_PROJECT_ID}' or unset.`
+      );
+    }
+  }
+  // Refuse any real cloud, ADC, or service account credentials in demo mode
+  if (
+    env.GOOGLE_APPLICATION_CREDENTIALS ||
+    env.USE_LOCAL_ADC === 'true' ||
+    env.FIREBASE_PRIVATE_KEY ||
+    env.FIREBASE_CLIENT_EMAIL ||
+    env.K_SERVICE ||
+    env.GAE_SERVICE
+  ) {
+    throw new Error(
+      'DEMO ISOLATION ERROR: Cloud, ADC, or service account credentials must NOT be set when SANGAM_DEMO_MODE=true.'
+    );
+  }
+  return {
+    projectId,
+    authEmulatorHost: env.FIREBASE_AUTH_EMULATOR_HOST.trim(),
+    firestoreEmulatorHost: env.FIRESTORE_EMULATOR_HOST.trim()
+  };
+}
+
+/**
+ * Non-throwing check returning true ONLY when all demo isolation invariants hold.
+ */
+export function isVerifiedDemoMode(env = process.env) {
+  try {
+    assertValidDemoBackendConfig(env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// NEVER load `.env` or `.env.local` in explicit demo mode so local/prod credentials cannot contaminate demo mode
+if (process.env.SANGAM_DEMO_MODE !== 'true') {
+  dotenv.config();
+  if (fs.existsSync('.env.local')) {
+    dotenv.config({ path: '.env.local' });
+  }
 }
 
 let adminApp = null;
@@ -18,11 +103,15 @@ let initializedServiceAccount = null;
 
 /**
  * Resolves the configured Firebase project ID.
- * Defaults to 'sangam-30ac8'.
+ * In demo mode, strictly returns DEMO_PROJECT_ID (never falls back to sangam-30ac8).
  *
  * @returns {string} The resolved Firebase project ID.
  */
 export function getProjectId() {
+  if (process.env.SANGAM_DEMO_MODE === 'true') {
+    const validated = assertValidDemoBackendConfig(process.env);
+    return validated.projectId;
+  }
   return (
     process.env.FIREBASE_PROJECT_ID ||
     process.env.VITE_FIREBASE_PROJECT_ID ||
@@ -79,7 +168,8 @@ export function getFirebaseAdminMetadata() {
 
 /**
  * Initializes and returns the Firebase Admin SDK App instance.
- * Supports multiple standard credential sources:
+ * Supports:
+ * - Explicit isolated emulator demo mode (SANGAM_DEMO_MODE=true, demo-sangam-local, loopback emulators, zero creds).
  * 0. Explicit dev-only impersonated ADC (USE_LOCAL_ADC=true, non-prod only, refuses personal creds).
  * 1. File path via GOOGLE_APPLICATION_CREDENTIALS (loads cert synchronously).
  * 2. Individual environment variables (FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY).
@@ -91,7 +181,29 @@ export function getFirebaseAdminMetadata() {
 export function getFirebaseAdmin() {
   const existingApps = getApps();
   if (existingApps.length > 0) {
+    if (process.env.SANGAM_DEMO_MODE === 'true') {
+      assertValidDemoBackendConfig(process.env);
+      const existingProjectId = existingApps[0]?.options?.projectId;
+      if (existingProjectId !== DEMO_PROJECT_ID) {
+        throw new Error(
+          `DEMO ISOLATION ERROR: Refusing to reuse existing Firebase Admin app with projectId '${existingProjectId}' in SANGAM_DEMO_MODE.`
+        );
+      }
+    }
     return existingApps[0];
+  }
+
+  // Explicit isolated demo emulator mode — takes strict priority and NEVER falls through to Options 0-4
+  if (process.env.SANGAM_DEMO_MODE === 'true') {
+    const demo = assertValidDemoBackendConfig(process.env);
+    process.env.GOOGLE_CLOUD_PROJECT = demo.projectId;
+    process.env.GCLOUD_PROJECT = demo.projectId;
+    adminApp = initializeApp({
+      projectId: demo.projectId
+    });
+    initializedAuthMode = 'local_demo_emulator';
+    initializedServiceAccount = null;
+    return adminApp;
   }
 
   const projectId = getProjectId();
@@ -248,10 +360,13 @@ export function getAdminFirestore() {
 }
 
 export default {
+  DEMO_PROJECT_ID,
   getProjectId,
   getFirebaseAdmin,
   getAdminAuth,
   getAdminFirestore,
   inspectLocalAdcFile,
-  getFirebaseAdminMetadata
+  getFirebaseAdminMetadata,
+  assertValidDemoBackendConfig,
+  isVerifiedDemoMode
 };

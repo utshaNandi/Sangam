@@ -1,4 +1,3 @@
-import 'dotenv/config';
 import express from 'express';
 import multer from 'multer';
 import cors from 'cors';
@@ -9,7 +8,13 @@ import fs from 'fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import { getFirebaseAdmin, getAdminFirestore, getFirebaseAdminMetadata } from './server/config/firebaseAdmin.js';
+import {
+  getFirebaseAdmin,
+  getAdminFirestore,
+  getFirebaseAdminMetadata,
+  assertValidDemoBackendConfig,
+  isVerifiedDemoMode
+} from './server/config/firebaseAdmin.js';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from './server/middleware/authMiddleware.js';
 import { validateKey } from './server/services/encryptionService.js';
 import { normalizeInstitution, isSameInstitution } from './server/utils/academicMatchers.js';
@@ -19,8 +24,15 @@ import announcementRoutes from './server/routes/announcementRoutes.js';
 import studyMaterialRoutes from './server/routes/studyMaterialRoutes.js';
 import subjectRoutes from './server/routes/subjectRoutes.js';
 
-if (fs.existsSync('.env.local')) {
-  dotenv.config({ path: '.env.local' });
+const isDemoModeRequested = process.env.SANGAM_DEMO_MODE === 'true';
+if (isDemoModeRequested) {
+  // Fail closed immediately on any invalid demo config before touching any env files or starting Express
+  assertValidDemoBackendConfig(process.env);
+} else {
+  dotenv.config();
+  if (fs.existsSync('.env.local')) {
+    dotenv.config({ path: '.env.local' });
+  }
 }
 
 const app = express();
@@ -77,15 +89,22 @@ app.use(helmet({
   contentSecurityPolicy: false // API returns JSON/PDF binaries; SPA CSP is served at hosting layer
 }));
 
-// Minimal, secure CORS configuration preserving local development (non-prod) and configured frontend origins
+// Minimal, secure CORS configuration preserving local development (non-prod) and configured frontend origins.
+// In verified demo mode, allow ONLY the dedicated demo frontend origin (port 5174).
+const isDemoRuntime = isDemoModeRequested && isVerifiedDemoMode(process.env);
 const defaultAllowedOrigins = isProduction
   ? []
-  : [
-      'http://localhost:5173',
-      'http://127.0.0.1:5173',
-      'http://localhost:3000',
-      'http://127.0.0.1:3000'
-    ];
+  : (isDemoRuntime
+      ? [
+          'http://localhost:5174',
+          'http://127.0.0.1:5174'
+        ]
+      : [
+          'http://localhost:5173',
+          'http://127.0.0.1:5173',
+          'http://localhost:3000',
+          'http://127.0.0.1:3000'
+        ]);
 
 const normalizeOrigin = (raw) => String(raw || '').trim().replace(/\/$/, '');
 
@@ -526,7 +545,7 @@ function handleSimilarityFileUpload(req, res, next) {
 }
 
 // Modular Similarity Engine Class (fail-closed: zero mock/fallback scores in production)
-class SimilarityEngine {
+export class SimilarityEngine {
   async analyze(fileAPath, fileBPath) {
     const fileABuffer = await fs.promises.readFile(fileAPath);
     const fileBBuffer = await fs.promises.readFile(fileBPath);
@@ -550,6 +569,16 @@ class SimilarityEngine {
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    // 1.5. Always keep external AI disabled in offline demo mode (even if stray env vars exist)
+    if (isDemoModeRequested || process.env.SANGAM_DEMO_MODE === 'true') {
+      const err = new Error(
+        'AI-assisted similarity analysis is disabled in offline demo mode. No external AI requests are permitted and no simulated scores are generated.'
+      );
+      err.statusCode = 503;
+      err.code = 'AI_DEMO_DISABLED';
+      throw err;
     }
 
     // 2. Explicit authorization gate before sending student submissions to external AI
@@ -722,6 +751,7 @@ app.get('/api/health', (req, res) => {
   if (!isProduction) {
     const meta = getFirebaseAdminMetadata();
     const roActive = checkLocalReadOnlyMode();
+    payload.demoMode = isVerifiedDemoMode(process.env);
     payload.readOnlyMode = roActive;
     payload.driveMutationsDisabled =
       process.env.DISABLE_GOOGLE_DRIVE_MUTATIONS === 'true' || roActive;
@@ -793,13 +823,25 @@ app.use((err, req, res, _next) => {
   });
 });
 
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || (isDemoRuntime ? 3002 : 3001);
 const BIND_HOST = process.env.BIND_HOST || (isProduction ? '0.0.0.0' : '127.0.0.1');
+
+if (isDemoModeRequested && BIND_HOST !== '127.0.0.1' && BIND_HOST !== 'localhost') {
+  throw new Error(
+    `DEMO ISOLATION ERROR: Demo backend BIND_HOST must be loopback (127.0.0.1 or localhost), got '${BIND_HOST}'.`
+  );
+}
 
 let serverInstance = null;
 const isDirectExecution = process.argv[1] && (process.argv[1].endsWith('server.js') || process.argv[1].endsWith('server.mjs'));
 if (isDirectExecution && process.env.NODE_ENV !== 'test') {
-  if (!isProduction && process.env.USE_LOCAL_ADC === 'true') {
+  if (isDemoModeRequested) {
+    const adminApp = getFirebaseAdmin();
+    const meta = getFirebaseAdminMetadata();
+    console.log(
+      `[FirebaseAdmin] Initialized isolated DEMO emulator mode for project '${adminApp.options.projectId || meta.projectId}' (${meta.authMode}).`
+    );
+  } else if (!isProduction && process.env.USE_LOCAL_ADC === 'true') {
     const adminApp = getFirebaseAdmin();
     const meta = getFirebaseAdminMetadata();
     console.log(
@@ -807,7 +849,16 @@ if (isDirectExecution && process.env.NODE_ENV !== 'test') {
     );
   }
   serverInstance = app.listen(PORT, BIND_HOST, () => {
-    console.log(`Sangam backend running at http://${BIND_HOST}:${PORT}${checkLocalReadOnlyMode() ? ' (READ-ONLY MODE)' : ''}`);
+    const modeLabel = isDemoRuntime ? ' (DEMO EMULATOR MODE)' : (checkLocalReadOnlyMode() ? ' (READ-ONLY MODE)' : '');
+    console.log(`Sangam backend running at http://${BIND_HOST}:${PORT}${modeLabel}`);
+  });
+  serverInstance.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      console.error(`[Server] Port ${PORT} on ${BIND_HOST} is already in use. Refusing to terminate unrelated processes; exiting cleanly.`);
+    } else {
+      console.error('[Server] Failed to start:', err?.message || err);
+    }
+    process.exit(1);
   });
 
   const gracefulShutdown = (signal) => {
