@@ -177,6 +177,10 @@ export function PeopleView({ userProfile, initialTab }) {
   }, [userProfile?.institution]);
 
   const handleApprove = async (studentId, assignments) => {
+    const directorInst = (userProfile?.institution || '').trim();
+    if (!directorInst) {
+      throw new Error('Your Director profile is missing a valid institution assignment. Cannot approve student.');
+    }
     const studentDocRef = doc(db, 'users', studentId);
     await updateDoc(studentDocRef, {
       status: 'active',
@@ -193,7 +197,13 @@ export function PeopleView({ userProfile, initialTab }) {
 
   const handleAllocateFaculty = async (facultyMember, { department, year, section }) => {
     const directorUid = userProfile?.uid || auth?.currentUser?.uid || '';
-    const institution = userProfile?.institution || facultyMember.institution || 'UEMK';
+    const institution = (userProfile?.institution || '').trim();
+    if (!institution) {
+      throw new Error('Your Director profile is missing a valid institution assignment. Cannot allocate faculty.');
+    }
+    if (facultyMember.institution && facultyMember.institution.trim() && facultyMember.institution.trim() !== institution) {
+      throw new Error('Cannot allocate a faculty member belonging to another institution.');
+    }
     const facultyUid = facultyMember.uid || facultyMember.id;
 
     // Check for duplicate allocation across complete class identity
@@ -509,7 +519,7 @@ export function PeopleView({ userProfile, initialTab }) {
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 font-medium mt-0.5">{faculty.email}</p>
-                        <p className="text-xs text-slate-400 mt-0.5">{faculty.department || 'Computer Science'} • {faculty.institution || 'UEMK'}</p>
+                        <p className="text-xs text-slate-400 mt-0.5">{faculty.department || 'Computer Science'} • {faculty.institution || 'Unassigned'}</p>
                       </div>
                     </div>
 

@@ -151,9 +151,9 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    // Check whether student belongs to the given class (fail-closed institution isolation)
+    // Check whether data contains a non-empty, non-whitespace institution string
     function hasValidInstitution(data) {
-      return ('institution' in data) && data.institution is string && data.institution.size() > 0;
+      return ('institution' in data) && data.institution is string && data.institution.matches('.*\\S.*') && data.institution.size() <= 100;
     }
 
     function isStudentAuthorizedForClass(institution, department, year, section) {
@@ -407,9 +407,10 @@ service cloud.firestore {
       allow list: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
                      (isAuthorizedFaculty() && resource.data.role == 'student' && resource.data.status == 'active' && resource.data.department == getFacultyData().department && hasValidInstitution(getFacultyData()) && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
-      // Account profile creation
+      // Account profile creation (strictly requires non-empty institution under ADR-3)
       allow create: if isOwner(userId) &&
                        isValidUserSchema(request.resource.data) &&
+                       hasValidInstitution(request.resource.data) &&
                        request.resource.data.uid == request.auth.uid &&
                        hasValidEmail() &&
                        request.resource.data.email == request.auth.token.email &&
@@ -417,13 +418,16 @@ service cloud.firestore {
 
       // Account profile update:
       // - Owners cannot alter role, status, department, year, section, or institution
-      // - Directors can only approve or manage students with valid academic assignments
+      // - Directors can only approve or manage students strictly within their own institution
       allow update: if (isOwner(userId) &&
                         isValidUserSchema(request.resource.data) &&
                         request.resource.data.uid == request.auth.uid &&
                         request.resource.data.email == request.auth.token.email &&
                         areImmutableFieldsUnchanged(['uid', 'email', 'createdAt', 'role', 'status', 'department', 'year', 'section', 'institution'])) ||
                        (isAuthorizedDirector() &&
+                        hasValidInstitution(getDirectorData()) &&
+                        hasValidInstitution(resource.data) &&
+                        resource.data.institution == getDirectorData().institution &&
                         isValidUserSchema(request.resource.data) &&
                         (isValidStudentApproval(request.resource.data, resource.data) || isValidStudentAcademicUpdate(request.resource.data, resource.data)));
 
