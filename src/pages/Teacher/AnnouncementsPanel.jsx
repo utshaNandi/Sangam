@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, useId } from 'react';
+import { createPortal } from 'react-dom';
 import {
   fetchDashboardAnnouncements,
   ANNOUNCEMENT_THEMES,
@@ -73,10 +74,38 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
   const [isPeriodDropdownOpen, setIsPeriodDropdownOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
   const [isSwitching, setIsSwitching] = useState(false);
+  const [expandedSnapshot, setExpandedSnapshot] = useState(null);
 
   const switchTimeoutRef = useRef(null);
   const toastTimeoutRef = useRef(null);
   const periodDropdownRef = useRef(null);
+  const detailsPanelRef = useRef(null);
+  const dialogRef = useRef(null);
+  const expandedSurfaceRef = useRef(null);
+  const expandedScrollRef = useRef(null);
+  const expandedContentRef = useRef(null);
+  const expandedCollapseBtnRef = useRef(null);
+  const activeAnimationsRef = useRef([]);
+  const isCollapsingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const expandedTitleId = useId();
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeAnimationsRef.current.forEach((anim) => {
+        try {
+          anim.cancel();
+        } catch {
+          // Ignore already-finished animations
+        }
+      });
+      activeAnimationsRef.current = [];
+      if (switchTimeoutRef.current) clearTimeout(switchTimeoutRef.current);
+      if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    };
+  }, []);
 
   // Load announcements from backend if not provided as prop
   const loadDashboardAnnouncements = React.useCallback(async () => {
@@ -122,12 +151,21 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
   }, [propAnnouncements, loadDashboardAnnouncements]);
 
   // Determine source announcements and strictly filter to Director/HOD
-  const rawAnnouncements = propAnnouncements !== undefined ? propAnnouncements : fetchedAnnouncements;
-  const eligibleAnnouncements = filterEligibleDashboardAnnouncements(rawAnnouncements);
+  const rawAnnouncements = useMemo(
+    () => (propAnnouncements !== undefined ? propAnnouncements : fetchedAnnouncements),
+    [propAnnouncements, fetchedAnnouncements]
+  );
+  const eligibleAnnouncements = useMemo(
+    () => filterEligibleDashboardAnnouncements(rawAnnouncements),
+    [rawAnnouncements]
+  );
 
   // Always display the 4 most recent announcements published by Director or HOD,
   // regardless of publication date. Do NOT apply date-based filtering to this list.
-  const items = eligibleAnnouncements.slice(0, 4).map((ann, idx) => mapAnnouncementToPanelItem(ann, idx));
+  const items = useMemo(
+    () => eligibleAnnouncements.slice(0, 4).map((ann, idx) => mapAnnouncementToPanelItem(ann, idx)),
+    [eligibleAnnouncements]
+  );
 
   const currentItem = items[selectedIndex] || items[0] || null;
   const [displayedItem, setDisplayedItem] = useState(currentItem);
@@ -166,9 +204,10 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
     }, 130);
   };
 
-  // Keyboard navigation (Up / Down arrows)
+  // Keyboard navigation (Up / Down arrows) — paused while expanded view is open
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if (expandedSnapshot) return;
       if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
       if (items.length === 0) return;
 
@@ -186,7 +225,7 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedIndex, items.length]);
+  }, [selectedIndex, items.length, expandedSnapshot]);
 
   // Click outside listener for period dropdown
   useEffect(() => {
@@ -199,15 +238,265 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const handlePrescriptionClick = () => {
-    if (!displayedItem) return;
-    const msg = `Loaded reference ${displayedItem.refCode} for ${displayedItem.name}`;
+  const handlePrescriptionClick = (targetItem = displayedItem) => {
+    if (!targetItem) return;
+    const msg = `Loaded reference ${targetItem.refCode} for ${targetItem.name}`;
     setToastMessage(msg);
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     toastTimeoutRef.current = setTimeout(() => {
       setToastMessage(null);
     }, 2400);
   };
+
+  const computeCardClipPath = useCallback((rect) => {
+    if (!rect || typeof window === 'undefined') {
+      return 'inset(0px 0px 0px 0px round 0px)';
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const top = Math.max(0, Math.round(rect.top));
+    const right = Math.max(0, Math.round(vw - rect.right));
+    const bottom = Math.max(0, Math.round(vh - rect.bottom));
+    const left = Math.max(0, Math.round(rect.left));
+    return `inset(${top}px ${right}px ${bottom}px ${left}px round 22px)`;
+  }, []);
+
+  const cancelActiveAnimations = useCallback(() => {
+    activeAnimationsRef.current.forEach((anim) => {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore already-canceled animations
+      }
+    });
+    activeAnimationsRef.current = [];
+  }, []);
+
+  const handleExpandAnnouncement = useCallback(() => {
+    if (expandedSnapshot || !currentItem) return;
+
+    // Ensure card content reflects currentItem immediately if clicked mid-switch
+    if (switchTimeoutRef.current) {
+      clearTimeout(switchTimeoutRef.current);
+      switchTimeoutRef.current = null;
+    }
+    setDisplayedItem(currentItem);
+    setIsSwitching(false);
+
+    // Resolve full untruncated announcement content from the eligible raw list
+    const rawMatch =
+      eligibleAnnouncements.find((ann) => ann?.id && ann.id === currentItem.id) ||
+      eligibleAnnouncements[selectedIndex] ||
+      null;
+
+    const fullObservation =
+      rawMatch?.observation ||
+      rawMatch?.content ||
+      currentItem.observation ||
+      currentItem.name ||
+      '';
+
+    const explicitPrescriptions =
+      Array.isArray(rawMatch?.prescriptions) && rawMatch.prescriptions.length > 0
+        ? rawMatch.prescriptions
+        : null;
+
+    let fullActionItems = [];
+    let showActionItems = false;
+
+    if (explicitPrescriptions) {
+      fullActionItems = explicitPrescriptions;
+      showActionItems = true;
+    } else if (!rawMatch?.content && Array.isArray(currentItem.prescriptions) && currentItem.prescriptions.length > 0) {
+      fullActionItems = currentItem.prescriptions;
+      showActionItems = true;
+    }
+
+    const originRect = detailsPanelRef.current
+      ? detailsPanelRef.current.getBoundingClientRect()
+      : null;
+
+    isCollapsingRef.current = false;
+    setExpandedSnapshot({
+      item: currentItem,
+      fullObservation,
+      fullActionItems,
+      showActionItems,
+      originRect
+    });
+  }, [expandedSnapshot, currentItem, eligibleAnnouncements, selectedIndex]);
+
+  const handleCollapseAnnouncement = useCallback(() => {
+    if (!expandedSnapshot || isCollapsingRef.current) return;
+    isCollapsingRef.current = true;
+
+    const dialog = dialogRef.current;
+    const surface = expandedSurfaceRef.current;
+    const content = expandedContentRef.current;
+    const collapseBtn = expandedCollapseBtnRef.current;
+
+    const finishClose = () => {
+      if (!isMountedRef.current) return;
+      cancelActiveAnimations();
+      if (dialog && dialog.open) {
+        dialog.close();
+      }
+      isCollapsingRef.current = false;
+      setExpandedSnapshot(null);
+    };
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReduced || !dialog || !surface || typeof surface.animate !== 'function') {
+      finishClose();
+      return;
+    }
+
+    cancelActiveAnimations();
+    dialog.dataset.state = 'closing';
+
+    const targetRect = detailsPanelRef.current
+      ? detailsPanelRef.current.getBoundingClientRect()
+      : expandedSnapshot.originRect;
+
+    const anims = [];
+
+    if (content && typeof content.animate === 'function') {
+      anims.push(
+        content.animate(
+          [
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+            { opacity: 0, transform: 'translate3d(0, 10px, 0) scale(0.985)' }
+          ],
+          {
+            duration: 180,
+            easing: 'cubic-bezier(0.4, 0, 1, 1)',
+            fill: 'forwards'
+          }
+        )
+      );
+    }
+
+    if (collapseBtn && typeof collapseBtn.animate === 'function') {
+      anims.push(
+        collapseBtn.animate(
+          [
+            { opacity: 1, transform: 'scale(1)' },
+            { opacity: 0, transform: 'scale(0.86)' }
+          ],
+          {
+            duration: 150,
+            easing: 'cubic-bezier(0.4, 0, 1, 1)',
+            fill: 'forwards'
+          }
+        )
+      );
+    }
+
+    const morphBack = surface.animate(
+      [
+        { clipPath: 'inset(0px 0px 0px 0px round 0px)' },
+        { clipPath: computeCardClipPath(targetRect) }
+      ],
+      {
+        duration: 420,
+        easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+        fill: 'forwards'
+      }
+    );
+    anims.push(morphBack);
+    activeAnimationsRef.current = anims;
+
+    morphBack.finished
+      .then(() => {
+        if (isCollapsingRef.current) finishClose();
+      })
+      .catch(() => {
+        // Canceled animation
+      });
+  }, [expandedSnapshot, cancelActiveAnimations, computeCardClipPath]);
+
+  // Open native modal <dialog> and run fluid shared-element expand animation
+  useLayoutEffect(() => {
+    if (!expandedSnapshot) return;
+    const dialog = dialogRef.current;
+    const surface = expandedSurfaceRef.current;
+    const content = expandedContentRef.current;
+    const collapseBtn = expandedCollapseBtnRef.current;
+
+    if (!dialog || !surface) return;
+
+    if (expandedScrollRef.current) {
+      expandedScrollRef.current.scrollTop = 0;
+    }
+
+    dialog.dataset.state = 'open';
+    if (!dialog.open && typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    }
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReduced || typeof surface.animate !== 'function') {
+      return;
+    }
+
+    cancelActiveAnimations();
+
+    const fromClip = computeCardClipPath(expandedSnapshot.originRect);
+    const toClip = 'inset(0px 0px 0px 0px round 0px)';
+
+    const anims = [
+      surface.animate(
+        [{ clipPath: fromClip }, { clipPath: toClip }],
+        {
+          duration: 460,
+          easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+          fill: 'backwards'
+        }
+      )
+    ];
+
+    if (content && typeof content.animate === 'function') {
+      anims.push(
+        content.animate(
+          [
+            { opacity: 0, transform: 'translate3d(0, 18px, 0) scale(0.985)' },
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }
+          ],
+          {
+            duration: 380,
+            delay: 110,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'backwards'
+          }
+        )
+      );
+    }
+
+    if (collapseBtn && typeof collapseBtn.animate === 'function') {
+      anims.push(
+        collapseBtn.animate(
+          [
+            { opacity: 0, transform: 'scale(0.86)' },
+            { opacity: 1, transform: 'scale(1)' }
+          ],
+          {
+            duration: 260,
+            delay: 180,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'backwards'
+          }
+        )
+      );
+    }
+
+    activeAnimationsRef.current = anims;
+  }, [expandedSnapshot, cancelActiveAnimations, computeCardClipPath]);
 
   // Geometry dimensions from specification
   const rowHeight = 64;
@@ -387,6 +676,7 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
           border-radius: var(--radius-card);
           padding: 16px 24px;
           height: calc(4 * var(--row-height) + 3 * var(--row-gap));
+          min-width: 0;
           display: flex;
           flex-direction: column;
           justify-content: center;
@@ -394,8 +684,20 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
           transition: background-color 0.42s var(--spring-ease);
         }
 
+        @supports (overflow: clip) {
+          .announcement-widget .details-panel {
+            overflow: clip;
+          }
+        }
+
         /* Smooth content fade+slide when switching items */
         .announcement-widget .details-content-inner {
+          min-width: 0;
+          min-height: 0;
+          max-height: 100%;
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
           transition:
             opacity 0.22s ease,
             transform 0.28s var(--spring-ease);
@@ -404,6 +706,70 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
         .announcement-widget .details-content-inner.is-switching {
           opacity: 0;
           transform: translateY(6px);
+        }
+
+        .announcement-widget .details-content-inner.is-expanded-hidden {
+          opacity: 0;
+          transition: opacity 0.12s ease;
+        }
+
+        .announcement-widget .clamp-lines-2 {
+          display: -webkit-box;
+          -webkit-box-orient: vertical;
+          -webkit-line-clamp: 2;
+          overflow: hidden;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+        }
+
+        .announcement-widget .clamp-lines-3 {
+          display: -webkit-box;
+          -webkit-box-orient: vertical;
+          -webkit-line-clamp: 3;
+          overflow: hidden;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+        }
+
+        .announcement-widget .wrap-anywhere {
+          overflow-wrap: anywhere;
+          word-break: break-word;
+        }
+
+        /* Subtle expand button anchored at the bottom-right corner */
+        .announcement-widget .expand-card-btn {
+          position: absolute;
+          right: 12px;
+          bottom: 12px;
+          z-index: 3;
+          width: 28px;
+          height: 28px;
+          border-radius: 9999px;
+          border: none;
+          background-color: transparent;
+          color: rgba(30, 30, 30, 0.68);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          transition:
+            background-color 0.15s ease,
+            color 0.15s ease,
+            opacity 0.2s ease;
+          outline: none;
+        }
+
+        .announcement-widget .expand-card-btn:hover {
+          background-color: rgba(0, 0, 0, 0.06);
+          color: #141413;
+        }
+
+        .announcement-widget .expand-card-btn:active {
+          background-color: rgba(0, 0, 0, 0.1);
+        }
+
+        .announcement-widget .expand-card-btn:focus-visible {
+          box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.25);
         }
 
         .announcement-widget .symptom-tag {
@@ -418,6 +784,91 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
         .announcement-widget .muted-label {
           color: var(--active-muted);
           transition: color 0.42s var(--spring-ease);
+        }
+
+        /* Full-screen expanded announcement modal dialog */
+        .sangam-announcement-dialog {
+          margin: 0;
+          padding: 0;
+          border: none;
+          max-width: none;
+          max-height: none;
+          width: 100vw;
+          height: 100dvh;
+          background: transparent;
+          overflow: hidden;
+          font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+          color: #1F1F1F;
+        }
+
+        .sangam-announcement-dialog:modal {
+          overscroll-behavior: contain;
+        }
+
+        .sangam-announcement-dialog::backdrop {
+          overflow: hidden;
+          overscroll-behavior: contain;
+          background-color: rgba(23, 23, 23, 0.22);
+          backdrop-filter: blur(5px);
+          opacity: 0;
+          transition: opacity 0.34s cubic-bezier(0.32, 0.72, 0, 1);
+        }
+
+        .sangam-announcement-dialog[open][data-state='open']::backdrop {
+          opacity: 1;
+        }
+
+        .sangam-announcement-dialog[open][data-state='closing']::backdrop {
+          opacity: 0;
+          transition: opacity 0.28s cubic-bezier(0.4, 0, 1, 1);
+        }
+
+        @starting-style {
+          .sangam-announcement-dialog[open][data-state='open']::backdrop {
+            opacity: 0;
+          }
+        }
+
+        .sangam-announcement-dialog .expanded-collapse-btn {
+          border: 1px solid rgba(30, 30, 30, 0.1);
+          background-color: rgba(255, 255, 255, 0.56);
+          color: #1E1E1E;
+          backdrop-filter: blur(8px);
+          transition:
+            background-color 0.2s ease,
+            border-color 0.2s ease,
+            transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+          outline: none;
+        }
+
+        .sangam-announcement-dialog .expanded-collapse-btn:hover {
+          background-color: rgba(255, 255, 255, 0.9);
+          border-color: rgba(30, 30, 30, 0.18);
+          transform: scale(1.06);
+        }
+
+        .sangam-announcement-dialog .expanded-collapse-btn:active {
+          transform: scale(0.94);
+        }
+
+        .sangam-announcement-dialog .expanded-collapse-btn:focus-visible {
+          box-shadow: 0 0 0 2px #1F1F1F;
+        }
+
+        .sangam-announcement-dialog .expanded-scroll-area {
+          overscroll-behavior: contain;
+        }
+
+        .sangam-announcement-dialog .expanded-prose {
+          overflow-wrap: anywhere;
+          word-break: break-word;
+          text-wrap: pretty;
+        }
+
+        .sangam-announcement-dialog .expanded-title {
+          overflow-wrap: anywhere;
+          word-break: break-word;
+          text-wrap: balance;
         }
       `}</style>
 
@@ -569,6 +1020,7 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
 
         {/* Right Column: Connected Details Panel */}
         <section
+          ref={detailsPanelRef}
           className="details-panel"
           aria-live="polite"
           style={items.length === 0 ? { backgroundColor: '#EFECE1' } : {}}
@@ -584,93 +1036,311 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
               </p>
             </div>
           ) : (
-            <div className={`details-content-inner ${isSwitching ? 'is-switching' : ''}`}>
-              {/* Top Identity & Badge Row */}
-              <div className="flex items-start justify-between gap-3 mb-2.5">
-                <div>
-                  <h3 className="text-[15.5px] font-bold text-[#1E1E1E] underline decoration-[#1E1E1E]/80 underline-offset-[3px] leading-snug">
-                    {displayedItem.name}
-                  </h3>
-                  <p className="text-[11.5px] font-semibold text-[#2A2A2A] mt-0.5">
-                    {displayedItem.demographics}
-                  </p>
+            <>
+              <div
+                className={`details-content-inner ${isSwitching ? 'is-switching' : ''} ${
+                  expandedSnapshot ? 'is-expanded-hidden' : ''
+                }`}
+              >
+                {/* Top Identity & Badge Row */}
+                <div className="flex items-start justify-between gap-3 mb-2 min-w-0 shrink-0">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-[15.5px] font-bold text-[#1E1E1E] underline decoration-[#1E1E1E]/80 underline-offset-[3px] leading-[1.25] clamp-lines-2">
+                      {displayedItem.name}
+                    </h3>
+                    <p className="text-[11.5px] font-semibold text-[#2A2A2A] mt-0.5 leading-[1.35] truncate">
+                      {displayedItem.demographics}
+                    </p>
+                  </div>
+
+                  <span className="bg-white text-[#1E1E1E] text-[11px] font-bold tracking-tight px-3 py-1 rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.04)] whitespace-nowrap shrink-0 max-w-[116px] truncate">
+                    {displayedItem.badgeCode}
+                  </span>
                 </div>
 
-                <span className="bg-white text-[#1E1E1E] text-[11px] font-bold tracking-tight px-3 py-1 rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.04)] whitespace-nowrap">
-                  {displayedItem.badgeCode}
-                </span>
-              </div>
-
-              {/* Category Ovals Row */}
-              <div className="flex flex-wrap items-center gap-1.5 mb-3">
-                {displayedItem.tags.map((tag, idx) => (
-                  <span
-                    key={idx}
-                    className="symptom-tag text-[#1E1E1E] text-[11px] font-semibold px-3 py-0.5 rounded-full cursor-default"
-                  >
-                    {tag}
-                  </span>
-                ))}
-              </div>
-
-              {/* Structured Metadata Rows */}
-              <div className="space-y-2 text-[11.5px] leading-snug">
-                {/* Row 1 */}
-                <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline">
-                  <span className="muted-label font-medium">{PANEL_HEADERS.labels[0]}</span>
-                  <div className="text-[#1F1F1F] font-medium">
-                    <span>
-                      <span className="underline decoration-[#1F1F1F]/70 underline-offset-2 font-semibold">
-                        {displayedItem.checkedBy}
-                      </span>{' '}
-                      {displayedItem.checkedDate}
+                {/* Category Ovals Row */}
+                <div className="flex flex-nowrap items-center gap-1.5 mb-2.5 min-w-0 overflow-hidden shrink-0">
+                  {displayedItem.tags.map((tag, idx) => (
+                    <span
+                      key={idx}
+                      className="symptom-tag text-[#1E1E1E] text-[11px] font-semibold px-3 py-0.5 rounded-full cursor-default whitespace-nowrap shrink-0 max-w-[140px] truncate"
+                    >
+                      {tag}
                     </span>
-                    <div className="mt-0.5">
-                      <span>{PANEL_HEADERS.subPrefix}</span>
-                      <button
-                        type="button"
-                        onClick={handlePrescriptionClick}
-                        className="text-[#2B6CB0] hover:text-[#1D4ED8] underline font-semibold transition-colors cursor-pointer"
-                      >
-                        {displayedItem.refCode}
-                      </button>
+                  ))}
+                </div>
+
+                {/* Structured Metadata Rows */}
+                <div className="space-y-1.5 text-[11.5px] leading-[1.38] min-w-0">
+                  {/* Row 1 */}
+                  <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline min-w-0">
+                    <span className="muted-label font-medium truncate">{PANEL_HEADERS.labels[0]}</span>
+                    <div className="text-[#1F1F1F] font-medium min-w-0">
+                      <div className="truncate">
+                        <span className="underline decoration-[#1F1F1F]/70 underline-offset-2 font-semibold">
+                          {displayedItem.checkedBy}
+                        </span>{' '}
+                        {displayedItem.checkedDate}
+                      </div>
+                      <div className="mt-0.5 flex items-baseline gap-1 min-w-0">
+                        <span className="shrink-0">{PANEL_HEADERS.subPrefix.trim()}</span>
+                        <button
+                          type="button"
+                          onClick={() => handlePrescriptionClick(displayedItem)}
+                          className="text-[#2B6CB0] hover:text-[#1D4ED8] underline font-semibold transition-colors cursor-pointer truncate min-w-0 text-left"
+                        >
+                          {displayedItem.refCode}
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* Row 2 */}
-                <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline">
-                  <span className="muted-label font-medium">{PANEL_HEADERS.labels[1]}</span>
-                  <p className="text-[#1F1F1F] font-medium m-0">
-                    {displayedItem.observation}
-                  </p>
-                </div>
+                  {/* Row 2 — reserves right clearance so text never overlaps expand button */}
+                  <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline min-w-0 pr-7">
+                    <span className="muted-label font-medium truncate">{PANEL_HEADERS.labels[1]}</span>
+                    <p className="text-[#1F1F1F] font-medium m-0 min-w-0 clamp-lines-3">
+                      {displayedItem.observation}
+                    </p>
+                  </div>
 
-                {/* Row 3 */}
-                <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline">
-                  <span className="muted-label font-medium">{PANEL_HEADERS.labels[2]}</span>
-                  <div className="text-[#1F1F1F] font-medium space-y-0.5">
-                    {displayedItem.prescriptions.map((line, idx) => (
-                      <p key={idx} className="m-0">
-                        {line}
-                      </p>
-                    ))}
+                  {/* Row 3 — reserves right clearance so text never overlaps expand button */}
+                  <div className="grid grid-cols-[98px_1fr] gap-2 items-baseline min-w-0 pr-7">
+                    <span className="muted-label font-medium truncate">{PANEL_HEADERS.labels[2]}</span>
+                    <p className="text-[#1F1F1F] font-medium m-0 min-w-0 clamp-lines-3">
+                      {displayedItem.prescriptions.map((line, idx) => (
+                        <React.Fragment key={idx}>
+                          {idx > 0 && <br />}
+                          {line}
+                        </React.Fragment>
+                      ))}
+                    </p>
                   </div>
                 </div>
               </div>
-            </div>
+
+              {/* Subtle Expand Icon Button */}
+              <button
+                type="button"
+                className={`expand-card-btn ${expandedSnapshot ? 'opacity-0 pointer-events-none' : ''}`}
+                onClick={handleExpandAnnouncement}
+                aria-label="Expand announcement"
+                aria-haspopup="dialog"
+                aria-expanded={Boolean(expandedSnapshot)}
+                title="Expand announcement"
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="10" height="10" rx="1.25" />
+                </svg>
+              </button>
+            </>
           )}
         </section>
       </div>
 
-      {/* Toast Notification for Reference Click */}
-      <div
-        className={`fixed bottom-5 right-5 bg-[#181818] text-white text-xs font-medium px-4 py-2.5 rounded-full shadow-lg transition-all duration-200 z-50 pointer-events-none ${
-          toastMessage ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
-        }`}
-      >
-        {toastMessage || 'Opened reference details'}
-      </div>
+      {/* Full-Screen Expanded Announcement View (Top-Layer Native Dialog) */}
+      {expandedSnapshot &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <dialog
+            ref={dialogRef}
+            className="sangam-announcement-dialog"
+            aria-labelledby={expandedTitleId}
+            data-state="open"
+            onCancel={(e) => {
+              e.preventDefault();
+              handleCollapseAnnouncement();
+            }}
+            onClose={() => {
+              if (!isCollapsingRef.current) {
+                cancelActiveAnimations();
+                setExpandedSnapshot(null);
+              }
+            }}
+          >
+            <div
+              ref={expandedSurfaceRef}
+              className="fixed inset-0 flex flex-col"
+              style={{
+                backgroundColor: expandedSnapshot.item.color || '#FAF6EB',
+                '--active-tag-bg': expandedSnapshot.item.tagBg || '#EFECE1',
+                '--active-muted': expandedSnapshot.item.mutedColor || '#6B6860'
+              }}
+            >
+              {/* Subtle Collapse Button (Top-Right Corner) */}
+              <button
+                ref={expandedCollapseBtnRef}
+                type="button"
+                autoFocus
+                onClick={handleCollapseAnnouncement}
+                className="expanded-collapse-btn fixed top-5 right-5 sm:top-7 sm:right-7 z-20 w-9 h-9 sm:w-10 sm:h-10 rounded-full inline-flex items-center justify-center cursor-pointer"
+                aria-label="Collapse announcement"
+                title="Collapse announcement (Esc)"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="4 14 10 14 10 20" />
+                  <polyline points="20 10 14 10 14 4" />
+                  <line x1="14" y1="10" x2="21" y2="3" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </svg>
+              </button>
+
+              {/* Scrollable Full-Screen Reading Canvas (scrolls only when necessary) */}
+              <div
+                ref={expandedScrollRef}
+                className="expanded-scroll-area flex-1 min-h-0 overflow-y-auto px-6 py-16 sm:px-12 sm:py-20 lg:px-16"
+              >
+                <article
+                  ref={expandedContentRef}
+                  className="max-w-[760px] w-full mx-auto flex flex-col gap-6 sm:gap-7"
+                >
+                  {/* Header: Badge + Title + Demographics + Tags */}
+                  <header className="flex flex-col gap-3.5 sm:gap-4">
+                    <div className="flex flex-wrap items-center gap-2.5 pr-12">
+                      <span className="bg-white text-[#1E1E1E] text-[11px] font-bold tracking-tight px-3.5 py-1 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.06)] whitespace-nowrap">
+                        {expandedSnapshot.item.badgeCode}
+                      </span>
+                      <span
+                        className="text-[12.5px] font-semibold"
+                        style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                      >
+                        {expandedSnapshot.item.time}
+                      </span>
+                    </div>
+
+                    <h1
+                      id={expandedTitleId}
+                      className="expanded-title text-[26px] sm:text-[34px] lg:text-[38px] font-bold text-[#1E1E1E] tracking-[-0.02em] leading-[1.18] m-0"
+                    >
+                      {expandedSnapshot.item.name}
+                    </h1>
+
+                    <p className="text-[14px] sm:text-[15px] font-semibold text-[#2A2A2A] m-0 leading-[1.45] wrap-anywhere">
+                      {expandedSnapshot.item.demographics}
+                    </p>
+
+                    {Array.isArray(expandedSnapshot.item.tags) && expandedSnapshot.item.tags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {expandedSnapshot.item.tags.map((tag, idx) => (
+                          <span
+                            key={idx}
+                            className="text-[#1E1E1E] text-[12px] font-semibold px-3.5 py-1 rounded-full"
+                            style={{ backgroundColor: expandedSnapshot.item.tagBg || '#EFECE1' }}
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </header>
+
+                  {/* Hairline Separator */}
+                  <div className="border-t border-[#1E1E1E]/[0.12]" />
+
+                  {/* Published By Metadata */}
+                  <div className="flex flex-col sm:flex-row sm:items-baseline gap-1.5 sm:gap-4 text-[13.5px] sm:text-[14px] leading-[1.5]">
+                    <span
+                      className="font-medium shrink-0 sm:w-[116px]"
+                      style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                    >
+                      {PANEL_HEADERS.labels[0]}
+                    </span>
+                    <div className="text-[#1F1F1F] font-medium min-w-0 wrap-anywhere">
+                      <span>
+                        <span className="underline decoration-[#1F1F1F]/70 underline-offset-2 font-semibold">
+                          {expandedSnapshot.item.checkedBy}
+                        </span>{' '}
+                        {expandedSnapshot.item.checkedDate}
+                      </span>
+                      <div className="mt-1">
+                        <span>{PANEL_HEADERS.subPrefix}</span>
+                        <button
+                          type="button"
+                          onClick={() => handlePrescriptionClick(expandedSnapshot.item)}
+                          className="text-[#2B6CB0] hover:text-[#1D4ED8] underline font-semibold transition-colors cursor-pointer wrap-anywhere text-left"
+                        >
+                          {expandedSnapshot.item.refCode}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Full Untruncated Announcement Body */}
+                  <div className="flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-4">
+                    <span
+                      className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px]"
+                      style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                    >
+                      {PANEL_HEADERS.labels[1]}
+                    </span>
+                    <div className="expanded-prose text-[15.5px] sm:text-[17px] leading-[1.7] font-medium text-[#1F1F1F] whitespace-pre-wrap min-w-0 flex-1">
+                      {expandedSnapshot.fullObservation}
+                    </div>
+                  </div>
+
+                  {/* Full Action Items (when explicit or multi-line content exists) */}
+                  {expandedSnapshot.showActionItems && expandedSnapshot.fullActionItems.length > 0 && (
+                    <div className="flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-4">
+                      <span
+                        className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px]"
+                        style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                      >
+                        {PANEL_HEADERS.labels[2]}
+                      </span>
+                      <div className="expanded-prose text-[15px] sm:text-[16px] leading-[1.65] font-medium text-[#1F1F1F] space-y-2.5 min-w-0 flex-1">
+                        {expandedSnapshot.fullActionItems.map((line, idx) => (
+                          <p key={idx} className="m-0 whitespace-pre-wrap">
+                            {line}
+                          </p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              </div>
+
+              {/* Toast inside Top-Layer Dialog when Reference Link is Clicked */}
+              <div
+                className={`fixed bottom-5 right-5 max-w-[min(460px,calc(100vw-2.5rem))] truncate bg-[#181818] text-white text-xs font-medium px-4 py-2.5 rounded-full shadow-lg transition-all duration-200 z-30 pointer-events-none ${
+                  toastMessage ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
+                }`}
+              >
+                {toastMessage || 'Opened reference details'}
+              </div>
+            </div>
+          </dialog>,
+          document.body
+        )}
+
+      {/* Toast Notification for Reference Click (when not expanded) */}
+      {!expandedSnapshot && (
+        <div
+          className={`fixed bottom-5 right-5 max-w-[min(460px,calc(100vw-2.5rem))] truncate bg-[#181818] text-white text-xs font-medium px-4 py-2.5 rounded-full shadow-lg transition-all duration-200 z-50 pointer-events-none ${
+            toastMessage ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
+          }`}
+        >
+          {toastMessage || 'Opened reference details'}
+        </div>
+      )}
     </div>
   );
 }
