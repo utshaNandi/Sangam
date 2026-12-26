@@ -325,93 +325,62 @@ export class AnnouncementService {
       return yMatch && sMatch && dMatch;
     };
 
-    // 1. Canonical doc ID: {teacherUid}_{department}_{year}_{section}
-    const canonicalId = `${cleanTeacherUid}_${cleanDept}_${cleanYear}_${cleanSec}`;
+    // 1-3. Batch lookup canonical, alias, and legacy allocation docs in parallel (single round trip via getAll)
+    const candidateIds = new Set([
+      `${cleanTeacherUid}_${cleanDept}_${cleanYear}_${cleanSec}`,
+      ...getDepartmentAliases(cleanDept).map((aliasDept) => `${cleanTeacherUid}_${aliasDept}_${cleanYear}_${cleanSec}`),
+      `${cleanTeacherUid}_${cleanYear}_${cleanSec}`
+    ]);
+    const docRefs = [...candidateIds].map((id) => coll.doc(id));
+
     try {
-      const snap = await coll.doc(canonicalId).get();
-      if (snap.exists) {
-        const data = typeof snap.data === 'function' ? snap.data() : snap;
-        if (checkAllocationDoc(data)) {
-          return true;
-        }
-      }
-    } catch {
-      // Fallback to alias checks
-    }
-
-    // 2. Check canonical department aliases across all departments
-    const aliases = getDepartmentAliases(cleanDept).filter(a => a !== cleanDept);
-
-    for (const aliasDept of aliases) {
-      const aliasId = `${cleanTeacherUid}_${aliasDept}_${cleanYear}_${cleanSec}`;
-      try {
-        const snap = await coll.doc(aliasId).get();
-        if (snap.exists) {
+      const snaps = typeof db.getAll === 'function'
+        ? await db.getAll(...docRefs)
+        : await Promise.all(docRefs.map((ref) => ref.get()));
+      for (const snap of snaps) {
+        if (snap && snap.exists) {
           const data = typeof snap.data === 'function' ? snap.data() : snap;
           if (checkAllocationDoc(data)) {
             return true;
           }
         }
-      } catch {
-        // Continue
       }
+    } catch {
+      // Fall through to scoped teacherUid query (never full-collection scan)
     }
 
-    // 3. Legacy doc ID: {teacherUid}_{year}_{section}
-    const legacyId = `${cleanTeacherUid}_${cleanYear}_${cleanSec}`;
+    // 4. Scoped query fallback: query teacher_allocations where teacherUid matches ONLY.
+    //    Never falls back to an unrestricted collection.get() scan.
+    if (typeof coll.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Allocation verification failed closed.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
+    }
+
     try {
-      const snap = await coll.doc(legacyId).get();
-      if (snap.exists) {
-        const data = typeof snap.data === 'function' ? snap.data() : snap;
+      const qSnap = await coll.where('teacherUid', '==', cleanTeacherUid).get();
+      const docs = qSnap?.docs || [];
+      for (const docSnap of docs) {
+        const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
         if (checkAllocationDoc(data)) {
           return true;
         }
       }
     } catch {
-      // Fallback to query
-    }
-
-    // 4. Query fallback: Query teacher_allocations where teacherUid matches
-    try {
-      if (typeof coll.where === 'function') {
-        const qSnap = await coll.where('teacherUid', '==', cleanTeacherUid).get();
-        const docs = qSnap.docs || [];
-        for (const docSnap of docs) {
-          const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-          if (checkAllocationDoc(data)) {
-            return true;
-          }
-        }
-      }
-    } catch {
-      // Fallback to full collection scan
-    }
-
-    // 5. Fallback full-collection scan if where() is unavailable or returned no match
-    try {
-      if (typeof coll.get === 'function') {
-        const snap = await coll.get();
-        let matched = false;
-        if (snap && snap.forEach) {
-          snap.forEach(docSnap => {
-            if (matched) return;
-            const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-            if (checkAllocationDoc(data)) {
-              matched = true;
-            }
-          });
-        }
-        if (matched) return true;
-      }
-    } catch {
-      // Return false if unverified
+      const err = new Error('Failed to verify teacher allocation. Please try again.');
+      err.statusCode = 503;
+      err.code = 'QUERY_FAILED';
+      throw err;
     }
 
     return false;
   }
 
   /**
-   * Loads all active, authorized allocations for a teacher.
+   * Loads all active, authorized allocations for a teacher using a strictly scoped query.
+   * Empty result is valid for unallocated faculty (institution-wide announcements remain accessible).
+   * Never falls back to a full teacher_allocations collection scan.
    *
    * @param {string} teacherUid
    * @returns {Promise<Array<object>>}
@@ -419,34 +388,34 @@ export class AnnouncementService {
   async getTeacherActiveAllocations(teacherUid) {
     if (!teacherUid) return [];
     const cleanTeacherUid = String(teacherUid).trim();
+    if (!cleanTeacherUid) return [];
     const db = this.getDb();
+    const coll = db.collection('teacher_allocations');
+
+    if (typeof coll.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Cannot load teacher allocations.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
+    }
+
     const allocations = [];
     try {
-      const coll = db.collection('teacher_allocations');
-      if (typeof coll.where === 'function') {
-        const snap = await coll.where('teacherUid', '==', cleanTeacherUid).get();
-        if (snap && snap.forEach) {
-          snap.forEach(docSnap => {
-            const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-            if (isValidActiveAllocation(data, cleanTeacherUid)) {
-              allocations.push(data);
-            }
-          });
-        }
-      }
-      if (allocations.length === 0 && typeof coll.get === 'function') {
-        const snap = await coll.get();
-        if (snap && snap.forEach) {
-          snap.forEach(docSnap => {
-            const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-            if (isValidActiveAllocation(data, cleanTeacherUid)) {
-              allocations.push(data);
-            }
-          });
-        }
+      const snap = await coll.where('teacherUid', '==', cleanTeacherUid).get();
+      if (snap && snap.forEach) {
+        snap.forEach(docSnap => {
+          const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
+          if (isValidActiveAllocation(data, cleanTeacherUid)) {
+            allocations.push(data);
+          }
+        });
       }
     } catch (err) {
-      console.warn('[AnnouncementService] Failed to load teacher allocations:', err.message);
+      console.warn('[AnnouncementService] Scoped teacher_allocations query failed:', err?.code || err?.name || 'QUERY_FAILED');
+      const wrapped = new Error('Failed to load teacher allocations. Please try again.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'QUERY_FAILED';
+      throw wrapped;
     }
     return allocations;
   }
@@ -897,19 +866,26 @@ export class AnnouncementService {
       }
     }
 
-    // 4. Query announcements from Firestore for user's institution
+    // 4. Query announcements from Firestore strictly scoped to user's institution.
+    //    Never falls back to an unrestricted collection.get() scan.
     const db = this.getDb();
     const coll = db.collection('announcements');
-    let snap;
+    if (typeof coll.where !== 'function') {
+      const err = new Error('Database query interface unavailable. Announcements cannot be loaded safely.');
+      err.statusCode = 503;
+      err.code = 'QUERY_UNAVAILABLE';
+      throw err;
+    }
 
-    if (typeof coll.where === 'function') {
-      try {
-        snap = await coll.where('institution', '==', userInstitution).get();
-      } catch {
-        snap = await coll.get();
-      }
-    } else {
-      snap = await coll.get();
+    let snap;
+    try {
+      snap = await coll.where('institution', '==', userInstitution).get();
+    } catch (err) {
+      console.error('[AnnouncementService] Scoped announcements query failed:', err?.code || err?.name || 'QUERY_FAILED');
+      const wrapped = new Error('Failed to load announcements. Please try again.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'QUERY_FAILED';
+      throw wrapped;
     }
 
     const matched = [];

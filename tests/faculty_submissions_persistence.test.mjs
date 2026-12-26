@@ -73,12 +73,14 @@ class MockCollection {
   }
 
   where(field, op, val) {
-    return {
+    const buildQuery = (filters) => ({
+      where: (nextField, nextOp, nextVal) => buildQuery([...filters, { field: nextField, op: nextOp, val: nextVal }]),
       get: async () => {
         const col = this.store[this.name] || {};
         const docs = [];
         for (const [id, data] of Object.entries(col)) {
-          if (op === '==' && data[field] === val) {
+          const matchesAll = filters.every((f) => (f.op === '==' ? data[f.field] === f.val : true));
+          if (matchesAll) {
             docs.push({ id, data: () => ({ ...data }) });
           }
         }
@@ -89,7 +91,8 @@ class MockCollection {
           forEach: (fn) => docs.forEach(fn)
         };
       }
-    };
+    });
+    return buildQuery([{ field, op, val }]);
   }
 
   async get() {
