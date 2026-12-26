@@ -231,17 +231,17 @@ await test('Matchers: fail-closed institution equality rejects missing, empty, a
 // 2. Faculty Authorization & Revocation
 await test('AuthZ: isTeacherAuthorizedForAssignment denies 0-allocation and revoked faculty (no dept fallback)', () => {
   const asg = { teacherUid: 'other_fac', institution: 'INST_A', department: 'Computer Science', year: '2nd Year', section: 'Sec B' };
-  const facZero = { uid: 'fac_zero', role: 'faculty', institution: 'INST_A', department: 'Computer Science' };
+  const facZero = { uid: 'fac_zero', role: 'faculty', status: 'active', institution: 'INST_A', department: 'Computer Science' };
   assert.strictEqual(googleDriveService.isTeacherAuthorizedForAssignment(facZero, asg, []), false);
 
-  const facRevoked = { uid: 'fac_revoked', role: 'faculty', institution: 'INST_A', department: 'Computer Science' };
+  const facRevoked = { uid: 'fac_revoked', role: 'faculty', status: 'active', institution: 'INST_A', department: 'Computer Science' };
   assert.strictEqual(
     googleDriveService.isTeacherAuthorizedForAssignment(facRevoked, asg, [{ teacherUid: 'fac_revoked', institution: 'INST_A', department: 'Computer Science', year: '2nd Year', section: 'Sec B', authorized: false }]),
     false
   );
 
   // Legitimate active allocation succeeds
-  const facAlloc = { uid: 'fac_alloc', role: 'faculty', institution: 'INST_A', department: 'Computer Science' };
+  const facAlloc = { uid: 'fac_alloc', role: 'faculty', status: 'active', institution: 'INST_A', department: 'Computer Science' };
   assert.strictEqual(
     googleDriveService.isTeacherAuthorizedForAssignment(facAlloc, asg, [{ teacherUid: 'fac_alloc', institution: 'INST_A', department: 'Computer Science', year: '2nd Year', section: 'Sec B', authorized: true }]),
     true

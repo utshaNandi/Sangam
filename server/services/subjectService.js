@@ -9,6 +9,7 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
+import { assertAccountActive, isAccountActive, isAllocationActive } from '../utils/accountAuthz.js';
 
 /**
  * Formats the canonical Google Drive folder name for an academic subject.
@@ -120,15 +121,8 @@ export class SubjectService {
       throw err;
     }
 
-    const userData = userSnap.data();
-    const status = (userData.status || '').trim().toLowerCase();
-
-    if (status === 'pending_approval' || status === 'inactive') {
-      const err = new Error('Forbidden: Account is pending approval or inactive.');
-      err.statusCode = 403;
-      err.code = 'ACCOUNT_INACTIVE';
-      throw err;
-    }
+    const userData = userSnap.data() || {};
+    assertAccountActive(userData);
 
     return {
       uid: userId.trim(),
@@ -684,7 +678,7 @@ export class SubjectService {
       throw err;
     }
 
-    if (teacherData.status && teacherData.status !== 'active') {
+    if (!isAccountActive(teacherData)) {
       const err = new Error('Target faculty member account is not active.');
       err.statusCode = 400;
       err.code = 'ACCOUNT_INACTIVE';
@@ -699,7 +693,7 @@ export class SubjectService {
 
     const activeAllocations = allocsSnap.docs
       .map(d => d.data())
-      .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
+      .filter(a => isAllocationActive(a));
 
     const cleanSection = section && typeof section === 'string' && section.trim()
       ? section.trim()

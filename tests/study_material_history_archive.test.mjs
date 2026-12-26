@@ -372,6 +372,7 @@ const testUsers = {
     email: 'sharma@uem.edu.in',
     name: 'Prof. History Sharma',
     role: 'Faculty',
+    status: 'active',
     department: 'Computer Science',
     institution: 'UEMK'
   },
@@ -380,6 +381,7 @@ const testUsers = {
     email: 'other@uem.edu.in',
     name: 'Prof. Other Faculty',
     role: 'Faculty',
+    status: 'active',
     department: 'Computer Science',
     institution: 'UEMK'
   },
@@ -388,6 +390,7 @@ const testUsers = {
     email: 'studentA@uem.edu.in',
     name: 'Alice Student (Sec A)',
     role: 'Student',
+    status: 'active',
     department: 'Computer Science',
     year: '3rd Year',
     section: 'A',
@@ -398,6 +401,7 @@ const testUsers = {
     email: 'studentB@uem.edu.in',
     name: 'Bob Student (Sec B)',
     role: 'Student',
+    status: 'active',
     department: 'Computer Science',
     year: '3rd Year',
     section: 'B',
@@ -408,6 +412,7 @@ const testUsers = {
     email: 'director@uem.edu.in',
     name: 'Dr. Director CS',
     role: 'Director',
+    status: 'active',
     department: 'Computer Science',
     institution: 'UEMK'
   }

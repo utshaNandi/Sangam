@@ -502,6 +502,7 @@ mockDb.store.users[TEACHER_UID] = {
   name: 'Prof. Sharma',
   email: 'sharma@uem.edu',
   role: 'Faculty',
+  status: 'active',
   institution: 'UEMK',
   department: 'Computer Science'
 };
@@ -511,6 +512,7 @@ mockDb.store.users[STUDENT_A_UID] = {
   name: 'Student Sec A',
   email: 'student_a@uem.edu',
   role: 'Student',
+  status: 'active',
   institution: 'UEMK',
   department: 'Computer Science',
   year: '3rd Year',
@@ -522,6 +524,7 @@ mockDb.store.users[STUDENT_B_UID] = {
   name: 'Student Sec B',
   email: 'student_b@uem.edu',
   role: 'Student',
+  status: 'active',
   institution: 'UEMK',
   department: 'Computer Science',
   year: '3rd Year',
@@ -533,6 +536,7 @@ mockDb.store.users[STUDENT_OUTSIDER_UID] = {
   name: 'Student ECE',
   email: 'student_out@uem.edu',
   role: 'Student',
+  status: 'active',
   institution: 'UEMK',
   department: 'Electronics & Communication',
   year: '3rd Year',

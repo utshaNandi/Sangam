@@ -326,6 +326,7 @@ async function runTestSuite() {
       studentEmail: 'alice.roy@student.uem.edu.in',
       studentRoll: 'CSE-101',
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
       section: 'Section A',
@@ -597,6 +598,7 @@ async function runTestSuite() {
     mockDb.store.assignments[emptyAsgId] = {
       id: emptyAsgId,
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
       section: 'Section A',

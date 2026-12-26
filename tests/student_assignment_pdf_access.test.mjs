@@ -374,6 +374,7 @@ async function runAllTests() {
     studentEmail: 'alice.c@apex.edu',
     studentRoll: 'CSE-2024-042',
     teacherUid: 'teacher_sarah',
+    institution: 'Apex Institute of Technology',
     storageProvider: 'google_drive',
     driveFileId: 'drive_file_submission_alice',
     fileName: 'Submission_CSE-2024-042_Alice_Smith.pdf',
@@ -423,9 +424,11 @@ async function runAllTests() {
     assert.strictEqual(list.length, 0, 'Charlie in Mechanical Engineering should not see CSE assignments');
   });
 
-  await runTest('1.4: Inactive student (David) receives zero assignments', async () => {
-    const list = await googleDriveService.getAssignmentsForUser('student_david_inactive');
-    assert.strictEqual(list.length, 0, 'Inactive student should receive empty list');
+  await runTest('1.4: Inactive student (David) is rejected with 403 ACCOUNT_INACTIVE', async () => {
+    await assert.rejects(
+      () => googleDriveService.getAssignmentsForUser('student_david_inactive'),
+      (err) => err.statusCode === 403 && err.code === 'ACCOUNT_INACTIVE'
+    );
   });
 
   await runTest('1.5: Teacher receives assignments they created', async () => {

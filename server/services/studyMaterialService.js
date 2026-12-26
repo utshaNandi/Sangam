@@ -11,6 +11,7 @@ import {
 } from '../utils/academicMatchers.js';
 import { validatePdfBuffer } from '../utils/fileValidation.js';
 import { subjectService } from './subjectService.js';
+import { assertAccountActive, isAllocationActive } from '../utils/accountAuthz.js';
 
 export const VALID_STUDY_MATERIAL_CATEGORIES = [
   'Lecture Notes',
@@ -351,15 +352,8 @@ export class StudyMaterialService {
       throw err;
     }
 
-    const userData = userSnap.data();
-    const status = (userData.status || '').trim().toLowerCase();
-
-    if (status === 'pending_approval' || status === 'inactive') {
-      const err = new Error('Forbidden: Account is pending approval or inactive.');
-      err.statusCode = 403;
-      err.code = 'ACCOUNT_INACTIVE';
-      throw err;
-    }
+    const userData = userSnap.data() || {};
+    assertAccountActive(userData);
 
     return {
       uid: userId.trim(),
@@ -503,7 +497,7 @@ export class StudyMaterialService {
 
       const activeAllocations = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
+        .filter(a => isAllocationActive(a));
 
       const hasClassAllocation = activeAllocations.some(alloc => {
         const instOk = isSameInstitution(alloc.institution, callerInstitution);
@@ -1804,7 +1798,7 @@ export class StudyMaterialService {
 
       const activeAllocations = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
+        .filter(a => isAllocationActive(a));
 
       const hasClassAllocation = activeAllocations.some(alloc => {
         const instOk = isSameInstitution(alloc.institution, subject.institution);

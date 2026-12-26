@@ -22,6 +22,7 @@ import {
   isMatchingSection,
   CANONICAL_DEPARTMENT_MAP
 } from '../utils/academicMatchers.js';
+import { isAccountActive, isAllocationActive } from '../utils/accountAuthz.js';
 
 export const TEACHING_PERIODS = Object.freeze([1, 2, 3, 4, 6, 7, 8, 9]);
 export const BREAK_PERIOD = 5;
@@ -407,8 +408,7 @@ async function verifyFacultyClassAccess(db, {
     throw createHttpError(403, 'USER_NOT_FOUND', 'Forbidden: User profile not found.');
   }
   const facultyData = userSnap.data() || {};
-  const status = String(facultyData.status || '').toLowerCase().trim();
-  if (status !== 'active') {
+  if (!isAccountActive(facultyData)) {
     throw createHttpError(403, 'ACCOUNT_INACTIVE', 'Forbidden: Account is pending approval or inactive.');
   }
   const role = String(facultyData.role || '').toLowerCase().trim();
@@ -454,7 +454,7 @@ async function verifyFacultyClassAccess(db, {
   for (const snap of allocSnaps) {
     if (!snap.exists) continue;
     const d = snap.data() || {};
-    if (d.authorized !== true) continue;
+    if (!isAllocationActive(d)) continue;
     if (d.teacherUid !== callerUid) continue;
     if (!isSameInstitution(d.institution, trustedInstitution)) continue;
     const allocDept = d.department || facultyData.department;
