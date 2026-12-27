@@ -35,6 +35,7 @@ const EMULATOR_SUITES = [
   ['tests/phase_3b1b_attendance_validation.test.mjs'],
   ['tests/phase_3b2b_query_efficiency.test.mjs'],
   ['tests/phase_3b2b1_batch3_allocation_rules.test.mjs'],
+  ['tests/phase_3b2b1_batch4_cross_service_auth.test.mjs', '--with-emulators'],
   ['tests/batch_f2_demo_fixtures_and_seed.test.mjs', '--with-emulators'],
   ['tests/attendance_integrity_regression.test.mjs'],
   ['tests/attendance_rules.test.mjs'],

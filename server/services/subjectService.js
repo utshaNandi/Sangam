@@ -9,7 +9,7 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
-import { assertAccountActive, isAccountActive, isAllocationActive } from '../utils/accountAuthz.js';
+import { assertAccountActive, isAccountActive, assertStaffPreAuthorized, isAllocationAuthorizedForScope } from '../utils/accountAuthz.js';
 
 /**
  * Formats the canonical Google Drive folder name for an academic subject.
@@ -123,6 +123,15 @@ export class SubjectService {
 
     const userData = userSnap.data() || {};
     assertAccountActive(userData);
+
+    const normRole = String(userData.role || '').trim().toLowerCase();
+    if (normRole === 'faculty' || normRole === 'teacher' || normRole === 'director' || normRole === 'admin') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: (normRole === 'director' || normRole === 'admin') ? 'director' : 'faculty'
+      });
+    }
 
     return {
       uid: userId.trim(),
@@ -685,27 +694,36 @@ export class SubjectService {
       throw err;
     }
 
+    if (teacherRole === 'faculty' || teacherRole === 'teacher') {
+      await assertStaffPreAuthorized({
+        db,
+        email: teacherData.email,
+        requestedRole: 'faculty',
+        message: 'Forbidden: Target faculty member is not pre-authorized in the staff whitelist.'
+      });
+    }
+
     // Authoritative Allocation Check:
     // Verify teacher has an authorized allocation in teacher_allocations matching this scope
     const allocsSnap = await db.collection('teacher_allocations')
       .where('teacherUid', '==', cleanTeacherUid)
       .get();
 
-    const activeAllocations = allocsSnap.docs
-      .map(d => d.data())
-      .filter(a => isAllocationActive(a));
-
     const cleanSection = section && typeof section === 'string' && section.trim()
       ? section.trim()
       : null;
 
-    const hasMatchingAllocation = activeAllocations.some(alloc => {
-      const instOk = isSameInstitution(alloc.institution, subject.institution);
-      const deptOk = isMatchingDepartment(alloc.department, subject.department);
-      const yrOk = isMatchingYear(alloc.year, subject.year);
-      const secOk = !cleanSection || isMatchingSection(alloc.section, cleanSection);
-      return instOk && deptOk && yrOk && secOk;
-    });
+    const hasMatchingAllocation = allocsSnap.docs
+      .map(d => d.data())
+      .some(alloc => isAllocationAuthorizedForScope(alloc, {
+        teacherUid: cleanTeacherUid,
+        institution: subject.institution,
+        department: subject.department,
+        year: subject.year,
+        section: cleanSection || '',
+        fallbackDepartment: teacherData.department || '',
+        requireSection: Boolean(cleanSection)
+      }));
 
     if (!hasMatchingAllocation) {
       const err = new Error(

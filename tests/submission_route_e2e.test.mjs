@@ -262,7 +262,9 @@ async function runAll() {
   });
 
   // Teacher profile
-  await mockDb.collection('users').doc('teacher_sarah').set({
+  await mockDb.collection('authorized_staff').doc('s.jenkins@sangam.edu').set({ role: 'faculty', authorized: true });
+await mockDb.collection('authorized_staff').doc('bob@sangam.edu').set({ role: 'faculty', authorized: true });
+await mockDb.collection('users').doc('teacher_sarah').set({
     uid: 'teacher_sarah',
     role: 'faculty',
     status: 'active',

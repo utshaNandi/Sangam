@@ -136,6 +136,13 @@ console.log(' BATCH 1 SECURITY REGRESSION SUITE (P0.1 + P0.3)');
 console.log('======================================================\n');
 
 const mockDb = createMockDb({
+  'authorized_staff/dir@a.edu': { role: 'director', authorized: true },
+  'authorized_staff/dir@b.edu': { role: 'director', authorized: true },
+  'authorized_staff/fac@a.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/zero@a.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/rev@a.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/ece@a.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/fac@b.edu': { role: 'faculty', authorized: true },
   'users/dir_a': { uid: 'dir_a', role: 'director', status: 'active', institution: 'INST_A', email: 'dir@a.edu' },
   'users/dir_b': { uid: 'dir_b', role: 'director', status: 'active', institution: 'INST_B', email: 'dir@b.edu' },
   'users/dir_no_inst': { uid: 'dir_no_inst', role: 'director', status: 'active', email: 'dir@none.edu' },

@@ -357,6 +357,7 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.1: Successful private PD
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
   // Setup user
+  await mockDb.collection('authorized_staff').doc('sarah.jenkins@sangam.edu').set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
     name: 'Dr. Sarah Jenkins',
@@ -453,8 +454,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.2: Rejects upload when G
   service.setTestDb(mockDb);
 
   const teacherUid = 'teacher_disconnected_01';
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -536,8 +539,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.4: Rejects upload when t
   service.setTestDb(mockDb);
 
   const teacherUid = 'teacher_unalloc_02';
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -578,8 +583,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.5: Idempotency: Retrying
   const teacherUid = 'teacher_idem_01';
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -665,8 +672,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.6: Safe recovery: Reuses
   const teacherUid = 'teacher_recovery_01';
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -748,8 +757,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.6b: Returns HTTP 409 UPL
   const teacherUid = 'teacher_lock_01';
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -818,8 +829,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.7: Rejects missing requi
   service.setTestDb(mockDb);
 
   const teacherUid = 'teacher_sarah_02';
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -878,8 +891,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.8: Rejects title exceedi
   service.setTestDb(mockDb);
 
   const teacherUid = 'teacher_sarah_03';
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -943,8 +958,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.9: Handles upstream Goog
   const teacherUid = 'teacher_timeout_01';
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -1005,8 +1022,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.10: Handles token refres
   const teacherUid = 'teacher_auth_fail_01';
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
+  await mockDb.collection('authorized_staff').doc(`${teacherUid}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherUid).set({
     uid: teacherUid,
+    email: `${teacherUid}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -1067,8 +1086,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.11: Teacher isolation: T
   const encKey = process.env.TOKEN_ENCRYPTION_KEY;
 
   // Setup Teacher A: allocated to Computer Science 2nd Year Sec A
+  await mockDb.collection('authorized_staff').doc(`${teacherA}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherA).set({
     uid: teacherA,
+    email: `${teacherA}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'
@@ -1083,8 +1104,10 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 3.11: Teacher isolation: T
   });
 
   // Setup Teacher B: allocated to Mechanical Engineering 3rd Year Sec B
+  await mockDb.collection('authorized_staff').doc(`${teacherB}@b4.example.edu`).set({ role: 'faculty', authorized: true });
   await mockDb.collection('users').doc(teacherB).set({
     uid: teacherB,
+    email: `${teacherB}@b4.example.edu`,
     role: 'faculty',
     status: 'active',
     institution: 'UEMK'

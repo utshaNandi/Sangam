@@ -22,7 +22,7 @@ import {
   isMatchingSection,
   CANONICAL_DEPARTMENT_MAP
 } from '../utils/academicMatchers.js';
-import { isAccountActive, isAllocationActive } from '../utils/accountAuthz.js';
+import { isAccountActive, isAllocationActive, evaluateDualWhitelistEntries } from '../utils/accountAuthz.js';
 
 export const TEACHING_PERIODS = Object.freeze([1, 2, 3, 4, 6, 7, 8, 9]);
 export const BREAK_PERIOD = 5;
@@ -137,14 +137,6 @@ export function validateAttendanceDate(rawDate) {
     throw createHttpError(400, 'INVALID_DATE', `Invalid calendar date '${rawDate}'.`);
   }
   return trimmed;
-}
-
-function isValidWhitelistEntry(data, requestedRole = 'faculty') {
-  if (!data || typeof data !== 'object') return false;
-  const hasMatchingRole = typeof data.role === 'string' && (data.role === requestedRole || (requestedRole === 'faculty' && data.role === 'teacher'));
-  const isFacultyFallback = requestedRole === 'faculty' && !('role' in data) && data.authorized === true;
-  const isNotRevoked = !('authorized' in data) || (typeof data.authorized === 'boolean' && data.authorized === true);
-  return (hasMatchingRole || isFacultyFallback) && isNotRevoked;
 }
 
 function sanitizeOptionalString(value, maxLen, fieldLabel) {
@@ -443,9 +435,13 @@ async function verifyFacultyClassAccess(db, {
     ...allocRefs.map((r) => readDoc(r))
   ]);
 
-  const whitelisted =
-    (staffSnap.exists && isValidWhitelistEntry(staffSnap.data(), 'faculty')) ||
-    (roleSnap.exists && isValidWhitelistEntry(roleSnap.data(), 'faculty'));
+  const whitelisted = evaluateDualWhitelistEntries({
+    staffExists: Boolean(staffSnap?.exists),
+    staffData: staffSnap?.exists ? staffSnap.data() : null,
+    roleExists: Boolean(roleSnap?.exists),
+    roleData: roleSnap?.exists ? roleSnap.data() : null,
+    requestedRole: 'faculty'
+  });
   if (!whitelisted) {
     throw createHttpError(403, 'STAFF_NOT_AUTHORIZED', 'Forbidden: Faculty account is not in the authorized staff whitelist.');
   }

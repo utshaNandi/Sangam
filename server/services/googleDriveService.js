@@ -34,9 +34,10 @@ import {
   createAuthzError,
   isAccountActive,
   assertAccountActive,
+  assertStaffPreAuthorized,
   normalizeRole,
   assertValidInstitution,
-  isAllocationActive
+  isAllocationAuthorizedForScope
 } from '../utils/accountAuthz.js';
 
 // Scopes required for Sangam Google Drive coursework management
@@ -1488,7 +1489,7 @@ export class GoogleDriveService {
    * @param {string} [institution=null]
    * @returns {Promise<{ authorized: boolean, allocation?: object, reason?: string }>}
    */
-  async verifyTeacherAllocation(teacherUid, department, year, section, institution = null) {
+  async verifyTeacherAllocation(teacherUid, department, year, section, institution = null, fallbackDepartment = '') {
     if (!teacherUid || !department || !year || !section) {
       return { authorized: false, reason: 'Missing required class allocation parameters.' };
     }
@@ -1506,17 +1507,29 @@ export class GoogleDriveService {
       };
     }
 
+    const scopeExpected = {
+      teacherUid,
+      institution: cleanInstitution,
+      department,
+      year,
+      section,
+      fallbackDepartment,
+      requireSection: true
+    };
+    let lookupFailed = false;
+
     // 1. Check Canonical Doc ID: {teacherUid}_{department}_{year}_{section}
     const canonicalId = `${teacherUid}_${department}_${year}_${section}`;
     try {
       const snap = await db.collection('teacher_allocations').doc(canonicalId).get();
       if (snap.exists) {
         const data = snap.data();
-        if (isAllocationActive(data) && isSameInstitution(cleanInstitution, data.institution)) {
+        if (isAllocationAuthorizedForScope(data, scopeExpected)) {
           return { authorized: true, allocation: data, allocationId: canonicalId };
         }
       }
     } catch (err) {
+      lookupFailed = true;
       console.warn('[GoogleDriveService] Canonical allocation lookup probe warning:', err?.code || err?.name || 'LOOKUP_FAILED');
     }
 
@@ -1535,12 +1548,12 @@ export class GoogleDriveService {
         const snap = await db.collection('teacher_allocations').doc(aliasId).get();
         if (snap.exists) {
           const data = snap.data();
-          if (isAllocationActive(data) && isSameInstitution(cleanInstitution, data.institution)) {
+          if (isAllocationAuthorizedForScope(data, scopeExpected)) {
             return { authorized: true, allocation: data, allocationId: aliasId };
           }
         }
       } catch {
-        // Continue fallback search
+        lookupFailed = true;
       }
     }
 
@@ -1550,43 +1563,35 @@ export class GoogleDriveService {
       const snap = await db.collection('teacher_allocations').doc(legacyId).get();
       if (snap.exists) {
         const data = snap.data();
-        if (isAllocationActive(data)) {
-          const deptMatches = !data.department || isMatchingDepartment(data.department, department);
-          const instMatches = isSameInstitution(cleanInstitution, data.institution);
-          if (deptMatches && instMatches) {
-            return { authorized: true, allocation: data, allocationId: legacyId };
-          }
+        if (isAllocationAuthorizedForScope(data, scopeExpected)) {
+          return { authorized: true, allocation: data, allocationId: legacyId };
         }
       }
     } catch (err) {
+      lookupFailed = true;
       console.warn('[GoogleDriveService] Legacy allocation lookup probe warning:', err?.code || err?.name || 'LOOKUP_FAILED');
     }
 
     // 4. Query fallback: Query teacher_allocations where teacherUid matches
     try {
       const coll = db.collection('teacher_allocations');
-      let queryRef;
       if (typeof coll.where === 'function') {
-        queryRef = coll.where('teacherUid', '==', teacherUid);
-      }
-      if (queryRef) {
-        const qSnap = await queryRef.get();
+        const qSnap = await coll.where('teacherUid', '==', teacherUid).get();
         const docs = qSnap.docs || [];
         for (const docSnap of docs) {
           const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-          if (isAllocationActive(data)) {
-            const yMatch = isMatchingYear(data.year, year);
-            const sMatch = isMatchingSection(data.section, section);
-            const dMatch = !data.department || isMatchingDepartment(data.department, department);
-            const iMatch = isSameInstitution(cleanInstitution, data.institution);
-            if (yMatch && sMatch && dMatch && iMatch) {
-              return { authorized: true, allocation: data, allocationId: docSnap.id };
-            }
+          if (isAllocationAuthorizedForScope(data, scopeExpected)) {
+            return { authorized: true, allocation: data, allocationId: docSnap.id };
           }
         }
       }
     } catch (queryErr) {
       console.warn('[GoogleDriveService] Query allocation lookup probe warning:', queryErr?.code || queryErr?.name || 'LOOKUP_FAILED');
+      throw createAuthzError(503, 'QUERY_FAILED', 'Failed to verify teacher allocation. Please try again.');
+    }
+
+    if (lookupFailed) {
+      throw createAuthzError(503, 'QUERY_FAILED', 'Failed to verify teacher allocation. Please try again.');
     }
 
     return {
@@ -1767,6 +1772,11 @@ export class GoogleDriveService {
       userData,
       'Forbidden: Teacher profile is missing a valid institution assignment.'
     );
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email,
+      requestedRole: role === 'director' ? 'director' : 'faculty'
+    });
 
     // 2. Validate Required Assignment Fields
     const title = (assignmentData.title || '').trim();
@@ -1810,7 +1820,7 @@ export class GoogleDriveService {
     }
 
     // 3. Class Allocation Authorization Check
-    const allocCheck = await this.verifyTeacherAllocation(teacherUid, department, year, section, institution);
+    const allocCheck = await this.verifyTeacherAllocation(teacherUid, department, year, section, institution, userData.department || '');
     if (!allocCheck.authorized) {
       const err = new Error(`Forbidden: Faculty member is not authorized for ${department} • ${year} • ${section}. Missing or unauthorized teacher allocation.`);
       err.statusCode = 403;
@@ -2622,6 +2632,13 @@ export class GoogleDriveService {
     if (!['faculty', 'teacher', 'director', 'admin', 'student'].includes(role)) {
       throw createAuthzError(403, 'FORBIDDEN_ROLE', 'Forbidden: Account role is not authorized to access assignments.');
     }
+    if (role !== 'student') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: (role === 'director' || role === 'admin') ? 'director' : 'faculty'
+      });
+    }
 
     const assignmentsColl = db.collection('assignments');
     let assignmentsSnap;
@@ -2798,8 +2815,18 @@ export class GoogleDriveService {
       if (role !== 'faculty' && role !== 'teacher' && role !== 'director' && role !== 'admin') {
         throw createAuthzError(403, 'FORBIDDEN_ROLE', 'Forbidden: Account role is not authorized to access this assignment file.');
       }
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: (role === 'director' || role === 'admin') ? 'director' : 'faculty'
+      });
       assertSameInstitution(trustedInstitution, assignment.institution, 'Forbidden: Institution mismatch.');
     } else if (role === 'director' || role === 'admin') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: 'director'
+      });
       assertSameInstitution(trustedInstitution, assignment.institution, 'Forbidden: Institution mismatch.');
     } else if (role === 'student') {
       const isScopeAuthorized = this.isStudentAuthorizedForAssignment(userData, assignment);
@@ -2869,14 +2896,15 @@ export class GoogleDriveService {
         return false;
       }
 
-      const allocMatch = userAllocations.some(alloc => {
-        if (!isAllocationActive(alloc)) return false;
-        if (!isSameInstitution(alloc.institution, teacherUserData.institution)) return false;
-        const deptOk = !alloc.department || !assignment.department || isMatchingDepartment(alloc.department, assignment.department);
-        const yrOk = !alloc.year || !assignment.year || isMatchingYear(alloc.year, assignment.year);
-        const secOk = !alloc.section || !assignment.section || isMatchingSection(alloc.section, assignment.section);
-        return deptOk && yrOk && secOk;
-      });
+      const allocMatch = userAllocations.some(alloc => isAllocationAuthorizedForScope(alloc, {
+        teacherUid,
+        institution: teacherUserData.institution,
+        department: assignment.department || '',
+        year: assignment.year || '',
+        section: assignment.section || '',
+        fallbackDepartment: teacherUserData.department || '',
+        requireSection: Boolean(assignment.section)
+      }));
       return allocMatch;
     }
     return false;
@@ -2938,19 +2966,27 @@ export class GoogleDriveService {
     if (role !== 'faculty' && role !== 'teacher' && role !== 'director' && role !== 'admin') {
       throw createAuthzError(403, 'FORBIDDEN_ROLE', 'Forbidden: Insufficient role to view assignment submissions.');
     }
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email,
+      requestedRole: (role === 'director' || role === 'admin') ? 'director' : 'faculty'
+    });
 
     // Faculty authorization: check ownership or allocation
     let allocations = [];
-    try {
+    if ((role === 'faculty' || role === 'teacher') && assignment.teacherUid !== requestingUserId) {
       const allocRef = db.collection('teacher_allocations');
-      if (typeof allocRef.where === 'function') {
+      if (typeof allocRef.where !== 'function') {
+        throw createAuthzError(503, 'QUERY_UNAVAILABLE', 'Database query interface unavailable for allocation check.');
+      }
+      try {
         const allocSnap = await allocRef.where('teacherUid', '==', requestingUserId).get();
         if (allocSnap && allocSnap.forEach) {
           allocSnap.forEach(d => allocations.push(d.data()));
         }
+      } catch {
+        throw createAuthzError(503, 'QUERY_FAILED', 'Failed to verify teacher allocation. Please try again.');
       }
-    } catch {
-      // Non-blocking
     }
 
     const isAuthorized = this.isTeacherAuthorizedForAssignment(userData, assignment, allocations);
@@ -3151,6 +3187,11 @@ export class GoogleDriveService {
       }
       assertSameInstitution(trustedInstitution, submission.institution, 'Forbidden: Institution mismatch.');
     } else if (role === 'faculty' || role === 'teacher') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: 'faculty'
+      });
       // 2. If faculty: owner teacher (must be active + matching institution) or allocated teacher
       let isAuthorized = (
         submission.teacherUid === requestingUserId &&
@@ -3158,16 +3199,17 @@ export class GoogleDriveService {
       );
       if (!isAuthorized) {
         let allocations = [];
+        const allocRef = db.collection('teacher_allocations');
+        if (typeof allocRef.where !== 'function') {
+          throw createAuthzError(503, 'QUERY_UNAVAILABLE', 'Database query interface unavailable for allocation check.');
+        }
         try {
-          const allocRef = db.collection('teacher_allocations');
-          if (typeof allocRef.where === 'function') {
-            const allocSnap = await allocRef.where('teacherUid', '==', requestingUserId).get();
-            if (allocSnap && allocSnap.forEach) {
-              allocSnap.forEach(d => allocations.push(d.data()));
-            }
+          const allocSnap = await allocRef.where('teacherUid', '==', requestingUserId).get();
+          if (allocSnap && allocSnap.forEach) {
+            allocSnap.forEach(d => allocations.push(d.data()));
           }
         } catch {
-          // Fail closed with empty allocations
+          throw createAuthzError(503, 'QUERY_FAILED', 'Failed to verify teacher allocation. Please try again.');
         }
         isAuthorized = this.isTeacherAuthorizedForAssignment(userData, {
           department: submission.department,
@@ -3180,6 +3222,11 @@ export class GoogleDriveService {
         throw createAuthzError(403, 'FORBIDDEN_SCOPE', 'Forbidden: You are not authorized to access submissions for this section.');
       }
     } else if (role === 'director' || role === 'admin') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: 'director'
+      });
       assertSameInstitution(trustedInstitution, submission.institution, 'Forbidden: Institution mismatch.');
     } else {
       throw createAuthzError(403, 'FORBIDDEN', 'Forbidden: You do not have permission to access this submission file.');
@@ -3270,17 +3317,23 @@ export class GoogleDriveService {
 
     // Authorization check for faculty
     if (role === 'faculty' || role === 'teacher') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: 'faculty'
+      });
       let allocations = [];
+      const allocRef = db.collection('teacher_allocations');
+      if (typeof allocRef.where !== 'function') {
+        throw createAuthzError(503, 'QUERY_UNAVAILABLE', 'Database query interface unavailable for allocation check.');
+      }
       try {
-        const allocRef = db.collection('teacher_allocations');
-        if (typeof allocRef.where === 'function') {
-          const allocSnap = await allocRef.where('teacherUid', '==', requestingUserId).get();
-          if (allocSnap && allocSnap.forEach) {
-            allocSnap.forEach(d => allocations.push(d.data()));
-          }
+        const allocSnap = await allocRef.where('teacherUid', '==', requestingUserId).get();
+        if (allocSnap && allocSnap.forEach) {
+          allocSnap.forEach(d => allocations.push(d.data()));
         }
       } catch {
-        // fallback
+        throw createAuthzError(503, 'QUERY_FAILED', 'Failed to verify teacher allocation. Please try again.');
       }
 
       const isAuthorized = this.isTeacherAuthorizedForAssignment(userData, {
@@ -3301,6 +3354,12 @@ export class GoogleDriveService {
       err.statusCode = 403;
       err.code = 'FORBIDDEN_ROLE';
       throw err;
+    } else {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: 'director'
+      });
     }
 
     // Query active students strictly scoped to the trusted institution (no full-collection fallback)

@@ -313,6 +313,9 @@ registerToken('token_teacher2', { uid: TEACHER2_UID, email: 'curie@sangam.edu' }
 registerToken('token_student_seca', { uid: STUDENT_SECA_UID, email: 'lovelace@sangam.edu' });
 registerToken('token_student_secb', { uid: STUDENT_SECB_UID, email: 'shannon@sangam.edu' });
 
+await mockDb.collection('authorized_staff').doc('director@sangam.edu').set({ role: 'director', authorized: true });
+await mockDb.collection('authorized_staff').doc('turing@sangam.edu').set({ role: 'faculty', authorized: true });
+await mockDb.collection('authorized_staff').doc('curie@sangam.edu').set({ role: 'faculty', authorized: true });
 await mockDb.collection('users').doc(DIRECTOR_UID).set({
   uid: DIRECTOR_UID,
   email: 'director@sangam.edu',

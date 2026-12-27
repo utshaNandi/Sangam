@@ -401,7 +401,10 @@ await test('3.3: Rejects HTML/SVG data URIs, malformed base64, and mismatched ma
 await test('3.4: Enforces 500 KB decoded inline limit and 700 KB aggregate limit in AnnouncementService', async () => {
   const db = createInMemoryDb({
     users: {
-      dir1: { uid: 'dir1', role: 'director', status: 'active', institution: 'UEMK', name: 'Director One' }
+      dir1: { uid: 'dir1', email: 'dir1@uemk.edu', role: 'director', status: 'active', institution: 'UEMK', name: 'Director One' }
+    },
+    authorized_staff: {
+      'dir1@uemk.edu': { role: 'director', authorized: true }
     }
   });
   const svc = new AnnouncementService();
@@ -468,6 +471,10 @@ const simDb = createInMemoryDb({
     fac_inactive: { uid: 'fac_inactive', role: 'faculty', status: 'pending_approval', institution: 'UEMK' },
     fac_no_inst: { uid: 'fac_no_inst', role: 'faculty', status: 'active' },
     stu_uemk: { uid: 'stu_uemk', role: 'student', status: 'active', institution: 'UEMK' }
+  },
+  authorized_staff: {
+    'fac@uemk.edu': { role: 'faculty', authorized: true },
+    'fac2@uemk.edu': { role: 'faculty', authorized: true }
   },
   assignments: {
     asg_own: { id: 'asg_own', institution: 'UEMK', teacherUid: 'fac_uemk' },

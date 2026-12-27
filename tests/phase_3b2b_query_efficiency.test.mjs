@@ -116,10 +116,13 @@ function createSpyDb(seed = {}, { failWhereFor = new Set() } = {}) {
 console.log('\n=== Phase 3B-2B — Query Efficiency & Fallback Removal Tests ===\n');
 
 const baseSeed = {
-  'users/fac_alloc': { uid: 'fac_alloc', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Prof Alloc' },
-  'users/fac_zero': { uid: 'fac_zero', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Prof Zero' },
-  'users/fac_no_inst': { uid: 'fac_no_inst', role: 'faculty', status: 'active', department: 'Computer Science', name: 'Prof NoInst' },
-  'users/fac_other': { uid: 'fac_other', role: 'faculty', status: 'active', institution: 'OTHER_INST', department: 'Computer Science', name: 'Prof Other' },
+  'authorized_staff/fac.alloc@3b2b.example.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/fac.zero@3b2b.example.edu': { role: 'faculty', authorized: true },
+  'authorized_staff/fac.other@3b2b.example.edu': { role: 'faculty', authorized: true },
+  'users/fac_alloc': { uid: 'fac_alloc', email: 'fac.alloc@3b2b.example.edu', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Prof Alloc' },
+  'users/fac_zero': { uid: 'fac_zero', email: 'fac.zero@3b2b.example.edu', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Prof Zero' },
+  'users/fac_no_inst': { uid: 'fac_no_inst', email: 'fac.noinst@3b2b.example.edu', role: 'faculty', status: 'active', department: 'Computer Science', name: 'Prof NoInst' },
+  'users/fac_other': { uid: 'fac_other', email: 'fac.other@3b2b.example.edu', role: 'faculty', status: 'active', institution: 'OTHER_INST', department: 'Computer Science', name: 'Prof Other' },
   'users/stu_1': { uid: 'stu_1', role: 'student', status: 'active', institution: 'UEMK', department: 'Computer Science', year: '2nd Year', section: 'Sec A', name: 'Alice', roll: 'R01', email: 'alice@3b2b.example.edu' },
   'users/stu_2': { uid: 'stu_2', role: 'student', status: 'active', institution: 'UEMK', department: 'CSE AI', year: '2nd Year', section: 'Section A', name: 'Bob', roll: 'R02', email: 'bob@3b2b.example.edu' },
   'users/stu_inact': { uid: 'stu_inact', role: 'student', status: 'inactive', institution: 'UEMK', department: 'Computer Science', year: '2nd Year', section: 'Sec A', name: 'Inactive', roll: 'R99', email: 'inact@3b2b.example.edu' },
@@ -146,7 +149,7 @@ try {
         (err) => err.statusCode === 503 && err.code === 'QUERY_FAILED' && !err.message.includes('SIMULATED_QUERY_ERROR')
       );
       await assert.rejects(
-        () => announcementService.getTeacherActiveAllocations('fac_alloc'),
+        () => announcementService.getTeacherActiveAllocations('fac_alloc', 'UEMK'),
         (err) => err.statusCode === 503 && err.code === 'QUERY_FAILED'
       );
       await assert.rejects(
@@ -353,8 +356,9 @@ try {
       assert.equal(res.submissions[2].studentName, 'Student'); // missing user doc handled safely
       assert.equal(res.submissions[3].studentName, 'Student'); // cross-inst profile NOT enriched!
       assert.equal(res.submissions[3].studentEmail, '');
-      // 3 unique UIDs (stu_1 deduplicated from 2 submissions, stu_deleted, stu_other_inst) in 1 getAll call
-      assert.deepEqual(spyDb.stats.getAllCalls, [3]);
+      // Batch 4: 1x assertStaffPreAuthorized getAll([authorized_staff, authorized_roles]) = 2 docs,
+      // followed by 3 unique student UIDs (stu_1 deduplicated from 2 submissions, stu_deleted, stu_other_inst) in 1 getAll call
+      assert.deepEqual(spyDb.stats.getAllCalls, [2, 3]);
       assert.deepEqual(spyDb.stats.fullScans, []);
     } finally {
       googleDriveService.setTestDb(null);
@@ -371,7 +375,8 @@ try {
     try {
       const bigRes = await googleDriveService.getAssignmentSubmissions('asg_1', 'fac_alloc');
       assert.equal(bigRes.totalSubmissions, 129);
-      assert.deepEqual(bigSpy.stats.getAllCalls, [100, 28]); // 125 + 3 unique UIDs
+      // Batch 4: 1x assertStaffPreAuthorized getAll(2) + 128 deduplicated student UIDs in [100, 28]
+      assert.deepEqual(bigSpy.stats.getAllCalls, [2, 100, 28]); // 2 staff WL + 125 + 3 unique UIDs
       assert.deepEqual(bigSpy.stats.fullScans, []);
     } finally {
       googleDriveService.setTestDb(null);
@@ -443,8 +448,11 @@ try {
     await clearIsolatedTestEmulators({ projectId: TEST_EMU.projectId, clearAuth: false, clearFirestore: true });
 
     const seedBatch = async (count) => {
+      await adminDb.collection('authorized_staff').doc('bench.fac@3b2b.example.edu').set({
+        role: 'faculty', authorized: true
+      });
       await adminDb.collection('users').doc('bench_fac').set({
-        uid: 'bench_fac', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Bench Fac'
+        uid: 'bench_fac', email: 'bench.fac@3b2b.example.edu', role: 'faculty', status: 'active', institution: 'UEMK', department: 'Computer Science', name: 'Bench Fac'
       });
       await adminDb.collection('teacher_allocations').doc('bench_fac_Computer Science_2nd Year_Sec A').set({
         teacherUid: 'bench_fac', institution: 'UEMK', department: 'Computer Science', year: '2nd Year', section: 'Sec A', authorized: true

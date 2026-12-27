@@ -179,6 +179,11 @@ mockDb.store.users['uid_student_test'] = {
   status: 'active'
 };
 
+mockDb.store.authorized_staff = {
+  'director@sangam.edu': { role: 'director', authorized: true },
+  'teacher@sangam.edu': { role: 'faculty', authorized: true }
+};
+
 // =============================================================================
 // TEST SUITE EXECUTION
 // =============================================================================

@@ -242,7 +242,8 @@ async function runAllTests() {
   });
 
   // Seed Users
-  await mockDb.collection('users').doc('teacher_sarah').set({
+  await mockDb.collection('authorized_staff').doc('sarah.jenkins@university.edu').set({ role: 'faculty', authorized: true });
+await mockDb.collection('users').doc('teacher_sarah').set({
     uid: 'teacher_sarah',
     name: 'Dr. Sarah Jenkins',
     email: 'sarah.jenkins@university.edu',

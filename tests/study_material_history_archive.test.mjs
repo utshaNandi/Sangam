@@ -419,7 +419,11 @@ const testUsers = {
 };
 
 for (const [uid, profile] of Object.entries(testUsers)) {
-  mockDb.store.users[uid] = profile;
+  mockDb.store.authorized_staff = mockDb.store.authorized_staff || {};
+mockDb.store.authorized_staff['sharma@uem.edu.in'] = { role: 'faculty', authorized: true };
+mockDb.store.authorized_staff['other@uem.edu.in'] = { role: 'faculty', authorized: true };
+mockDb.store.authorized_staff['director@uem.edu.in'] = { role: 'director', authorized: true };
+mockDb.store.users[uid] = profile;
 }
 
 // Teacher Google Drive Integration (AES-256-GCM encrypted mock token)

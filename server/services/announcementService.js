@@ -17,6 +17,12 @@ import {
   MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES,
   MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES
 } from '../utils/fileValidation.js';
+import {
+  assertAccountActive,
+  assertStaffPreAuthorized,
+  isAllocationActive,
+  isAllocationAuthorizedForScope
+} from '../utils/accountAuthz.js';
 
 const ALLOWED_ANNOUNCEMENT_CATEGORIES = new Set([
   'general', 'academic', 'routine', 'exam', 'event', 'administrative', 'notice'
@@ -126,29 +132,11 @@ export function normalizeAnnouncementTimestamp(val) {
  * @returns {boolean}
  */
 export function isValidActiveAllocation(data, teacherUid = null, institution = null) {
-  if (!data || typeof data !== 'object') {
+  if (!isAllocationActive(data)) {
     return false;
   }
 
-  // 1. Must be explicitly authorized
-  if (data.authorized !== true) {
-    return false;
-  }
-
-  // 2. Status check: must not be inactive, revoked, stale, suspended, or deleted
-  if (data.status !== undefined && data.status !== null) {
-    const status = String(data.status).toLowerCase().trim();
-    if (['inactive', 'revoked', 'stale', 'suspended', 'deleted'].includes(status)) {
-      return false;
-    }
-  }
-
-  // 3. Explicit revocation flags
-  if (data.revoked === true || data.revokedAt) {
-    return false;
-  }
-
-  // 4. Expiration / validity timestamp checks
+  // 2. Expiration / validity timestamp checks
   const expField = data.expiresAt || data.validUntil;
   if (expField) {
     const expMs = normalizeAnnouncementTimestamp(expField);
@@ -157,22 +145,22 @@ export function isValidActiveAllocation(data, teacherUid = null, institution = n
     }
   }
 
-  // 5. Teacher UID matching: cannot authorize a different teacher's allocation
+  // 3. Teacher UID matching: fail closed if expected teacherUid is supplied and doc omits/mismatches it
   if (teacherUid) {
     const allocTeacherUid = data.teacherUid || data.facultyUid || data.uid || data.teacherId || data.userId;
-    if (allocTeacherUid && String(allocTeacherUid).trim() !== String(teacherUid).trim()) {
+    if (!allocTeacherUid || String(allocTeacherUid).trim() !== String(teacherUid).trim()) {
       return false;
     }
   }
 
-  // 6. Institution matching (fail-closed when expected institution is supplied)
+  // 4. Institution matching (fail-closed when expected institution is supplied)
   if (institution) {
     if (!isSameInstitution(institution, data.institution)) {
       return false;
     }
   }
 
-  // 7. Academic scope presence: allocation must have non-empty year and section
+  // 5. Academic scope presence: allocation must have non-empty year and section
   if (!data.year || typeof data.year !== 'string' || !data.year.trim()) {
     return false;
   }
@@ -258,16 +246,10 @@ export class AnnouncementService {
 
     const userData = typeof userSnap.data === 'function' ? userSnap.data() : userSnap;
     const uid = userData.uid || userSnap.id;
-    const status = (userData.status || '').toLowerCase().trim();
     const rawRole = (userData.role || '').toLowerCase().trim();
 
-    // 1. Enforce active status: pending_approval or inactive users cannot publish or read
-    if (status !== 'active') {
-      const err = new Error('Forbidden: Account is pending approval or inactive.');
-      err.statusCode = 403;
-      err.code = 'ACCOUNT_INACTIVE';
-      throw err;
-    }
+    // 1. Enforce explicit active status and absence of disqualifying flags
+    assertAccountActive(userData);
 
     // 2. Validate known role
     const normalizedRole = (rawRole === 'admin')
@@ -282,6 +264,15 @@ export class AnnouncementService {
       err.statusCode = 403;
       err.code = 'INVALID_ROLE';
       throw err;
+    }
+
+    // 3. Enforce staff preauthorization parity with attendance and firestore.rules
+    if (normalizedRole === 'faculty' || normalizedRole === 'director') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: normalizedRole
+      });
     }
 
     return {
@@ -302,7 +293,7 @@ export class AnnouncementService {
    * @param {string} [institution=null]
    * @returns {Promise<boolean>}
    */
-  async verifyTeacherAllocation(teacherUid, department, year, section, institution = null) {
+  async verifyTeacherAllocation(teacherUid, department, year, section, institution = null, fallbackDepartment = '') {
     if (!teacherUid || !department || !year || !section) {
       return false;
     }
@@ -319,10 +310,15 @@ export class AnnouncementService {
       if (!isValidActiveAllocation(data, cleanTeacherUid, institution)) {
         return false;
       }
-      const yMatch = isMatchingYear(data.year, cleanYear);
-      const sMatch = isMatchingSection(data.section, cleanSec);
-      const dMatch = !data.department || isMatchingDepartment(data.department, cleanDept);
-      return yMatch && sMatch && dMatch;
+      return isAllocationAuthorizedForScope(data, {
+        teacherUid: cleanTeacherUid,
+        institution,
+        department: cleanDept,
+        year: cleanYear,
+        section: cleanSec,
+        fallbackDepartment,
+        requireSection: true
+      });
     };
 
     // 1-3. Batch lookup canonical, alias, and legacy allocation docs in parallel (single round trip via getAll)
@@ -385,10 +381,11 @@ export class AnnouncementService {
    * @param {string} teacherUid
    * @returns {Promise<Array<object>>}
    */
-  async getTeacherActiveAllocations(teacherUid) {
+  async getTeacherActiveAllocations(teacherUid, institution = null) {
     if (!teacherUid) return [];
     const cleanTeacherUid = String(teacherUid).trim();
-    if (!cleanTeacherUid) return [];
+    const cleanInstitution = normalizeInstitution(institution);
+    if (!cleanTeacherUid || !cleanInstitution) return [];
     const db = this.getDb();
     const coll = db.collection('teacher_allocations');
 
@@ -405,7 +402,7 @@ export class AnnouncementService {
       if (snap && snap.forEach) {
         snap.forEach(docSnap => {
           const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
-          if (isValidActiveAllocation(data, cleanTeacherUid)) {
+          if (isValidActiveAllocation(data, cleanTeacherUid, cleanInstitution)) {
             allocations.push(data);
           }
         });
@@ -714,7 +711,8 @@ export class AnnouncementService {
         cleanDept,
         cleanYear,
         cleanSec,
-        trustedInstitution
+        trustedInstitution,
+        profile.department || ''
       );
 
       if (!isAllocated) {
@@ -849,10 +847,10 @@ export class AnnouncementService {
     const parsedLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 50));
     const offset = (parsedPage - 1) * parsedLimit;
 
-    // 3. For faculty, load active authorized allocations
+    // 3. For faculty, load active authorized allocations scoped strictly to trusted institution
     let teacherAllocations = [];
     if (role === 'faculty') {
-      teacherAllocations = await this.getTeacherActiveAllocations(callerUid);
+      teacherAllocations = await this.getTeacherActiveAllocations(callerUid, userInstitution);
     }
 
     // Parse authorRoles filter if specified (e.g. 'director,hod' or ['director', 'hod'])
@@ -1004,7 +1002,7 @@ export class AnnouncementService {
 
     let allocations = [];
     if (profile.role === 'faculty') {
-      allocations = await this.getTeacherActiveAllocations(callerUid);
+      allocations = await this.getTeacherActiveAllocations(callerUid, profile.institution);
     }
 
     const isAuthorized = this.isUserAuthorizedToRead(profile, announcement, allocations);
@@ -1091,9 +1089,15 @@ export class AnnouncementService {
         }
         return teacherAllocations.some(alloc => {
           if (!isValidActiveAllocation(alloc, profile.uid, profile.institution)) return false;
-          const dMatch = !alloc.department || !announcement.department || isMatchingDepartment(alloc.department, announcement.department);
-          const yMatch = !alloc.year || !announcement.year || isMatchingYear(alloc.year, announcement.year);
-          return dMatch && yMatch;
+          return isAllocationAuthorizedForScope(alloc, {
+            teacherUid: profile.uid,
+            institution: profile.institution,
+            department: announcement.department,
+            year: announcement.year,
+            section: '',
+            fallbackDepartment: profile.department || '',
+            requireSection: false
+          });
         });
       }
 
@@ -1121,10 +1125,15 @@ export class AnnouncementService {
 
         return teacherAllocations.some(alloc => {
           if (!isValidActiveAllocation(alloc, profile.uid, profile.institution)) return false;
-          const dMatch = !alloc.department || !announcement.department || isMatchingDepartment(alloc.department, announcement.department);
-          const yMatch = !alloc.year || !announcement.year || isMatchingYear(alloc.year, announcement.year);
-          const sMatch = !alloc.section || !announcement.section || isMatchingSection(alloc.section, announcement.section);
-          return dMatch && yMatch && sMatch;
+          return isAllocationAuthorizedForScope(alloc, {
+            teacherUid: profile.uid,
+            institution: profile.institution,
+            department: announcement.department,
+            year: announcement.year,
+            section: announcement.section,
+            fallbackDepartment: profile.department || '',
+            requireSection: true
+          });
         });
       }
     }

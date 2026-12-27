@@ -491,6 +491,8 @@ const STUDENT_B_TOKEN = 'tok_student_cseb_e';
 const STUDENT_OUTSIDER_UID = 'student_outsider_e';
 const STUDENT_OUTSIDER_TOKEN = 'tok_student_outsider_e';
 
+mockDb.store.authorized_staff = mockDb.store.authorized_staff || {};
+mockDb.store.authorized_staff['sharma@uem.edu'] = { role: 'faculty', authorized: true };
 registerToken(TEACHER_TOKEN, { uid: TEACHER_UID, email: 'sharma@uem.edu' });
 registerToken(STUDENT_A_TOKEN, { uid: STUDENT_A_UID, email: 'student_a@uem.edu' });
 registerToken(STUDENT_B_TOKEN, { uid: STUDENT_B_UID, email: 'student_b@uem.edu' });

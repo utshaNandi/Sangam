@@ -6,7 +6,7 @@ import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
 import { googleDriveService, stateManager, isLocalDriveMutationsDisabled, isDemoDriveActive, getDemoDriveAdapter } from '../services/googleDriveService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
-import { assertAccountActive, assertValidInstitution } from '../utils/accountAuthz.js';
+import { assertAccountActive, assertValidInstitution, assertStaffPreAuthorized } from '../utils/accountAuthz.js';
 import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
 
 export const storageRouter = express.Router();
@@ -60,6 +60,11 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
     }
 
     assertValidInstitution(userData);
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email || req.userEmail,
+      requestedRole: role === 'director' ? 'director' : 'faculty'
+    });
 
     // 1. Create a cryptographically random, single-use state token bound to teacherUid
     const state = await stateManager.createState(teacherUid);
@@ -345,6 +350,11 @@ router.post('/google/init-folder', verifyFirebaseToken, async (req, res) => {
     }
 
     assertValidInstitution(userData);
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email || req.userEmail,
+      requestedRole: role === 'director' ? 'director' : 'faculty'
+    });
 
     // Idempotently get or create Sangam Coursework folder
     const folder = await googleDriveService.getOrCreateCourseworkFolder(teacherUid);

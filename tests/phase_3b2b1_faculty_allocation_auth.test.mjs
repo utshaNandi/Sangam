@@ -252,7 +252,10 @@ function baseUsers() {
       role: 'student', institution: INST, department: DEPT, year: YEAR, section: SEC
     },
     'authorized_staff/fac.active@3b2b1.example.edu': { role: 'faculty', authorized: true },
-    'authorized_staff/fac.deact@3b2b1.example.edu': { role: 'faculty', authorized: true }
+    'authorized_staff/fac.deact@3b2b1.example.edu': { role: 'faculty', authorized: true },
+    'authorized_staff/fac.other@3b2b1.example.edu': { role: 'faculty', authorized: true },
+    'authorized_staff/dir.active@3b2b1.example.edu': { role: 'director', authorized: true },
+    'authorized_staff/dir.other@3b2b1.example.edu': { role: 'director', authorized: true }
   };
 
   for (const [label, status] of INVALID_STATUSES) {
@@ -475,7 +478,10 @@ try {
 
     assert.equal((await googleDriveService.verifyTeacherAllocation('fac_canon', DEPT, YEAR, SEC, INST)).authorized, true);
     assert.equal((await googleDriveService.verifyTeacherAllocation('fac_alias', DEPT, YEAR, SEC, INST)).authorized, true);
-    assert.equal((await googleDriveService.verifyTeacherAllocation('fac_legacy', DEPT, YEAR, SEC, INST)).authorized, true);
+    // Batch 4 hardening: legacy 3-part allocation missing `department` fails closed without trusted fallbackDepartment
+    assert.equal((await googleDriveService.verifyTeacherAllocation('fac_legacy', DEPT, YEAR, SEC, INST)).authorized, false);
+    assert.equal((await googleDriveService.verifyTeacherAllocation('fac_legacy', DEPT, YEAR, SEC, INST, DEPT)).authorized, true);
+    assert.equal((await googleDriveService.verifyTeacherAllocation('fac_legacy', 'Mechanical Engineering', YEAR, SEC, INST, DEPT)).authorized, false);
     assert.equal((await googleDriveService.verifyTeacherAllocation('fac_query', DEPT, YEAR, SEC, INST)).authorized, true);
 
     // Missing institution scope must fail closed
@@ -1007,8 +1013,10 @@ try {
     await expectAuthError(() => googleDriveService.getAssignmentFile('legacy_asg_no_inst', 'fac_active'), 403, null, 'legacy assignment missing institution');
     // Missing institution submission fails closed on owner download
     await expectAuthError(() => googleDriveService.getSubmissionFile('legacy_sub_no_inst', 'fac_active'), 403, null, 'legacy submission missing institution');
-    // Legacy allocation ID without status field remains COMPATIBLE when authorized === true & institution matches
-    const legacyAllocCheck = await googleDriveService.verifyTeacherAllocation('fac_active', DEPT, YEAR, 'Sec B', INST);
+    // Batch 4 hardening: legacy 3-part allocation missing `department` requires trusted fallbackDepartment from faculty profile
+    const legacyNoFallback = await googleDriveService.verifyTeacherAllocation('fac_active', DEPT, YEAR, 'Sec B', INST);
+    assert.equal(legacyNoFallback.authorized, false);
+    const legacyAllocCheck = await googleDriveService.verifyTeacherAllocation('fac_active', DEPT, YEAR, 'Sec B', INST, DEPT);
     assert.equal(legacyAllocCheck.authorized, true);
     assert.equal(legacyAllocCheck.allocationId, `fac_active_${YEAR}_Sec B`);
   });

@@ -630,6 +630,27 @@ export async function fetchAttendanceSessionMeta(sessionId, dbInstance = db) {
 }
 
 /**
+ * Browser-safe helper checking whether a `teacher_allocations` record is strictly active.
+ * Mirrors backend `isAllocationActive` and firestore.rules `isAllocDocValid`.
+ * Canonical records omit `status` (undefined/null) and use `authorized === true`.
+ */
+export function isAllocationActiveRecord(alloc) {
+  if (!alloc || typeof alloc !== 'object' || Array.isArray(alloc)) return false;
+  if (alloc.authorized !== true) return false;
+  if (alloc.revoked === true || alloc.deleted === true || alloc.inactive === true || alloc.suspended === true || alloc.disabled === true) {
+    return false;
+  }
+  const hasTs = (v) => v !== undefined && v !== null && v !== false && (typeof v !== 'string' || v.trim().length > 0);
+  if (hasTs(alloc.revokedAt) || hasTs(alloc.deletedAt)) return false;
+  if (alloc.status !== undefined && alloc.status !== null) {
+    if (typeof alloc.status !== 'string' || alloc.status.trim().toLowerCase() !== 'active') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Diagnoses which write failed during attendance persistence without exposing sensitive data.
  * Checks whether the allocation document exists for the teacher, or whether individual student records
  * violate security rule constraints.
@@ -664,7 +685,7 @@ export async function diagnoseAttendanceWriteError({ sessionInfo, studentStatuse
 
     try {
       const canonicalSnap = await getDoc(doc(dbInstance, 'teacher_allocations', canonicalAllocId));
-      if (canonicalSnap.exists() && canonicalSnap.data()?.authorized === true) {
+      if (canonicalSnap.exists() && isAllocationActiveRecord(canonicalSnap.data())) {
         hasValidAlloc = true;
       }
     } catch {
@@ -674,7 +695,7 @@ export async function diagnoseAttendanceWriteError({ sessionInfo, studentStatuse
     if (!hasValidAlloc) {
       try {
         const legacySnap = await getDoc(doc(dbInstance, 'teacher_allocations', legacyAllocId));
-        if (legacySnap.exists() && legacySnap.data()?.authorized === true) {
+        if (legacySnap.exists() && isAllocationActiveRecord(legacySnap.data())) {
           hasValidAlloc = true;
         }
       } catch {
@@ -1179,10 +1200,10 @@ export async function createTeacherAllocation({
   const allocId = `${cleanTeacherUid}_${cleanDepartment}_${cleanYear}_${cleanSection}`;
   const allocRef = doc(dbInstance, 'teacher_allocations', allocId);
 
-  // Check for genuine duplicate allocation on canonical document ID
+  // Check for genuine duplicate active allocation on canonical document ID
   try {
     const existingSnap = await getDoc(allocRef);
-    if (existingSnap.exists() && existingSnap.data()?.authorized !== false) {
+    if (existingSnap.exists() && isAllocationActiveRecord(existingSnap.data())) {
       throw new Error(`This faculty member is already allocated to ${cleanDepartment} • ${cleanYear} • ${cleanSection}.`);
     }
   } catch (checkErr) {
@@ -1197,7 +1218,7 @@ export async function createTeacherAllocation({
     const legacyAllocId = `${cleanTeacherUid}_${cleanYear}_${cleanSection}`;
     const legacyRef = doc(dbInstance, 'teacher_allocations', legacyAllocId);
     const legacySnap = await getDoc(legacyRef);
-    if (legacySnap.exists() && legacySnap.data()?.authorized !== false && legacySnap.data()?.department === cleanDepartment) {
+    if (legacySnap.exists() && isAllocationActiveRecord(legacySnap.data()) && legacySnap.data()?.department === cleanDepartment) {
       throw new Error(`This faculty member is already allocated to ${cleanDepartment} • ${cleanYear} • ${cleanSection}.`);
     }
   } catch (legacyCheckErr) {
@@ -1329,7 +1350,7 @@ export function subscribeTeacherAllocations({ institution, teacherUid } = {}, on
       const allocations = [];
       snapshot.forEach(docSnap => {
         const data = docSnap.data();
-        if (data.authorized !== false) {
+        if (isAllocationActiveRecord(data)) {
           allocations.push({
             id: docSnap.id,
             ...data
