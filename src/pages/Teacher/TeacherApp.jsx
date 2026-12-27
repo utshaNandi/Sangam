@@ -14,6 +14,7 @@ import {
 import AcademicSpacesView from './AcademicSpacesView';
 import StudentListSectionView from './StudentListSectionView';
 import AnnouncementPage from './AnnouncementPage';
+import AssignmentPage from './AssignmentPage';
 import SettingsView from './SettingsView';
 import FacultyDriveView from './FacultyDriveView';
 import { auth } from '../../firebase/config';
@@ -31,6 +32,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
   const [isLoadingAllocations, setIsLoadingAllocations] = useState(true);
   const [fullscreenStudentGroup, setFullscreenStudentGroup] = useState(null);
   const [fullscreenAnnouncementGroup, setFullscreenAnnouncementGroup] = useState(null);
+  const [fullscreenAssignmentGroup, setFullscreenAssignmentGroup] = useState(null);
 
   const setActiveTab = (tabId, handoffData = null) => {
     if (handoffData) {
@@ -137,6 +139,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             isLoadingAllocations={isLoadingAllocations}
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
+            onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
           />
         );
       case 'Academic Spaces':
@@ -148,6 +151,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             onNavigate={handleNavigate}
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
+            onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
             studyMaterialHandoff={studyMaterialHandoff}
             onClearHandoff={() => setStudyMaterialHandoff(null)}
           />
@@ -254,8 +258,19 @@ export default function TeacherApp({ userProfile, onLogout }) {
         </div>
       )}
 
+      {fullscreenAssignmentGroup && (
+        <div className="fixed inset-0 z-[9999] bg-[#F8F3E6] overflow-hidden animate-fade-in">
+          <AssignmentPage
+            group={fullscreenAssignmentGroup}
+            onBack={() => setFullscreenAssignmentGroup(null)}
+            userProfile={userProfile}
+            allocations={allocations}
+          />
+        </div>
+      )}
+
       <div
-        className={`flex h-screen h-[100dvh] bg-[#F8F3E6] font-sans text-[#171717] overflow-hidden selection:bg-[#F5E5EE] selection:text-[#171717] ${(fullscreenStudentGroup || fullscreenAnnouncementGroup) ? 'hidden' : ''}`}
+        className={`flex h-screen h-[100dvh] bg-[#F8F3E6] font-sans text-[#171717] overflow-hidden selection:bg-[#F5E5EE] selection:text-[#171717] ${(fullscreenStudentGroup || fullscreenAnnouncementGroup || fullscreenAssignmentGroup) ? 'hidden' : ''}`}
         style={{
           '--theme-primary': '#171717',
           '--theme-bg': '#F5E5EE',

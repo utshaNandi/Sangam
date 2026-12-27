@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
+import { googleDriveService } from './googleDriveService.js';
 import {
   CANONICAL_DEPARTMENT_MAP,
   normalizeDeptStr,
@@ -12,8 +14,11 @@ import {
   isMatchingYear
 } from '../utils/academicMatchers.js';
 import {
+  ALLOWED_ANNOUNCEMENT_INLINE_MIMES,
   validateAnnouncementAttachmentUrl,
+  validateStudyMaterialFile,
   sanitizeFileName,
+  MAX_ANNOUNCEMENT_INLINE_BYTES,
   MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES,
   MAX_ANNOUNCEMENT_EXTERNAL_SIZE_BYTES
 } from '../utils/fileValidation.js';
@@ -23,6 +28,13 @@ import {
   isAllocationActive,
   isAllocationAuthorizedForScope
 } from '../utils/accountAuthz.js';
+
+export const MAX_ANNOUNCEMENT_UPLOAD_FILE_BYTES = parseInt(
+  process.env.MAX_ANNOUNCEMENT_FILE_SIZE || `${15 * 1024 * 1024}`,
+  10
+);
+export const MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT = 10;
+const ANNOUNCEMENTS_DRIVE_SUBFOLDER = 'Sangam Announcements';
 
 const ALLOWED_ANNOUNCEMENT_CATEGORIES = new Set([
   'general', 'academic', 'routine', 'exam', 'event', 'administrative', 'notice'
@@ -194,6 +206,168 @@ export function isValidActiveAllocation(data, teacherUid = null, institution = n
 export class AnnouncementService {
   constructor() {
     this.customDb = null;
+    this.customDriveService = null;
+  }
+
+  getDriveService() {
+    return this.customDriveService || googleDriveService;
+  }
+
+  /**
+   * Test-only helper to inject a mock Drive service.
+   * Strictly forbidden and fails closed in production.
+   */
+  setCustomDriveService(mockDrive) {
+    const isTestEnv = (process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true');
+    if (!isTestEnv) {
+      throw new Error('SECURITY VIOLATION: setCustomDriveService can only be called in test environment.');
+    }
+    this.customDriveService = mockDrive;
+  }
+
+  /**
+   * Resolves (or creates) the publisher's `Sangam Announcements` subfolder inside
+   * their connected Google Drive coursework folder.
+   */
+  async getOrCreateAnnouncementsFolder(ownerUid) {
+    const driveService = this.getDriveService();
+    const accessToken = await driveService.getValidAccessToken(ownerUid);
+    const rootFolder = await driveService.getOrCreateCourseworkFolder(ownerUid);
+    let subfolder = await driveService.findFolderByName(rootFolder.id, ANNOUNCEMENTS_DRIVE_SUBFOLDER, accessToken);
+    if (!subfolder) {
+      subfolder = await driveService.createSubfolder(
+        rootFolder.id,
+        ANNOUNCEMENTS_DRIVE_SUBFOLDER,
+        accessToken,
+        'Sangam Official Announcement Attachments'
+      );
+    }
+    return { folder: subfolder, accessToken };
+  }
+
+  /**
+   * Validates and stores uploaded multipart announcement files.
+   * - Uses the publisher's connected Google Drive (up to 15 MB per file, max 10 files)
+   *   so Firestore documents remain small and files persist across refreshes/logins.
+   * - If the publisher's Google Drive is not connected, safely falls back to validated
+   *   inline base64 ONLY for allowed files <= 500 KB (<= 700 KB aggregate decoded);
+   *   larger files fail cleanly with 424 DRIVE_NOT_CONNECTED.
+   */
+  async prepareUploadedAttachments({ callerUid, files = [], existingInlineBytes = 0, existingCount = 0 }) {
+    if (!Array.isArray(files) || files.length === 0) {
+      return [];
+    }
+
+    if (existingCount + files.length > MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT) {
+      const err = new Error(`attachments cannot exceed ${MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT} files.`);
+      err.statusCode = 400;
+      err.code = 'TOO_MANY_ATTACHMENTS';
+      throw err;
+    }
+
+    const profile = await this.getValidatedUserProfile(callerUid);
+    if (profile.role === 'student') {
+      const err = new Error('Forbidden: Students cannot publish official announcements.');
+      err.statusCode = 403;
+      err.code = 'STUDENT_CANNOT_PUBLISH';
+      throw err;
+    }
+
+    // Validate all files (type, extension, size, magic bytes) BEFORE storing anything
+    const validatedFiles = [];
+    for (const file of files) {
+      const checked = await validateStudyMaterialFile(file, {
+        maxSizeBytes: MAX_ANNOUNCEMENT_UPLOAD_FILE_BYTES
+      });
+      if (!ALLOWED_ANNOUNCEMENT_INLINE_MIMES.has(checked.mimeType)) {
+        const err = new Error(
+          `Attachment '${checked.originalFileName}' type '${checked.mimeType}' is not supported. Allowed formats: PDF, PNG, JPEG, WebP.`
+        );
+        err.statusCode = 400;
+        err.code = 'UNSUPPORTED_ATTACHMENT_TYPE';
+        throw err;
+      }
+      const buffer = await fs.promises.readFile(file.path);
+      validatedFiles.push({ ...checked, buffer });
+    }
+
+    // Attempt Google Drive storage first (ADR-4 permanent path)
+    const driveService = this.getDriveService();
+    let driveTarget = null;
+    let driveDisconnectedErr = null;
+    try {
+      driveTarget = await this.getOrCreateAnnouncementsFolder(callerUid);
+    } catch (err) {
+      const msg = String(err?.message || '');
+      const isNotConnected =
+        err?.code === 'DRIVE_NOT_CONNECTED' ||
+        err?.statusCode === 424 ||
+        /No Google Drive integration|not connected|not active/i.test(msg);
+      if (isNotConnected) {
+        driveDisconnectedErr = err;
+      } else {
+        throw err;
+      }
+    }
+
+    if (driveTarget) {
+      const uploaded = [];
+      for (const item of validatedFiles) {
+        const attId = `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const result = await driveService.uploadFileToFolder(
+          driveTarget.folder.id,
+          item.originalFileName,
+          item.mimeType,
+          item.buffer,
+          driveTarget.accessToken,
+          { description: `Sangam Announcement Attachment (${item.originalFileName})` }
+        );
+        uploaded.push({
+          id: attId,
+          name: item.originalFileName,
+          size: item.fileSize,
+          type: item.mimeType,
+          storageProvider: 'drive',
+          driveFileId: result.id,
+          ownerUid: callerUid
+        });
+      }
+      return uploaded;
+    }
+
+    // Publisher has no connected Drive — allow safe validated inline fallback ONLY up to 500 KB/700 KB
+    let totalInlineDecodedBytes = existingInlineBytes;
+    const inlineAttachments = [];
+    for (const item of validatedFiles) {
+      if (item.buffer.length > MAX_ANNOUNCEMENT_INLINE_BYTES) {
+        const err = new Error(
+          `Google Drive is not connected. Connect Google Drive in Settings to attach '${item.originalFileName}' (files over 500 KB require Drive storage).`
+        );
+        err.statusCode = 424;
+        err.code = 'DRIVE_NOT_CONNECTED';
+        throw err;
+      }
+      totalInlineDecodedBytes += item.buffer.length;
+      if (totalInlineDecodedBytes > MAX_ANNOUNCEMENT_TOTAL_INLINE_BYTES) {
+        const err = new Error(
+          'Google Drive is not connected. Total inline attachment payload exceeds 700 KB; connect Google Drive in Settings for larger attachments.'
+        );
+        err.statusCode = 424;
+        err.code = 'DRIVE_NOT_CONNECTED';
+        throw err;
+      }
+      const attId = `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      inlineAttachments.push({
+        id: attId,
+        name: item.originalFileName,
+        size: item.fileSize,
+        type: item.mimeType,
+        storageProvider: 'inline',
+        url: `data:${item.mimeType};base64,${item.buffer.toString('base64')}`
+      });
+    }
+    void driveDisconnectedErr;
+    return inlineAttachments;
   }
 
   getDb() {
@@ -443,7 +617,8 @@ export class AnnouncementService {
     section,
     priority = 'normal',
     category = 'general',
-    attachments = []
+    attachments = [],
+    serverUploadedAttachments = []
   }) {
     // 1. Basic field presence and length validation
     if (!title || typeof title !== 'string' || !title.trim()) {
@@ -508,6 +683,13 @@ export class AnnouncementService {
           }
         }
 
+        if (!validated.url) {
+          const err = new Error(`Attachment '${name}' is missing file content or a valid URL.`);
+          err.statusCode = 400;
+          err.code = 'INVALID_ATTACHMENT_URL';
+          throw err;
+        }
+
         sanitizedAttachments.push({
           id: String(att.id || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).trim(),
           name,
@@ -515,6 +697,40 @@ export class AnnouncementService {
           type: validated.isInline ? validated.type : declaredType,
           url: validated.url
         });
+      }
+    }
+
+    // Merge server-validated multipart attachments (never trust client-supplied driveFileId/ownerUid)
+    if (Array.isArray(serverUploadedAttachments) && serverUploadedAttachments.length > 0) {
+      if (sanitizedAttachments.length + serverUploadedAttachments.length > MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT) {
+        const err = new Error(`attachments cannot exceed ${MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT} files.`);
+        err.statusCode = 400;
+        err.code = 'TOO_MANY_ATTACHMENTS';
+        throw err;
+      }
+      for (const srvAtt of serverUploadedAttachments) {
+        if (!srvAtt || typeof srvAtt !== 'object') continue;
+        if (srvAtt.storageProvider === 'drive' && srvAtt.driveFileId) {
+          sanitizedAttachments.push({
+            id: String(srvAtt.id || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).trim(),
+            name: sanitizeFileName(srvAtt.name || 'attachment', 'attachment'),
+            size: Number.isFinite(srvAtt.size) && srvAtt.size >= 0 ? Math.floor(srvAtt.size) : 0,
+            type: String(srvAtt.type || 'application/octet-stream').trim().toLowerCase(),
+            storageProvider: 'drive',
+            driveFileId: String(srvAtt.driveFileId).trim(),
+            ownerUid: String(srvAtt.ownerUid || callerUid).trim()
+          });
+        } else if (srvAtt.storageProvider === 'inline' && typeof srvAtt.url === 'string') {
+          const validated = validateAnnouncementAttachmentUrl(srvAtt.url, srvAtt.type);
+          sanitizedAttachments.push({
+            id: String(srvAtt.id || `att_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).trim(),
+            name: sanitizeFileName(srvAtt.name || 'attachment', 'attachment'),
+            size: Number.isFinite(srvAtt.size) && srvAtt.size >= 0 ? Math.floor(srvAtt.size) : 0,
+            type: validated.type,
+            storageProvider: 'inline',
+            url: validated.url
+          });
+        }
       }
     }
 
@@ -731,6 +947,17 @@ export class AnnouncementService {
     const announcementId = `ann_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const nowIso = new Date().toISOString();
 
+    // Assign authoritative authenticated download URLs for Drive-backed attachments
+    const finalizedAttachments = sanitizedAttachments.map((att) => {
+      if (att.storageProvider === 'drive' && att.driveFileId) {
+        return {
+          ...att,
+          url: `/api/announcements/${encodeURIComponent(announcementId)}/attachments/${encodeURIComponent(att.id)}/download`
+        };
+      }
+      return att;
+    });
+
     const announcement = {
       id: announcementId,
       title: cleanTitle,
@@ -746,7 +973,7 @@ export class AnnouncementService {
       authorEmail: profile.email || '',
       priority: priority === 'urgent' ? 'urgent' : 'normal',
       category: normalizedCategory,
-      attachments: sanitizedAttachments,
+      attachments: finalizedAttachments,
       createdAt: nowIso,
       updatedAt: nowIso
     };
@@ -1014,6 +1241,87 @@ export class AnnouncementService {
     }
 
     return announcement;
+  }
+
+  /**
+   * Securely retrieves an announcement attachment binary (or safe external HTTPS redirect)
+   * after enforcing the exact same authoritative read permissions as the announcement itself.
+   */
+  async getAnnouncementAttachment({ announcementId, attachmentId, callerUid }) {
+    if (!attachmentId || typeof attachmentId !== 'string' || !attachmentId.trim()) {
+      const err = new Error('attachmentId is required.');
+      err.statusCode = 400;
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+
+    const announcement = await this.getAnnouncementById({ announcementId, callerUid });
+    const list = Array.isArray(announcement.attachments) ? announcement.attachments : [];
+    const targetId = attachmentId.trim();
+    const att = list.find((a) => a && String(a.id) === targetId);
+    if (!att) {
+      const err = new Error(`Attachment '${attachmentId}' not found on announcement '${announcementId}'.`);
+      err.statusCode = 404;
+      err.code = 'ATTACHMENT_NOT_FOUND';
+      throw err;
+    }
+
+    const safeName = sanitizeFileName(att.name || 'document.pdf', 'document.pdf');
+    const mimeType = String(att.type || 'application/octet-stream').trim().toLowerCase();
+
+    // 1. Drive-backed persistent attachment (ADR-4 Option B)
+    if (att.storageProvider === 'drive' && att.driveFileId) {
+      const driveService = this.getDriveService();
+      const ownerUid = att.ownerUid || announcement.authorUid;
+      let accessToken;
+      try {
+        accessToken = await driveService.getValidAccessToken(ownerUid);
+      } catch (authErr) {
+        const err = new Error(
+          `Attachment storage is currently unavailable: ${authErr?.message || 'Publisher Drive disconnected.'}`
+        );
+        err.statusCode = authErr?.statusCode || 424;
+        err.code = authErr?.code || 'DRIVE_NOT_CONNECTED';
+        throw err;
+      }
+
+      const fileBuffer = await driveService.downloadFile(att.driveFileId, accessToken);
+      return {
+        fileBuffer,
+        fileName: safeName,
+        mimeType,
+        size: fileBuffer.length
+      };
+    }
+
+    // 2. Transitional inline base64 data URI attachment
+    const rawUrl = typeof att.url === 'string' ? att.url.trim() : '';
+    if (rawUrl.toLowerCase().startsWith('data:')) {
+      const validated = validateAnnouncementAttachmentUrl(rawUrl, mimeType);
+      const base64Part = validated.url.slice(validated.url.indexOf(',') + 1);
+      const fileBuffer = Buffer.from(base64Part, 'base64');
+      return {
+        fileBuffer,
+        fileName: safeName,
+        mimeType: validated.type,
+        size: fileBuffer.length
+      };
+    }
+
+    // 3. Safe external HTTPS attachment URL (redirect instead of server-side fetch to prevent SSRF)
+    if (rawUrl) {
+      const validated = validateAnnouncementAttachmentUrl(rawUrl, mimeType);
+      return {
+        redirectUrl: validated.url,
+        fileName: safeName,
+        mimeType: validated.type
+      };
+    }
+
+    const err = new Error(`Attachment '${attachmentId}' has no retrievable file content.`);
+    err.statusCode = 404;
+    err.code = 'ATTACHMENT_MISSING_CONTENT';
+    throw err;
   }
 
   /**

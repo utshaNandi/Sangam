@@ -17,6 +17,7 @@ export default function AcademicSpacesView({
   onNavigate,
   onOpenStudentList,
   onOpenAnnouncement,
+  onOpenAssignment,
   studyMaterialHandoff = null,
   onClearHandoff = null
 }) {
@@ -43,6 +44,8 @@ export default function AcademicSpacesView({
       onOpenStudentList(group);
     } else if (group?.isAnnounce && onOpenAnnouncement) {
       onOpenAnnouncement(group);
+    } else if (group?.isAssignment && onOpenAssignment) {
+      onOpenAssignment(group);
     } else {
       setSelectedGroup(group);
     }
@@ -216,6 +219,19 @@ export default function AcademicSpacesView({
       return (
         <div className="fixed inset-0 z-[9999] bg-[#F8F3E6] overflow-hidden animate-fade-in">
           <AnnouncementPage
+            group={selectedGroup}
+            onBack={() => setSelectedGroup(null)}
+            userProfile={userProfile}
+            allocations={effectiveAllocations}
+          />
+        </div>
+      );
+    }
+
+    if (selectedGroup.isAssignment) {
+      return (
+        <div className="fixed inset-0 z-[9999] bg-[#F8F3E6] overflow-hidden animate-fade-in">
+          <AssignmentsView
             group={selectedGroup}
             onBack={() => setSelectedGroup(null)}
             userProfile={userProfile}
