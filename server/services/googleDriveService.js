@@ -1031,6 +1031,131 @@ export class GoogleDriveService {
   }
 
   /**
+   * Lists the teacher's nested coursework folders and files rooted at `rootFolderId`.
+   * Parent references directly matching `rootFolderId` are normalized to `null`.
+   */
+  async listCourseworkTree(rootFolderId, accessToken, { maxFolders = 200 } = {}) {
+    if (!rootFolderId || !accessToken) {
+      return { folders: [], files: [] };
+    }
+
+    if (isDemoDriveActive()) {
+      const uid = extractDemoTeacherUid(accessToken);
+      const adapter = getDemoDriveAdapter();
+      const rawFolders = adapter.listFolders(uid).filter((f) => f.id !== rootFolderId);
+      const rawFiles = adapter.listAllFiles(uid);
+      const folderIdSet = new Set(rawFolders.map((f) => f.id));
+
+      const folders = rawFolders.map((f) => ({
+        id: f.id,
+        name: f.name,
+        parent: f.parentFolderId && f.parentFolderId !== rootFolderId && folderIdSet.has(f.parentFolderId)
+          ? f.parentFolderId
+          : null,
+        createdTime: f.createdAt,
+        modifiedTime: f.updatedAt || f.createdAt
+      }));
+
+      const files = rawFiles.map((f) => ({
+        id: f.id,
+        name: f.name,
+        parent: f.folderId && f.folderId !== rootFolderId && folderIdSet.has(f.folderId)
+          ? f.folderId
+          : null,
+        mimeType: f.mimeType || 'application/octet-stream',
+        size: Number(f.size || 0),
+        createdTime: f.createdTime,
+        modifiedTime: f.updatedTime || f.createdTime,
+        description: f.description || ''
+      }));
+
+      return { folders, files };
+    }
+
+    const folders = [];
+    const files = [];
+    const visited = new Set([rootFolderId]);
+    const queue = [rootFolderId];
+
+    while (queue.length > 0 && folders.length < maxFolders) {
+      const currentId = queue.shift();
+      const entries = await this.listFilesInFolder(currentId, accessToken);
+      const normalizedParent = currentId === rootFolderId ? null : currentId;
+
+      for (const entry of entries) {
+        if (entry.mimeType === 'application/vnd.google-apps.folder') {
+          if (visited.has(entry.id)) continue;
+          visited.add(entry.id);
+          folders.push({
+            id: entry.id,
+            name: entry.name,
+            parent: normalizedParent,
+            createdTime: entry.createdTime,
+            modifiedTime: entry.modifiedTime
+          });
+          queue.push(entry.id);
+        } else {
+          files.push({
+            id: entry.id,
+            name: entry.name,
+            parent: normalizedParent,
+            mimeType: entry.mimeType || 'application/octet-stream',
+            size: Number(entry.size || 0),
+            createdTime: entry.createdTime,
+            modifiedTime: entry.modifiedTime
+          });
+        }
+      }
+    }
+
+    return { folders, files };
+  }
+
+  /**
+   * Verifies that `entryId` exists, is not trashed, and sits strictly inside `rootFolderId`'s
+   * subtree (or belongs directly to the authenticated demo teacher in demo mode).
+   */
+  async isEntryInFolderSubtree(entryId, rootFolderId, accessToken, { maxDepth = 15 } = {}) {
+    if (!entryId || !rootFolderId || !accessToken) {
+      return false;
+    }
+    if (entryId === rootFolderId) {
+      return true;
+    }
+
+    if (isDemoDriveActive()) {
+      const uid = extractDemoTeacherUid(accessToken);
+      const entry = getDemoDriveAdapter().getEntryMetadata(entryId);
+      if (!entry || entry.teacherUid !== uid || entry.trashed) {
+        return false;
+      }
+      return true;
+    }
+
+    const visited = new Set();
+    let currentId = entryId;
+    for (let depth = 0; depth < maxDepth; depth++) {
+      if (!currentId || visited.has(currentId)) {
+        return false;
+      }
+      visited.add(currentId);
+      const meta = await this.getFileMetadata(currentId, accessToken);
+      if (!meta || meta.trashed) {
+        return false;
+      }
+      const parents = Array.isArray(meta.parents) ? meta.parents : [];
+      if (parents.includes(rootFolderId)) {
+        return true;
+      }
+      if (parents.length === 0) {
+        return false;
+      }
+      currentId = parents[0];
+    }
+    return false;
+  }
+
+  /**
    * Fetches metadata for a single Google Drive file or folder.
    *
    * @param {string} fileId - Google Drive file or folder ID.

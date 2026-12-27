@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
-import { googleDriveService } from './googleDriveService.js';
+import { googleDriveService, isDemoDriveActive } from './googleDriveService.js';
 import {
   normalizeInstitution,
   isSameInstitution,
@@ -588,6 +588,7 @@ export class StudyMaterialService {
       unavailabilityDetectedAt: null,
       status: isPublished ? 'active' : 'unpublished',
       availabilityStatus: 'available',
+      uploadSource: metadata.uploadSource === 'device_upload' ? 'device_upload' : 'direct',
       lifecycleHistory: [
         {
           action: 'uploaded',
@@ -1396,6 +1397,120 @@ export class StudyMaterialService {
     };
   }
 
+  /**
+   * Updates an existing study material's title, description, or linked Drive file.
+   * Only the authoring teacher or a Director within the same institution may edit.
+   */
+  async updateStudyMaterial({
+    callerUid,
+    materialId,
+    title,
+    description,
+    driveFileId = null,
+    encryptionKey = null
+  }) {
+    const caller = await this.getValidatedUserProfile(callerUid);
+    const role = (caller.role || '').toLowerCase();
+
+    if (!materialId || typeof materialId !== 'string' || !materialId.trim()) {
+      const err = new Error('materialId is required.');
+      err.statusCode = 400;
+      err.code = 'INVALID_ARGUMENT';
+      throw err;
+    }
+
+    const db = this.getDb();
+    const docRef = db.collection('study_materials').doc(materialId.trim());
+    const docSnap = await docRef.get();
+
+    if (!docSnap.exists) {
+      const err = new Error(`Study material '${materialId}' not found.`);
+      err.statusCode = 404;
+      err.code = 'MATERIAL_NOT_FOUND';
+      throw err;
+    }
+
+    const existing = docSnap.data();
+    assertSameInstitution(
+      caller.institution,
+      existing.institution,
+      'Forbidden: Cannot modify a study material belonging to another institution.'
+    );
+
+    const isOwner = existing.teacherUid === callerUid;
+    const isDirector = role === 'director' || role === 'admin';
+    if (!isOwner && !isDirector) {
+      const err = new Error('Forbidden: Only the authoring teacher or a Director can edit study materials.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
+    }
+
+    const updates = {};
+    if (title !== undefined) {
+      const cleanTitle = String(title || '').trim();
+      if (cleanTitle.length < 2 || cleanTitle.length > 150) {
+        const err = new Error('Title is required and must be between 2 and 150 characters.');
+        err.statusCode = 400;
+        err.code = 'INVALID_TITLE';
+        throw err;
+      }
+      updates.title = cleanTitle;
+    }
+    if (description !== undefined) {
+      updates.description = String(description || '').trim();
+    }
+
+    if (driveFileId && String(driveFileId).trim() && String(driveFileId).trim() !== existing.driveFileId) {
+      const newDriveId = String(driveFileId).trim();
+      const driveService = this.getDriveService();
+      const integration = await driveService.getIntegration(callerUid);
+      if (!integration || integration.status !== 'connected') {
+        const err = new Error('Google Drive is not connected.');
+        err.statusCode = 424;
+        err.code = 'DRIVE_NOT_CONNECTED';
+        throw err;
+      }
+      const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+      const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
+      const allowed = await driveService.isEntryInFolderSubtree(newDriveId, rootFolder.id, accessToken);
+      if (!allowed) {
+        const err = new Error('Forbidden: The selected file does not belong to your My Drive workspace.');
+        err.statusCode = 403;
+        err.code = 'UNAUTHORIZED_FILE_ACCESS';
+        throw err;
+      }
+      const meta = await driveService.getFileMetadata(newDriveId, accessToken);
+      if (!meta || meta.trashed || meta.mimeType === 'application/vnd.google-apps.folder') {
+        const err = new Error('The selected Drive file was not found.');
+        err.statusCode = 404;
+        err.code = 'FILE_NOT_FOUND';
+        throw err;
+      }
+      updates.driveFileId = newDriveId;
+      updates.driveFileName = meta.name || existing.driveFileName;
+      updates.fileName = meta.name || existing.fileName;
+      updates.mimeType = meta.mimeType || existing.mimeType;
+      updates.fileSizeBytes = Number(meta.size || 0);
+    }
+
+    const nowIso = new Date().toISOString();
+    const history = Array.isArray(existing.lifecycleHistory) ? [...existing.lifecycleHistory] : [];
+    history.push({
+      action: 'edited',
+      timestamp: nowIso,
+      actorUid: callerUid,
+      actorName: caller.name || 'Faculty',
+      actorRole: role,
+      details: `Updated study material "${updates.title || existing.title}"`
+    });
+    updates.updatedAt = nowIso;
+    updates.lifecycleHistory = history;
+
+    await docRef.set(updates, { merge: true });
+    return { id: docSnap.id, ...existing, ...updates };
+  }
+
   // ---------------------------------------------------------------------------
   // PHASE B: FACULTY DRIVE LIBRARY BROWSING, DRAFT UPLOAD & PUBLISH-FROM-DRIVE
   // ---------------------------------------------------------------------------
@@ -1678,6 +1793,7 @@ export class StudyMaterialService {
     category,
     description,
     isYearWide = false,
+    allowCourseworkSubtree = false,
     encryptionKey = null
   }) {
     if (!callerUid) {
@@ -1770,7 +1886,12 @@ export class StudyMaterialService {
 
     // Check ownership/containment: parents must include expectedFolderId
     const parents = fileMeta.parents || [];
-    if (!parents.includes(expectedFolderId)) {
+    let isAuthorizedFile = parents.includes(expectedFolderId);
+    if (!isAuthorizedFile && allowCourseworkSubtree) {
+      const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+      isAuthorizedFile = await driveService.isEntryInFolderSubtree(cleanDriveFileId, rootFolder.id, accessToken);
+    }
+    if (!isAuthorizedFile) {
       const err = new Error('Forbidden: The specified file does not belong to your assigned subject folder.');
       err.statusCode = 403;
       err.code = 'UNAUTHORIZED_FILE_ACCESS';
@@ -1914,6 +2035,292 @@ export class StudyMaterialService {
     await db.collection('study_materials').doc(materialId).set(materialRecord);
 
     return materialRecord;
+  }
+
+  // ---------------------------------------------------------------------------
+  // FULL PERSONAL DRIVE TREE (MY DRIVE WORKSPACE)
+  // ---------------------------------------------------------------------------
+
+  _sanitizeFolderSegment(rawName) {
+    const clean = String(rawName || '').trim();
+    if (!clean || clean === '.' || clean === '..' || clean.includes('/') || clean.includes('\\') || clean.includes('\0') || /^[a-zA-Z]:/.test(clean) || clean.length > 160) {
+      const err = new Error('Invalid folder name. Avoid slashes or reserved path segments.');
+      err.statusCode = 400;
+      err.code = 'INVALID_FOLDER_NAME';
+      throw err;
+    }
+    return clean;
+  }
+
+  async browseDriveTree({ callerUid, encryptionKey = null }) {
+    const userData = await this.getValidatedUserProfile(callerUid);
+    const role = (userData.role || '').toLowerCase();
+    if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+      const err = new Error('Forbidden: Only faculty members or authorized directors can access My Drive.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
+    }
+
+    const driveService = this.getDriveService();
+    const integration = await driveService.getIntegration(callerUid);
+    if (!integration || integration.status !== 'connected') {
+      return {
+        connected: false,
+        mockOnly: isDemoDriveActive(),
+        rootFolderId: null,
+        folders: [],
+        files: []
+      };
+    }
+
+    const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+    const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
+    const tree = await driveService.listCourseworkTree(rootFolder.id, accessToken);
+
+    const db = this.getDb();
+    const matSnap = await db.collection('study_materials')
+      .where('teacherUid', '==', callerUid)
+      .get();
+    const deviceOnlyDriveIds = new Set();
+    for (const d of matSnap.docs) {
+      const data = d.data();
+      if (data?.driveFileId && data.uploadSource === 'device_upload') {
+        deviceOnlyDriveIds.add(data.driveFileId);
+      }
+    }
+
+    const folders = tree.folders
+      .map((f, idx) => ({
+        id: f.id,
+        parent: f.parent || null,
+        name: f.name,
+        created: f.createdTime ? new Date(f.createdTime).getTime() || Date.now() : Date.now(),
+        color: idx % 5
+      }))
+      .sort((a, b) => a.created - b.created || a.name.localeCompare(b.name));
+
+    const files = tree.files
+      .map((f) => ({
+        id: f.id,
+        parent: f.parent || null,
+        name: f.name,
+        type: f.mimeType || 'application/octet-stream',
+        size: Number(f.size || 0),
+        created: f.createdTime ? new Date(f.createdTime).getTime() || Date.now() : Date.now(),
+        modified: f.modifiedTime ? new Date(f.modifiedTime).getTime() || Date.now() : Date.now(),
+        storageRef: f.id,
+        inDrive: !deviceOnlyDriveIds.has(f.id)
+      }))
+      .sort((a, b) => b.modified - a.modified || a.name.localeCompare(b.name));
+
+    return {
+      connected: true,
+      mockOnly: Boolean(integration.mockOnly || isDemoDriveActive()),
+      rootFolderId: rootFolder.id,
+      folders,
+      files
+    };
+  }
+
+  async createDriveFolder({ callerUid, name, parentId = null, encryptionKey = null }) {
+    const userData = await this.getValidatedUserProfile(callerUid);
+    const role = (userData.role || '').toLowerCase();
+    if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+      const err = new Error('Forbidden: Only faculty members or authorized directors can create Drive folders.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
+    }
+
+    const cleanName = this._sanitizeFolderSegment(name);
+    const driveService = this.getDriveService();
+    const integration = await driveService.getIntegration(callerUid);
+    if (!integration || integration.status !== 'connected') {
+      const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings.');
+      err.statusCode = 424;
+      err.code = 'DRIVE_NOT_CONNECTED';
+      throw err;
+    }
+
+    const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+    const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
+
+    let effectiveParentId = rootFolder.id;
+    let publicParentId = null;
+    if (parentId && String(parentId).trim() && String(parentId).trim() !== rootFolder.id) {
+      const requestedParent = String(parentId).trim();
+      const allowed = await driveService.isEntryInFolderSubtree(requestedParent, rootFolder.id, accessToken);
+      if (!allowed) {
+        const err = new Error('Forbidden: Parent folder does not belong to your My Drive workspace.');
+        err.statusCode = 403;
+        err.code = 'UNAUTHORIZED_FOLDER_ACCESS';
+        throw err;
+      }
+      const meta = await driveService.getFileMetadata(requestedParent, accessToken);
+      if (!meta || meta.trashed || meta.mimeType !== 'application/vnd.google-apps.folder') {
+        const err = new Error('Parent folder was not found.');
+        err.statusCode = 404;
+        err.code = 'FOLDER_NOT_FOUND';
+        throw err;
+      }
+      effectiveParentId = requestedParent;
+      publicParentId = requestedParent;
+    }
+
+    const created = await driveService.createSubfolder(effectiveParentId, cleanName, accessToken);
+    return {
+      id: created.id,
+      parent: publicParentId,
+      name: created.name || cleanName,
+      created: Date.now()
+    };
+  }
+
+  async uploadDriveFile({
+    callerUid,
+    fileBuffer,
+    originalFileName,
+    fileSize,
+    mimeType = 'application/octet-stream',
+    parentId = null,
+    relativePath = '',
+    encryptionKey = null
+  }) {
+    const userData = await this.getValidatedUserProfile(callerUid);
+    const role = (userData.role || '').toLowerCase();
+    if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+      const err = new Error('Forbidden: Only faculty members or authorized directors can upload files to My Drive.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
+    }
+
+    if (!fileBuffer || !Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
+      const err = new Error('A valid, non-empty file buffer is required.');
+      err.statusCode = 400;
+      err.code = 'INVALID_FILE';
+      throw err;
+    }
+
+    const driveService = this.getDriveService();
+    const integration = await driveService.getIntegration(callerUid);
+    if (!integration || integration.status !== 'connected') {
+      const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings.');
+      err.statusCode = 424;
+      err.code = 'DRIVE_NOT_CONNECTED';
+      throw err;
+    }
+
+    const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+    const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
+
+    let targetFolderId = rootFolder.id;
+    let publicParentId = null;
+
+    if (parentId && String(parentId).trim() && String(parentId).trim() !== rootFolder.id) {
+      const requestedParent = String(parentId).trim();
+      const allowed = await driveService.isEntryInFolderSubtree(requestedParent, rootFolder.id, accessToken);
+      if (!allowed) {
+        const err = new Error('Forbidden: Target folder does not belong to your My Drive workspace.');
+        err.statusCode = 403;
+        err.code = 'UNAUTHORIZED_FOLDER_ACCESS';
+        throw err;
+      }
+      targetFolderId = requestedParent;
+      publicParentId = requestedParent;
+    }
+
+    const rawRel = String(relativePath || '').replace(/\\/g, '/').trim();
+    if (rawRel) {
+      const parts = rawRel.split('/').filter(Boolean);
+      const dirParts = parts.slice(0, -1);
+      for (const seg of dirParts) {
+        const safeSeg = this._sanitizeFolderSegment(seg);
+        let existing = await driveService.findFolderByName(targetFolderId, safeSeg, accessToken);
+        if (!existing) {
+          existing = await driveService.createSubfolder(targetFolderId, safeSeg, accessToken);
+        }
+        targetFolderId = existing.id;
+        publicParentId = existing.id;
+      }
+    }
+
+    const uploaded = await driveService.uploadFileToFolder(
+      targetFolderId,
+      originalFileName,
+      mimeType,
+      fileBuffer,
+      accessToken,
+      { description: `Sangam My Drive: ${originalFileName}` }
+    );
+
+    const now = Date.now();
+    return {
+      id: uploaded.id,
+      parent: publicParentId,
+      name: uploaded.name || originalFileName,
+      type: uploaded.mimeType || mimeType,
+      size: fileSize || uploaded.size || fileBuffer.length,
+      created: now,
+      modified: now,
+      storageRef: uploaded.id,
+      inDrive: true
+    };
+  }
+
+  async getDriveFile({ callerUid, fileId, encryptionKey = null }) {
+    const userData = await this.getValidatedUserProfile(callerUid);
+    const role = (userData.role || '').toLowerCase();
+    if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+      const err = new Error('Forbidden: Only faculty members or authorized directors can access My Drive files.');
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_ROLE';
+      throw err;
+    }
+
+    const cleanFileId = String(fileId || '').trim();
+    if (!cleanFileId) {
+      const err = new Error('fileId is required.');
+      err.statusCode = 400;
+      err.code = 'MISSING_FILE_ID';
+      throw err;
+    }
+
+    const driveService = this.getDriveService();
+    const integration = await driveService.getIntegration(callerUid);
+    if (!integration || integration.status !== 'connected') {
+      const err = new Error('Google Drive is not connected.');
+      err.statusCode = 424;
+      err.code = 'DRIVE_NOT_CONNECTED';
+      throw err;
+    }
+
+    const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+    const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
+
+    const allowed = await driveService.isEntryInFolderSubtree(cleanFileId, rootFolder.id, accessToken);
+    if (!allowed) {
+      const err = new Error('Forbidden: You do not have access to this Drive file.');
+      err.statusCode = 403;
+      err.code = 'UNAUTHORIZED_FILE_ACCESS';
+      throw err;
+    }
+
+    const meta = await driveService.getFileMetadata(cleanFileId, accessToken);
+    if (!meta || meta.trashed || meta.mimeType === 'application/vnd.google-apps.folder') {
+      const err = new Error('Drive file was not found.');
+      err.statusCode = 404;
+      err.code = 'FILE_NOT_FOUND';
+      throw err;
+    }
+
+    const fileBuffer = await driveService.downloadFile(cleanFileId, accessToken);
+    return {
+      fileBuffer,
+      fileName: meta.name || 'document',
+      mimeType: meta.mimeType || 'application/octet-stream'
+    };
   }
 }
 

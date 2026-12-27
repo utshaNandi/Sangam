@@ -5,6 +5,7 @@ import StudentListSectionView from './StudentListSectionView';
 import { buildAcademicHierarchyTree } from '../../services/attendanceService';
 import { announcements as sharedAnnouncements, addAnnouncement } from './mockData';
 import StudyMaterialView from './StudyMaterialView';
+import StudyMaterialHost from './StudyMaterial/StudyMaterialHost';
 import AnnouncementPage from './AnnouncementPage';
 
 export const buildTree = buildAcademicHierarchyTree;
@@ -18,6 +19,7 @@ export default function AcademicSpacesView({
   onOpenStudentList,
   onOpenAnnouncement,
   onOpenAssignment,
+  onOpenStudyMaterial,
   studyMaterialHandoff = null,
   onClearHandoff = null
 }) {
@@ -46,6 +48,8 @@ export default function AcademicSpacesView({
       onOpenAnnouncement(group);
     } else if (group?.isAssignment && onOpenAssignment) {
       onOpenAssignment(group);
+    } else if (group?.isStudyMaterial && onOpenStudyMaterial) {
+      onOpenStudyMaterial(group);
     } else {
       setSelectedGroup(group);
     }
@@ -236,6 +240,18 @@ export default function AcademicSpacesView({
             onBack={() => setSelectedGroup(null)}
             userProfile={userProfile}
             allocations={effectiveAllocations}
+          />
+        </div>
+      );
+    }
+
+    if (selectedGroup.isStudyMaterial && !studyMaterialHandoff) {
+      return (
+        <div className="fixed inset-0 z-[9999] bg-[#f6f6f4] overflow-hidden animate-fade-in">
+          <StudyMaterialHost
+            group={selectedGroup}
+            userProfile={userProfile}
+            onExit={() => setSelectedGroup(null)}
           />
         </div>
       );

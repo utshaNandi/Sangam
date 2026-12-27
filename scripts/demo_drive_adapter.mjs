@@ -316,6 +316,24 @@ export class MockGoogleDriveAdapter {
     });
   }
 
+  listFolders(teacherUid) {
+    assertDemoOrTestRuntime(this.env);
+    const uid = assertSafeIdentifier(teacherUid, 'teacherUid');
+    const state = this._loadIndex();
+    return Object.values(state.folders)
+      .filter((f) => f.teacherUid === uid)
+      .map((f) => ({ ...f }));
+  }
+
+  listAllFiles(teacherUid) {
+    assertDemoOrTestRuntime(this.env);
+    const uid = assertSafeIdentifier(teacherUid, 'teacherUid');
+    const state = this._loadIndex();
+    return Object.values(state.files)
+      .filter((f) => f.teacherUid === uid)
+      .map((f) => ({ ...f }));
+  }
+
   deleteFile(teacherUid, fileId) {
     assertDemoOrTestRuntime(this.env);
     const uid = assertSafeIdentifier(teacherUid, 'teacherUid');

@@ -164,7 +164,8 @@ export async function uploadStudyMaterial({
   section = null,
   category = 'Lecture Notes',
   description = '',
-  isPublished = false
+  isPublished = false,
+  uploadSource = 'direct'
 }) {
   if (!file) {
     throw new Error('File is required for study material upload.');
@@ -216,6 +217,9 @@ export async function uploadStudyMaterial({
   }
   // Enforce unpublished state for new uploads
   formData.append('isPublished', String(Boolean(isPublished)));
+  if (uploadSource) {
+    formData.append('uploadSource', uploadSource);
+  }
 
   let response;
   try {
@@ -470,7 +474,8 @@ export async function publishFromDriveFile({
   section = null,
   category = 'Lecture Notes',
   description = '',
-  isYearWide
+  isYearWide,
+  allowCourseworkSubtree = false
 } = {}) {
   if (!subjectId || typeof subjectId !== 'string' || !subjectId.trim()) {
     throw new Error('subjectId is required to publish from Google Drive.');
@@ -491,7 +496,8 @@ export async function publishFromDriveFile({
     section: section ? section.trim() : null,
     category: (category || 'Lecture Notes').trim(),
     description: (description || '').trim(),
-    isYearWide: isYearWide !== undefined ? Boolean(isYearWide) : scope === 'year'
+    isYearWide: isYearWide !== undefined ? Boolean(isYearWide) : scope === 'year',
+    allowCourseworkSubtree: Boolean(allowCourseworkSubtree)
   };
 
   let response;
@@ -701,5 +707,149 @@ export function getMaterialDisplayStatus(material) {
     code: 'unpublished',
     description: 'Deliberately unpublished by faculty. File remains intact in Google Drive.'
   };
+}
+
+/**
+ * Fetches the authenticated teacher's full personal My Drive tree (folders & files).
+ */
+export async function browseDriveTree() {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/drive/browse`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to load My Drive.');
+  }
+  return await response.json();
+}
+
+/**
+ * Creates a virtual folder in the teacher's My Drive workspace.
+ */
+export async function createDriveFolder({ name, parentId = null }) {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/drive/folders`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ name, parentId })
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to create folder.');
+  }
+  const data = await response.json();
+  return data.folder;
+}
+
+/**
+ * Uploads a single file to My Drive (without auto-publishing).
+ */
+export async function uploadDriveFile({ file, parentId = null, relativePath = '' }) {
+  if (!file) throw new Error('File is required.');
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  const formData = new FormData();
+  formData.append('file', file, file.name || 'file');
+  if (parentId) formData.append('parentId', parentId);
+  if (relativePath) formData.append('relativePath', relativePath);
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/drive/files/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: formData
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, `Failed to upload "${file.name || 'file'}".`);
+  }
+  const data = await response.json();
+  return data.file;
+}
+
+/**
+ * Streams a private My Drive file owned by the teacher as a Blob for preview/download.
+ */
+export async function fetchDriveFileBlob(fileId) {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/drive/files/${encodeURIComponent(fileId)}/file`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to load file from My Drive.');
+  }
+  return await response.blob();
+}
+
+/**
+ * Streams a published study material file as a Blob for preview/download.
+ */
+export async function fetchStudyMaterialBlob(materialId) {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/${encodeURIComponent(materialId)}/file`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to load study material file.');
+  }
+  return await response.blob();
+}
+
+/**
+ * Updates an existing published study material's title, description, or linked Drive file.
+ */
+export async function updateStudyMaterial({ materialId, title, description, driveFileId = null }) {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/study-materials/${encodeURIComponent(materialId)}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ title, description, driveFileId })
+    });
+  } catch (err) {
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
+  }
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to update study material.');
+  }
+  const data = await response.json();
+  return data.material;
 }
 
