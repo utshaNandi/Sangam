@@ -101,7 +101,8 @@ export async function handleUploadStudyMaterial(req, res) {
       section,
       category,
       description,
-      isPublished
+      isPublished,
+      uploadSource
     } = req.body || {};
 
     const material = await studyMaterialService.uploadStudyMaterial({
@@ -120,7 +121,8 @@ export async function handleUploadStudyMaterial(req, res) {
         section,
         category,
         description,
-        isPublished: isPublished === undefined ? true : (isPublished === true || isPublished === 'true')
+        isPublished: isPublished === undefined ? true : (isPublished === true || isPublished === 'true'),
+        uploadSource
       }
     });
 
@@ -254,6 +256,133 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
 });
 
 /**
+ * GET /api/study-materials/drive/browse
+ * Lists the authenticated teacher's full personal My Drive tree (folders & files).
+ */
+router.get('/drive/browse', verifyFirebaseToken, async (req, res) => {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: User identity could not be verified.' });
+    }
+    const result = await studyMaterialService.browseDriveTree({ callerUid });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    console.error('[StudyMaterialRoutes] Drive browse failed:', error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_BROWSE_FAILED',
+      error: error.message
+    });
+  }
+});
+
+/**
+ * POST /api/study-materials/drive/folders
+ * Creates a virtual folder inside the teacher's My Drive workspace.
+ */
+router.post('/drive/folders', verifyFirebaseToken, async (req, res) => {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: User identity could not be verified.' });
+    }
+    const { name, parentId } = req.body || {};
+    const folder = await studyMaterialService.createDriveFolder({
+      callerUid,
+      name,
+      parentId: parentId || null
+    });
+    return res.status(201).json({ success: true, folder });
+  } catch (error) {
+    console.error('[StudyMaterialRoutes] Create Drive folder failed:', error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FOLDER_CREATE_FAILED',
+      error: error.message
+    });
+  }
+});
+
+/**
+ * POST /api/study-materials/drive/files/upload
+ * Uploads a single file into the teacher's My Drive workspace without auto-publishing.
+ */
+router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileUpload, assertNoIdentitySpoofing, async (req, res) => {
+  const file = req.file;
+  if (!file) {
+    return res.status(400).json({
+      success: false,
+      code: 'MISSING_FILE',
+      error: 'Missing file: Attachment is required in form-data field "file".'
+    });
+  }
+  try {
+    const validated = await validateStudyMaterialFile(file, {
+      maxSizeBytes: MAX_STUDY_MATERIAL_FILE_SIZE
+    });
+    const fileBuffer = await fs.promises.readFile(file.path);
+    const { parentId, relativePath } = req.body || {};
+    const uploaded = await studyMaterialService.uploadDriveFile({
+      callerUid: req.userId,
+      fileBuffer,
+      originalFileName: validated.originalFileName,
+      fileSize: validated.fileSize,
+      mimeType: validated.mimeType,
+      parentId: parentId || null,
+      relativePath: relativePath || ''
+    });
+    return res.status(201).json({ success: true, file: uploaded });
+  } catch (error) {
+    console.error('[StudyMaterialRoutes] Drive file upload failed:', error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FILE_UPLOAD_FAILED',
+      error: error.message
+    });
+  } finally {
+    cleanupTempFiles(file);
+  }
+});
+
+/**
+ * GET /api/study-materials/drive/files/:fileId/file
+ * GET /api/study-materials/drive/files/:fileId/download
+ * Streams a private file owned by the authenticated teacher from My Drive.
+ */
+const handleStreamDriveFile = async (req, res) => {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: User identity could not be verified.' });
+    }
+    const { fileBuffer, fileName, mimeType } = await studyMaterialService.getDriveFile({
+      callerUid,
+      fileId: req.params.fileId
+    });
+    res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+    res.setHeader('Content-Length', fileBuffer.length);
+    const safeName = sanitizeHeaderFilename(fileName, 'document');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeName)}`
+    );
+    res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
+    return res.send(fileBuffer);
+  } catch (error) {
+    console.error('[StudyMaterialRoutes] Drive file stream failed:', error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FILE_STREAM_FAILED',
+      error: error.message
+    });
+  }
+};
+
+router.get('/drive/files/:fileId/file', verifyFirebaseToken, handleStreamDriveFile);
+router.get('/drive/files/:fileId/download', verifyFirebaseToken, handleStreamDriveFile);
+
+/**
  * POST /api/study-materials/publish-from-drive
  * Publishes an existing Google Drive file as a study material without duplicating it.
  * Protected by verifyFirebaseToken.
@@ -277,7 +406,8 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
       section,
       category,
       description,
-      isYearWide
+      isYearWide,
+      allowCourseworkSubtree
     } = req.body || {};
 
     const material = await studyMaterialService.publishFromDriveFile({
@@ -290,7 +420,8 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
       section,
       category,
       description,
-      isYearWide
+      isYearWide,
+      allowCourseworkSubtree: Boolean(allowCourseworkSubtree)
     });
 
     return res.status(201).json({
@@ -589,6 +720,45 @@ router.post('/:materialId/unpublish', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UNPUBLISH_FAILED',
+      error: error.message
+    });
+  }
+});
+
+/**
+ * PATCH /api/study-materials/:materialId
+ * Updates a published study material's title, description, or linked Drive file.
+ * Protected by verifyFirebaseToken (authoring teacher or Director only).
+ */
+router.patch('/:materialId', verifyFirebaseToken, async (req, res) => {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: User identity could not be verified.'
+      });
+    }
+
+    const { title, description, driveFileId } = req.body || {};
+    const material = await studyMaterialService.updateStudyMaterial({
+      callerUid,
+      materialId: req.params.materialId,
+      title,
+      description,
+      driveFileId: driveFileId || null
+    });
+
+    return res.json({
+      success: true,
+      message: 'Study material updated successfully.',
+      material
+    });
+  } catch (error) {
+    console.error('[StudyMaterialRoutes] Update failed:', error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'MATERIAL_UPDATE_FAILED',
       error: error.message
     });
   }
