@@ -122,8 +122,10 @@ test('3. evaluateFacultyAllocationEligibility enforces UID, role, institution, a
   assert.equal(okRes.eligible, true);
   assert.equal(okRes.uid, 'fac_1');
 
-  // Legacy teacher role allowed when active + matching institution
-  assert.equal(evaluateFacultyAllocationEligibility({ ...valid, role: 'teacher' }, INST).eligible, true);
+  // Canonical contract: only 'faculty' is eligible for allocations (aligned with firestore.rules, InteractiveBook, and Director queries)
+  assert.equal(evaluateFacultyAllocationEligibility({ ...valid, role: 'teacher' }, INST).eligible, false);
+  // Active canonical faculty remains eligible (case/whitespace normalized)
+  assert.equal(evaluateFacultyAllocationEligibility({ ...valid, role: ' Faculty ' }, INST).eligible, true);
 
   // Missing / invalid UID
   assert.equal(evaluateFacultyAllocationEligibility({ ...valid, uid: '   ', id: '' }, INST).eligible, false);

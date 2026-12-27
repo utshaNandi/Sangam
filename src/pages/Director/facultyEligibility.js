@@ -143,7 +143,7 @@ export function isAllocationEligible(alloc) {
  *
  * Requires:
  * - Valid plain record with non-empty UID
- * - Role strictly 'faculty' (or legacy 'teacher')
+ * - Role strictly 'faculty' (matching firestore.rules isValidUserSchema / isAuthorizedFaculty)
  * - Valid matching institution (non-empty, exact trimmed match with Director institution)
  * - Explicit 'active' status with no contradictory inactive/revoked flags
  */
@@ -170,7 +170,7 @@ export function evaluateFacultyAllocationEligibility(faculty, directorInstitutio
   }
 
   const role = typeof faculty.role === 'string' ? faculty.role.trim().toLowerCase() : '';
-  if (role !== 'faculty' && role !== 'teacher') {
+  if (role !== 'faculty') {
     return {
       eligible: false,
       uid,

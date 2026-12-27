@@ -156,6 +156,105 @@ service cloud.firestore {
       return ('institution' in data) && data.institution is string && data.institution.matches('.*\\S.*') && data.institution.size() <= 100;
     }
 
+    // ===============================================================
+    // Teacher Allocation Authorization & Validation Helpers
+    // ===============================================================
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.matches('.*\\S.*') && val.size() <= maxLen;
+    }
+
+    function isValidScopeSegment(val, maxLen) {
+      return isNonEmptyString(val, maxLen) &&
+             !val.matches('.*/.*') &&
+             val == val.trim();
+    }
+
+    function isNonEmptyTimestampOrFlag(val) {
+      return val != null && val != false && (!(val is string) || val.trim().size() > 0);
+    }
+
+    // Reject records carrying contradictory revocation/deactivation indicators
+    function hasNoDisqualifyingFlags(data) {
+      return !('revoked' in data && data.revoked == true) &&
+             !('deleted' in data && data.deleted == true) &&
+             !('inactive' in data && data.inactive == true) &&
+             !('suspended' in data && data.suspended == true) &&
+             !('disabled' in data && data.disabled == true) &&
+             !('revokedAt' in data && isNonEmptyTimestampOrFlag(data.revokedAt)) &&
+             !('deletedAt' in data && isNonEmptyTimestampOrFlag(data.deletedAt));
+    }
+
+    // Verify caller is an active, whitelisted, non-disqualified Director with a valid institution
+    function isAllocationManagingDirector() {
+      return isAuthorizedDirector() &&
+             hasValidInstitution(getDirectorData()) &&
+             hasNoDisqualifyingFlags(getDirectorData());
+    }
+
+    // Verify target faculty user profile is active, non-disqualified, role-locked, and same-institution
+    function isEligibleFacultyProfile(fac, teacherUid, directorInstitution) {
+      return ('role' in fac) && fac.role is string && fac.role == 'faculty' &&
+             ('status' in fac) && fac.status is string && fac.status == 'active' &&
+             hasNoDisqualifyingFlags(fac) &&
+             (!('uid' in fac) || (fac.uid is string && fac.uid == teacherUid)) &&
+             hasValidInstitution(fac) && fac.institution == directorInstitution &&
+             ('email' in fac) && isValidEmail(fac.email);
+    }
+
+    // Verify target teacher exists, has an eligible active faculty profile, and is pre-authorized
+    function isEligibleFacultyForAllocation(teacherUid, directorInstitution) {
+      let facPath = /databases/$(database)/documents/users/$(teacherUid);
+      return exists(facPath) &&
+             isEligibleFacultyProfile(get(facPath).data, teacherUid, directorInstitution) &&
+             isPreAuthorizedStaff(get(facPath).data.email.lower(), 'faculty');
+    }
+
+    // Match canonical 4-part or legacy 3-part teacher_allocations document ID format
+    function matchesAllocationDocId(allocId, data) {
+      return (('department' in data) && data.department is string &&
+              allocId == data.teacherUid + '_' + data.department + '_' + data.year + '_' + data.section) ||
+             allocId == data.teacherUid + '_' + data.year + '_' + data.section;
+    }
+
+    // Strict create schema validation for teacher_allocations
+    function isValidAllocationCreateSchema(data, allocId, directorInstitution) {
+      let allowed = ['teacherUid', 'institution', 'department', 'year', 'section', 'authorized', 'createdAt', 'createdBy'];
+      let required = ['teacherUid', 'institution', 'department', 'year', 'section', 'authorized'];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(required) &&
+             isValidScopeSegment(data.teacherUid, 128) &&
+             isValidScopeSegment(data.institution, 100) &&
+             data.institution == directorInstitution &&
+             isValidScopeSegment(data.department, 100) &&
+             isValidScopeSegment(data.year, 50) &&
+             isValidScopeSegment(data.section, 50) &&
+             data.authorized is bool &&
+             (!('createdAt' in data) || isNonEmptyString(data.createdAt, 50)) &&
+             (!('createdBy' in data) || (data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128)) &&
+             matchesAllocationDocId(allocId, data);
+    }
+
+    // Strict update schema validation for teacher_allocations (prevents scope/legacy field mutation or injection)
+    function isValidAllocationUpdateSchema(data, existing, allocId, directorInstitution) {
+      let affected = data.diff(existing).affectedKeys();
+      return hasValidInstitution(existing) &&
+             existing.institution == directorInstitution &&
+             affected.hasOnly(['authorized', 'updatedAt', 'updatedBy']) &&
+             ('authorized' in data) && data.authorized is bool &&
+             (!affected.hasAny(['updatedAt']) || (('updatedAt' in data) && isNonEmptyString(data.updatedAt, 50))) &&
+             (!affected.hasAny(['updatedBy']) || (('updatedBy' in data) && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128)) &&
+             (data.authorized == false ||
+              (hasNoDisqualifyingFlags(data) &&
+               (!('status' in data) || data.status == 'active') &&
+               ('teacherUid' in existing) && isValidScopeSegment(existing.teacherUid, 128) &&
+               isValidScopeSegment(existing.institution, 100) &&
+               (!('department' in existing) || isValidScopeSegment(existing.department, 100)) &&
+               ('year' in existing) && isValidScopeSegment(existing.year, 50) &&
+               ('section' in existing) && isValidScopeSegment(existing.section, 50) &&
+               matchesAllocationDocId(allocId, existing)));
+    }
+
     function isStudentAuthorizedForClass(institution, department, year, section) {
       let student = getStudentData();
       return isAuthorizedStudent() &&
@@ -441,44 +540,30 @@ service cloud.firestore {
     match /teacher_allocations/{allocId} {
       // Directors can read only allocations within their authorized institution (handles non-existent doc safely)
       // Faculty can read only their own assigned allocations within their authorized institution
-      allow get: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution))) ||
-                    (isAuthorizedFaculty() && hasValidInstitution(getFacultyData()) && resource != null && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
+      allow get: if (isAllocationManagingDirector() && (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution))) ||
+                    (isAuthorizedFaculty() && hasNoDisqualifyingFlags(getFacultyData()) && hasValidInstitution(getFacultyData()) && resource != null && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
-      allow list: if (isAuthorizedDirector() && hasValidInstitution(getDirectorData()) && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
-                     (isAuthorizedFaculty() && hasValidInstitution(getFacultyData()) && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
+      allow list: if (isAllocationManagingDirector() && hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution) ||
+                     (isAuthorizedFaculty() && hasNoDisqualifyingFlags(getFacultyData()) && hasValidInstitution(getFacultyData()) && resource.data.teacherUid == request.auth.uid && hasValidInstitution(resource.data) && resource.data.institution == getFacultyData().institution);
 
-      // Only authorized Director can manage teacher allocations within their institution
-      allow create: if isAuthorizedDirector() &&
-                       (allocId == request.resource.data.teacherUid + '_' + request.resource.data.department + '_' + request.resource.data.year + '_' + request.resource.data.section ||
-                        allocId == request.resource.data.teacherUid + '_' + request.resource.data.year + '_' + request.resource.data.section) &&
-                       request.resource.data.keys().hasOnly(['teacherUid', 'institution', 'department', 'year', 'section', 'authorized', 'createdAt', 'createdBy']) &&
-                       request.resource.data.keys().hasAll(['teacherUid', 'institution', 'department', 'year', 'section', 'authorized']) &&
-                       request.resource.data.teacherUid is string && request.resource.data.teacherUid.size() > 0 &&
-                       request.resource.data.institution is string && request.resource.data.institution.size() > 0 &&
-                       request.resource.data.department is string && request.resource.data.department.size() > 0 &&
-                       request.resource.data.year is string && request.resource.data.year.size() > 0 &&
-                       request.resource.data.section is string && request.resource.data.section.size() > 0 &&
-                       request.resource.data.authorized is bool &&
-                       hasValidInstitution(getDirectorData()) &&
-                       request.resource.data.institution == getDirectorData().institution;
+      // Only active, whitelisted, non-disqualified Directors can manage teacher allocations within their institution.
+      // Creating an active allocation (authorized == true) strictly requires an eligible, active, pre-authorized
+      // faculty profile in the same institution (max 6 document reads total).
+      allow create: if isAllocationManagingDirector() &&
+                       isValidAllocationCreateSchema(request.resource.data, allocId, getDirectorData().institution) &&
+                       (request.resource.data.authorized == false ||
+                        isEligibleFacultyForAllocation(request.resource.data.teacherUid, getDirectorData().institution));
 
-      allow update: if isAuthorizedDirector() &&
-                       (allocId == request.resource.data.teacherUid + '_' + request.resource.data.department + '_' + request.resource.data.year + '_' + request.resource.data.section ||
-                        allocId == request.resource.data.teacherUid + '_' + request.resource.data.year + '_' + request.resource.data.section) &&
-                       request.resource.data.keys().hasOnly(['teacherUid', 'institution', 'department', 'year', 'section', 'authorized', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
-                       request.resource.data.authorized is bool &&
-                       request.resource.data.teacherUid == resource.data.teacherUid &&
-                       request.resource.data.institution == resource.data.institution &&
-                       request.resource.data.year == resource.data.year &&
-                       request.resource.data.section == resource.data.section &&
-                       (!('department' in resource.data) || request.resource.data.department == resource.data.department) &&
-                       hasValidInstitution(getDirectorData()) &&
-                       hasValidInstitution(resource.data) &&
-                       resource.data.institution == getDirectorData().institution &&
-                       request.resource.data.institution == getDirectorData().institution;
+      // Strict diff locks all scope/identity/legacy fields immutable.
+      // Revocation (authorized == false) is permitted for orphaned/inactive/legacy allocations in the Director's institution (max 3 reads).
+      // Activation/maintenance (authorized == true) requires no disqualifying flags, valid scope/doc ID, and eligible target faculty (max 6 reads).
+      allow update: if isAllocationManagingDirector() &&
+                       isValidAllocationUpdateSchema(request.resource.data, resource.data, allocId, getDirectorData().institution) &&
+                       (request.resource.data.authorized == false ||
+                        isEligibleFacultyForAllocation(resource.data.teacherUid, getDirectorData().institution));
 
-      allow delete: if isAuthorizedDirector() &&
-                       hasValidInstitution(getDirectorData()) &&
+      // Active, whitelisted, non-disqualified Directors may delete allocations (including obsolete/orphaned records) in their institution (max 3 reads).
+      allow delete: if isAllocationManagingDirector() &&
                        (resource == null || (hasValidInstitution(resource.data) && resource.data.institution == getDirectorData().institution));
     }
 

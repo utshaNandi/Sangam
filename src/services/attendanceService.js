@@ -1118,10 +1118,39 @@ export function calculateAttendanceMetrics(periodData = {}, options = {}) {
   };
 }
 
+function normalizeAllocationField(value, fieldLabel, maxLen) {
+  if (typeof value !== 'string') {
+    throw createClientValidationError(
+      'invalid-argument',
+      `${fieldLabel} must be a non-empty string.`
+    );
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw createClientValidationError(
+      'invalid-argument',
+      `${fieldLabel} cannot be empty or whitespace.`
+    );
+  }
+  if (trimmed.length > maxLen) {
+    throw createClientValidationError(
+      'invalid-argument',
+      `${fieldLabel} exceeds maximum length of ${maxLen} characters.`
+    );
+  }
+  if (trimmed.includes('/')) {
+    throw createClientValidationError(
+      'invalid-argument',
+      `${fieldLabel} contains an invalid path separator ('/').`
+    );
+  }
+  return trimmed;
+}
+
 /**
  * Creates a teacher class allocation document in Firestore.
- * Callable ONLY by an authorized Director (enforced by firestore.rules).
- * 
+ * Callable ONLY by an authorized active Director (enforced by firestore.rules).
+ *
  * Document ID canonical format: {teacherUid}_{department}_{year}_{section}
  * Supports legacy format {teacherUid}_{year}_{section} for backward compatibility.
  * Fields required: teacherUid, institution, department, year, section, authorized
@@ -1138,14 +1167,23 @@ export async function createTeacherAllocation({
     throw new Error('All allocation fields (teacherUid, institution, department, year, section) are required.');
   }
 
-  const allocId = `${teacherUid}_${department}_${year}_${section}`;
+  const cleanTeacherUid = normalizeAllocationField(teacherUid, 'teacherUid', 128);
+  const cleanInstitution = normalizeAllocationField(institution, 'institution', 100);
+  const cleanDepartment = normalizeAllocationField(department, 'department', 100);
+  const cleanYear = normalizeAllocationField(year, 'year', 50);
+  const cleanSection = normalizeAllocationField(section, 'section', 50);
+  const cleanDirectorUid = directorUid !== undefined && directorUid !== null && directorUid !== ''
+    ? normalizeAllocationField(directorUid, 'directorUid', 128)
+    : '';
+
+  const allocId = `${cleanTeacherUid}_${cleanDepartment}_${cleanYear}_${cleanSection}`;
   const allocRef = doc(dbInstance, 'teacher_allocations', allocId);
 
   // Check for genuine duplicate allocation on canonical document ID
   try {
     const existingSnap = await getDoc(allocRef);
     if (existingSnap.exists() && existingSnap.data()?.authorized !== false) {
-      throw new Error(`This faculty member is already allocated to ${department} • ${year} • ${section}.`);
+      throw new Error(`This faculty member is already allocated to ${cleanDepartment} • ${cleanYear} • ${cleanSection}.`);
     }
   } catch (checkErr) {
     if (checkErr.message?.includes('already allocated')) {
@@ -1156,11 +1194,11 @@ export async function createTeacherAllocation({
 
   // Also check legacy doc ID for true duplicate (same faculty, year, section, and department)
   try {
-    const legacyAllocId = `${teacherUid}_${year}_${section}`;
+    const legacyAllocId = `${cleanTeacherUid}_${cleanYear}_${cleanSection}`;
     const legacyRef = doc(dbInstance, 'teacher_allocations', legacyAllocId);
     const legacySnap = await getDoc(legacyRef);
-    if (legacySnap.exists() && legacySnap.data()?.authorized !== false && legacySnap.data()?.department === department) {
-      throw new Error(`This faculty member is already allocated to ${department} • ${year} • ${section}.`);
+    if (legacySnap.exists() && legacySnap.data()?.authorized !== false && legacySnap.data()?.department === cleanDepartment) {
+      throw new Error(`This faculty member is already allocated to ${cleanDepartment} • ${cleanYear} • ${cleanSection}.`);
     }
   } catch (legacyCheckErr) {
     if (legacyCheckErr.message?.includes('already allocated')) {
@@ -1170,22 +1208,29 @@ export async function createTeacherAllocation({
   }
 
   const payload = {
-    teacherUid,
-    institution,
-    department,
-    year,
-    section,
+    teacherUid: cleanTeacherUid,
+    institution: cleanInstitution,
+    department: cleanDepartment,
+    year: cleanYear,
+    section: cleanSection,
     authorized: true,
     createdAt: new Date().toISOString()
   };
-  if (directorUid) {
-    payload.createdBy = directorUid;
+  if (cleanDirectorUid) {
+    payload.createdBy = cleanDirectorUid;
   }
 
   try {
     await setDoc(allocRef, payload);
   } catch (writeErr) {
     console.error(`[AllocationDiagnostic] Allocation write failed: op=setDoc(teacher_allocations), code=${writeErr?.code || 'unknown'}`);
+    if (writeErr?.code === 'permission-denied') {
+      const err = new Error(
+        'Allocation denied: Only an active, authorized Director may allocate an eligible, active, pre-authorized faculty member belonging to the same institution.'
+      );
+      err.code = 'permission-denied';
+      throw err;
+    }
     throw writeErr;
   }
 
@@ -1194,13 +1239,25 @@ export async function createTeacherAllocation({
 
 /**
  * Removes/revokes a teacher class allocation document.
- * Callable ONLY by an authorized Director (enforced by firestore.rules).
+ * Callable ONLY by an authorized active Director (enforced by firestore.rules).
  */
 export async function deleteTeacherAllocation(allocId, dbInstance = db) {
-  if (!allocId) return;
-  const allocRef = doc(dbInstance, 'teacher_allocations', allocId);
-  await deleteDoc(allocRef);
-  return allocId;
+  const cleanAllocId = typeof allocId === 'string' ? allocId.trim() : '';
+  if (!cleanAllocId) return;
+  const allocRef = doc(dbInstance, 'teacher_allocations', cleanAllocId);
+  try {
+    await deleteDoc(allocRef);
+  } catch (deleteErr) {
+    if (deleteErr?.code === 'permission-denied') {
+      const err = new Error(
+        'Revocation denied: Only an active, authorized Director may remove allocations belonging to their institution.'
+      );
+      err.code = 'permission-denied';
+      throw err;
+    }
+    throw deleteErr;
+  }
+  return cleanAllocId;
 }
 
 /**
