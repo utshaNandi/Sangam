@@ -72,7 +72,7 @@ const monthNames = ["January", "February", "March", "April", "May", "June", "Jul
 const monthAbbrs = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const dayNamesFull = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-export default function DashboardHome({ onNavigate, userProfile, allocations = [], isLoadingAllocations = false, onOpenStudentList, onOpenAnnouncement }) {
+export default function DashboardHome({ onNavigate, userProfile, allocations = [], isLoadingAllocations = false, onOpenStudentList, onOpenAnnouncement, onOpenAssignment }) {
   const effectiveAllocations = useMemo(() => {
     if (Array.isArray(allocations) && allocations.length > 0) {
       return allocations;
@@ -802,6 +802,7 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
                 onNavigate={onNavigate}
                 onOpenStudentList={onOpenStudentList}
                 onOpenAnnouncement={onOpenAnnouncement}
+                onOpenAssignment={onOpenAssignment}
               />
             </InteractiveDotCanvas>
           </div>

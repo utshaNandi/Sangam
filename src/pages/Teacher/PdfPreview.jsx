@@ -1,6 +1,16 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import {
+  decodeDataUrlToBytes,
+  getCacheKeyForAttachmentUrl,
+  isProtectedApiAttachmentUrl,
+  isSafeAttachmentUrl
+} from '../../utils/announcementAttachments.js';
+import {
+  downloadAnnouncementAttachment,
+  fetchAnnouncementAttachmentBytes
+} from '../../services/announcementService.js';
 
 // Initialize PDF.js worker using Vite's resolved asset URL once
 if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -14,7 +24,7 @@ if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
 // ---------------------------------------------------------------------------
 const docPromiseCache = new Map();
 const page1SnapshotCache = new Map();
-const MAX_CACHE_ENTRIES = 20;
+const MAX_CACHE_ENTRIES = 12;
 
 function trimCache(map) {
   if (map.size > MAX_CACHE_ENTRIES) {
@@ -28,29 +38,45 @@ function trimCache(map) {
  * Avoids repeated network fetches and re-parsing.
  */
 export function getCachedPdfDocument(url) {
-  if (docPromiseCache.has(url)) {
-    return docPromiseCache.get(url);
+  const cacheKey = typeof url === 'string' ? getCacheKeyForAttachmentUrl(url) : url;
+  if (docPromiseCache.has(cacheKey)) {
+    return docPromiseCache.get(cacheKey);
   }
 
-  let docSource;
+  let promise;
   if (typeof url === 'string') {
-    docSource = { url };
+    const trimmed = url.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('data:application/pdf;base64,')) {
+      try {
+        const bytes = decodeDataUrlToBytes(trimmed);
+        promise = pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    } else if (isProtectedApiAttachmentUrl(trimmed)) {
+      promise = fetchAnnouncementAttachmentBytes(trimmed).then((bytes) =>
+        pdfjsLib.getDocument({ data: bytes.slice() }).promise
+      );
+    } else {
+      promise = pdfjsLib.getDocument({ url: trimmed }).promise;
+    }
   } else if (
     url instanceof ArrayBuffer ||
     (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(url))
   ) {
-    docSource = { data: url };
+    promise = pdfjsLib.getDocument({ data: url }).promise;
   } else {
-    docSource = url;
+    promise = pdfjsLib.getDocument(url).promise;
   }
 
-  const promise = pdfjsLib.getDocument(docSource).promise.catch((err) => {
+  promise = promise.catch((err) => {
     // Evict on failure so retry is possible
-    docPromiseCache.delete(url);
+    docPromiseCache.delete(cacheKey);
     throw err;
   });
 
-  docPromiseCache.set(url, promise);
+  docPromiseCache.set(cacheKey, promise);
   trimCache(docPromiseCache);
   return promise;
 }
@@ -61,10 +87,11 @@ export function getCachedPdfDocument(url) {
  */
 export function preloadPdf(url) {
   if (!url || typeof window === 'undefined') return;
+  const cacheKey = typeof url === 'string' ? getCacheKeyForAttachmentUrl(url) : url;
 
   getCachedPdfDocument(url)
     .then(async (doc) => {
-      if (page1SnapshotCache.has(url)) return;
+      if (page1SnapshotCache.has(cacheKey)) return;
 
       try {
         const page = await doc.getPage(1);
@@ -89,7 +116,7 @@ export function preloadPdf(url) {
           await page.render({ canvasContext: ctx, viewport, intent: 'display' }).promise;
 
           const dataUrl = offscreen.toDataURL('image/webp', 0.92);
-          page1SnapshotCache.set(url, {
+          page1SnapshotCache.set(cacheKey, {
             dataUrl,
             cssWidth: Math.floor(unscaledViewport.width * fitScale),
             cssHeight: Math.floor(unscaledViewport.height * fitScale),
@@ -113,15 +140,21 @@ export function preloadPdf(url) {
 export default function PdfPreview({ url, name, onError }) {
   const containerRef = useRef(null);
   const canvasRef = useRef(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  const cacheKey = typeof url === 'string' ? getCacheKeyForAttachmentUrl(url) : url;
 
   // Check if a warm snapshot already exists in cache for immediate display
-  const initialSnapshot = url ? page1SnapshotCache.get(url) : null;
+  const initialSnapshot = cacheKey ? page1SnapshotCache.get(cacheKey) : null;
 
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(initialSnapshot ? initialSnapshot.numPages : 0);
   const [currentPage, setCurrentPage] = useState(1);
   const [isLoading, setIsLoading] = useState(!initialSnapshot);
   const [hasError, setHasError] = useState(false);
+  const [errorReason, setErrorReason] = useState('');
+  const [retryCount, setRetryCount] = useState(0);
   const [renderReady, setRenderReady] = useState(!!initialSnapshot);
 
   const currentRenderTaskRef = useRef(null);
@@ -131,7 +164,7 @@ export default function PdfPreview({ url, name, onError }) {
 
   // 1. Immediately paint cached snapshot on first render (0ms delay)
   useLayoutEffect(() => {
-    const cached = url ? page1SnapshotCache.get(url) : null;
+    const cached = cacheKey ? page1SnapshotCache.get(cacheKey) : null;
     if (cached && canvasRef.current && currentPage === 1) {
       const canvas = canvasRef.current;
       const img = new Image();
@@ -150,25 +183,27 @@ export default function PdfPreview({ url, name, onError }) {
       };
       img.src = cached.dataUrl;
     }
-  }, [url, currentPage]);
+  }, [url, cacheKey, currentPage]);
 
-  // 2. Load and cache the PDF document
+  // 2. Load and cache the PDF document (stable across parent re-renders via onErrorRef)
   useEffect(() => {
     let isCancelled = false;
     activeUrlRef.current = url;
 
-    const cached = page1SnapshotCache.get(url);
+    const cached = cacheKey ? page1SnapshotCache.get(cacheKey) : null;
     if (!cached) {
       setIsLoading(true);
       setRenderReady(false);
     }
     setHasError(false);
+    setErrorReason('');
     setCurrentPage(1);
 
     if (!url) {
       setIsLoading(false);
       setHasError(true);
-      onError?.();
+      setErrorReason('missing');
+      onErrorRef.current?.();
       return;
     }
 
@@ -184,7 +219,8 @@ export default function PdfPreview({ url, name, onError }) {
         console.warn('PDF load error:', err);
         setIsLoading(false);
         setHasError(true);
-        onError?.(err);
+        setErrorReason(err?.message || 'load_failed');
+        onErrorRef.current?.(err);
       });
 
     return () => {
@@ -198,7 +234,7 @@ export default function PdfPreview({ url, name, onError }) {
         currentRenderTaskRef.current = null;
       }
     };
-  }, [url, onError]);
+  }, [url, cacheKey, retryCount]);
 
   // 3. Render the current page onto the canvas scaled proportionally
   const renderPage = useCallback(async () => {
@@ -227,9 +263,9 @@ export default function PdfPreview({ url, name, onError }) {
 
       containerDimensionsRef.current = { width: containerWidth, height: containerHeight };
 
-      // Determine proportional scale to fit within container with clean margin
+      // Determine proportional scale to fit within container with clean padding on all four sides
       const unscaledViewport = page.getViewport({ scale: 1 });
-      const padding = 16;
+      const padding = 20;
       const availableWidth = Math.max(80, containerWidth - padding);
       const availableHeight = Math.max(80, containerHeight - padding);
 
@@ -273,10 +309,10 @@ export default function PdfPreview({ url, name, onError }) {
         setIsLoading(false);
 
         // Cache first page snapshot for instant reopen
-        if (currentPage === 1) {
+        if (currentPage === 1 && cacheKey) {
           try {
             const dataUrl = canvas.toDataURL('image/webp', 0.92);
-            page1SnapshotCache.set(thisUrl, {
+            page1SnapshotCache.set(cacheKey, {
               dataUrl,
               cssWidth,
               cssHeight,
@@ -294,7 +330,7 @@ export default function PdfPreview({ url, name, onError }) {
       }
       console.warn('PDF render error:', err);
     }
-  }, [pdfDoc, currentPage, url]);
+  }, [pdfDoc, currentPage, url, cacheKey]);
 
   useEffect(() => {
     if (pdfDoc) {
@@ -357,46 +393,53 @@ export default function PdfPreview({ url, name, onError }) {
     setCurrentPage((prev) => Math.min(numPages, prev + 1));
   };
 
+  const handleRetry = useCallback(() => {
+    if (cacheKey) {
+      docPromiseCache.delete(cacheKey);
+      page1SnapshotCache.delete(cacheKey);
+    }
+    setHasError(false);
+    setErrorReason('');
+    setIsLoading(true);
+    setRetryCount((prev) => prev + 1);
+  }, [cacheKey]);
+
   if (hasError) {
+    const isMissingFile = errorReason === 'missing' || !url;
     return (
-      <div className="flex flex-col items-center justify-center text-center px-6 py-8 max-w-[320px]">
-        <div className="w-12 h-12 rounded-2xl bg-black/[0.05] flex items-center justify-center text-[#3D3C39] mb-3.5">
-          <svg
-            width="22"
-            height="22"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-            <polyline points="14 2 14 8 20 8" />
-          </svg>
-        </div>
-        <div className="text-[14px] font-medium text-[#1E1E1C] break-all line-clamp-2 mb-1">
+      <div className="flex flex-col items-center justify-center text-center px-6 py-8 max-w-[340px]">
+        <div className="text-[13.5px] font-medium text-[#1E1E1C] break-all line-clamp-2 mb-1">
           {name || 'PDF Document'}
         </div>
-        <div className="text-[12px] text-[#7A7873] mb-4">Preview unavailable</div>
-        {url && typeof url === 'string' && (() => {
-          let cleaned = '';
-          for (let i = 0; i < url.length; i++) {
-            const code = url.charCodeAt(i);
-            if (code >= 0x20 && code !== 0x7f) cleaned += url[i];
-          }
-          return /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)|blob:|\/(?!\/)|data:application\/pdf;base64,)/i.test(cleaned.trim());
-        })() && (
-          <a
-            href={url}
-            download={name || 'document.pdf'}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-black/[0.06] hover:bg-black/[0.1] text-[12.5px] font-medium text-[#222220] transition-colors"
-          >
-            <span>Download PDF</span>
-          </a>
-        )}
+        <div className="text-[12px] text-[#7A7873] mb-4">
+          {isMissingFile
+            ? 'Attachment file is missing. Re-publish the announcement to attach it.'
+            : 'Unable to render PDF preview.'}
+        </div>
+        <div className="flex items-center gap-2">
+          {!isMissingFile && (
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-black/[0.08] hover:bg-black/[0.14] text-[12.5px] font-medium text-[#222220] transition-colors cursor-pointer"
+            >
+              <span>Retry</span>
+            </button>
+          )}
+          {url && typeof url === 'string' && isSafeAttachmentUrl(url) && (
+            <button
+              type="button"
+              onClick={() => {
+                downloadAnnouncementAttachment({ url, name: name || 'document.pdf', type: 'application/pdf' }).catch((e) =>
+                  console.warn('PDF download failed:', e)
+                );
+              }}
+              className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-black/[0.06] hover:bg-black/[0.1] text-[12.5px] font-medium text-[#222220] transition-colors cursor-pointer"
+            >
+              <span>Download PDF</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -406,7 +449,7 @@ export default function PdfPreview({ url, name, onError }) {
       {/* Container holding the dynamically scaled Canvas */}
       <div
         ref={containerRef}
-        className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden p-1 relative"
+        className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden p-2 relative"
       >
         {isLoading && !renderReady && (
           <div className="absolute inset-0 flex items-center justify-center">
@@ -416,7 +459,7 @@ export default function PdfPreview({ url, name, onError }) {
 
         <canvas
           ref={canvasRef}
-          className={`rounded-[10px] shadow-[0_4px_20px_rgba(0,0,0,0.08)] border border-black/[0.06] bg-white transition-opacity duration-150 ${
+          className={`rounded-[10px] shadow-[0_4px_20px_rgba(0,0,0,0.08)] bg-white transition-opacity duration-150 ${
             renderReady ? 'opacity-100' : 'opacity-0'
           }`}
           style={{
@@ -454,7 +497,7 @@ export default function PdfPreview({ url, name, onError }) {
           </button>
 
           <span className="tabular-nums tracking-tight">
-            {currentPage} of {numPages}
+            {currentPage} / {numPages}
           </span>
 
           <button

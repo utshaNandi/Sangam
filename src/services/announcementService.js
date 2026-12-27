@@ -1,4 +1,10 @@
 import { auth } from '../firebase/config.js';
+import {
+  decodeDataUrlToBytes,
+  isProtectedApiAttachmentUrl,
+  isSafeAttachmentUrl,
+  triggerBlobDownload
+} from '../utils/announcementAttachments.js';
 
 /**
  * Returns the configured Express backend base URL.
@@ -200,28 +206,58 @@ export async function postAnnouncement({
   const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
 
-  const payload = {
-    title: title?.trim(),
-    content: content?.trim(),
-    scopeType,
-    department: department?.trim(),
-    year: year?.trim(),
-    section: section?.trim(),
-    priority: priority === 'urgent' ? 'urgent' : 'normal',
-    category: category?.trim() || 'general',
-    attachments: Array.isArray(attachments) ? attachments : []
-  };
+  const rawAttachments = Array.isArray(attachments) ? attachments : [];
+  const fileEntries = rawAttachments.filter((att) => att && (typeof File !== 'undefined' && att.file instanceof File || (typeof Blob !== 'undefined' && att.file instanceof Blob)));
+  const nonFileAttachments = rawAttachments.filter((att) => !fileEntries.includes(att));
 
   let response;
   try {
-    response = await fetch(`${apiBase}/api/announcements`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify(payload)
-    });
+    if (fileEntries.length > 0 && typeof FormData !== 'undefined') {
+      const formData = new FormData();
+      formData.append('title', title?.trim() || '');
+      formData.append('content', content?.trim() || '');
+      formData.append('scopeType', scopeType);
+      if (department?.trim()) formData.append('department', department.trim());
+      if (year?.trim()) formData.append('year', year.trim());
+      if (section?.trim()) formData.append('section', section.trim());
+      formData.append('priority', priority === 'urgent' ? 'urgent' : 'normal');
+      formData.append('category', category?.trim() || 'general');
+      if (nonFileAttachments.length > 0) {
+        formData.append('attachments', JSON.stringify(nonFileAttachments));
+      }
+      for (const att of fileEntries) {
+        formData.append('files', att.file, att.name || att.file.name || 'attachment.pdf');
+      }
+
+      response = await fetch(`${apiBase}/api/announcements`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`
+        },
+        body: formData
+      });
+    } else {
+      const payload = {
+        title: title?.trim(),
+        content: content?.trim(),
+        scopeType,
+        department: department?.trim(),
+        year: year?.trim(),
+        section: section?.trim(),
+        priority: priority === 'urgent' ? 'urgent' : 'normal',
+        category: category?.trim() || 'general',
+        attachments: nonFileAttachments
+      };
+
+      response = await fetch(`${apiBase}/api/announcements`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(payload)
+      });
+    }
   } catch (netErr) {
     if (netErr?.message?.includes('Failed to fetch') || netErr?.name === 'TypeError') {
       throw new Error('Unable to connect to the backend API server. Please verify the Express backend is running (e.g. node server.js) and accessible.', { cause: netErr });
@@ -263,6 +299,107 @@ export async function postAnnouncement({
   }
 
   return result;
+}
+
+/**
+ * Fetches an announcement attachment as a Blob (injecting Authorization header
+ * for protected backend routes and decoding inline data URIs reliably).
+ */
+export async function fetchAnnouncementAttachmentBlob(attachment) {
+  const rawUrl = typeof attachment === 'string' ? attachment : attachment?.url;
+  const fallbackMime = (typeof attachment === 'object' && attachment?.type) || 'application/pdf';
+  if (!rawUrl || !isSafeAttachmentUrl(rawUrl)) {
+    throw new Error('Attachment URL is missing or unsafe.');
+  }
+
+  const lower = rawUrl.trim().toLowerCase();
+  if (lower.startsWith('data:')) {
+    const mimeMatch = rawUrl.match(/^data:([^;]+);base64,/i);
+    const mime = mimeMatch ? mimeMatch[1].toLowerCase() : fallbackMime;
+    const bytes = decodeDataUrlToBytes(rawUrl);
+    return new Blob([bytes], { type: mime });
+  }
+
+  const headers = {};
+  let requestUrl = rawUrl;
+  if (isProtectedApiAttachmentUrl(rawUrl)) {
+    const token = await getAuthToken();
+    headers.Authorization = `Bearer ${token}`;
+    if (rawUrl.startsWith('/')) {
+      requestUrl = `${getApiBaseUrl()}${rawUrl}`;
+    }
+  }
+
+  const res = await fetch(requestUrl, { method: 'GET', headers });
+  if (!res.ok) {
+    let errMsg = `Failed to load attachment (${res.status}).`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.error) errMsg = errBody.error;
+    } catch {
+      // Non-JSON error body
+    }
+    throw new Error(errMsg);
+  }
+  return await res.blob();
+}
+
+/**
+ * Downloads an announcement attachment cleanly across all browsers
+ * (works for authenticated Drive proxy URLs, inline data URIs, and HTTPS links).
+ */
+export async function downloadAnnouncementAttachment(attachment) {
+  if (!attachment?.url || !isSafeAttachmentUrl(attachment.url)) {
+    throw new Error('Attachment is unavailable for download.');
+  }
+  const fileName = attachment.name || 'document.pdf';
+  const rawUrl = attachment.url.trim();
+  const lower = rawUrl.toLowerCase();
+
+  if (lower.startsWith('data:') || isProtectedApiAttachmentUrl(rawUrl) || lower.startsWith('blob:')) {
+    const blob = await fetchAnnouncementAttachmentBlob(attachment);
+    triggerBlobDownload(blob, fileName);
+    return;
+  }
+
+  // External safe HTTPS or static relative URL
+  if (typeof document !== 'undefined') {
+    const link = document.createElement('a');
+    link.href = rawUrl;
+    link.download = fileName;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+}
+
+/**
+ * Fetches raw bytes of an announcement PDF attachment for PDF.js rendering.
+ */
+export async function fetchAnnouncementAttachmentBytes(url) {
+  if (!url || !isSafeAttachmentUrl(url)) {
+    throw new Error('Attachment URL is missing or unsafe.');
+  }
+  const lower = url.trim().toLowerCase();
+  if (lower.startsWith('data:')) {
+    return decodeDataUrlToBytes(url);
+  }
+  const headers = {};
+  let requestUrl = url;
+  if (isProtectedApiAttachmentUrl(url)) {
+    const token = await getAuthToken();
+    headers.Authorization = `Bearer ${token}`;
+    if (url.startsWith('/')) {
+      requestUrl = `${getApiBaseUrl()}${url}`;
+    }
+  }
+  const res = await fetch(requestUrl, { method: 'GET', headers });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch PDF (${res.status}).`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
 }
 
 /**
@@ -503,6 +640,11 @@ export function mapAnnouncementToPanelItem(ann, index = 0) {
     authorRole: ann.authorRole,
     institution: ann.institution,
     department: ann.department,
+    attachments: Array.isArray(ann.attachments)
+      ? ann.attachments
+      : ann.attachment
+      ? [ann.attachment]
+      : [],
     createdAt: ann.createdAt
   };
 }
@@ -698,6 +840,9 @@ export default {
   fetchDashboardAnnouncements,
   postAnnouncement,
   fetchAnnouncementById,
+  fetchAnnouncementAttachmentBlob,
+  fetchAnnouncementAttachmentBytes,
+  downloadAnnouncementAttachment,
   isDirectorOrHodRole,
   isDirectorOrHodAnnouncement,
   filterEligibleDashboardAnnouncements,

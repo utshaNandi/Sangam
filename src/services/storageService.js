@@ -125,6 +125,8 @@ export async function disconnectStorage() {
  * @param {string} params.section - Class section (e.g. "Section C" or "CSE-A")
  * @param {string} params.dueDate - Due date string (YYYY-MM-DD or ISO)
  * @param {string} [params.description] - Optional description
+ * @param {string} [params.subject] - Optional subject name
+ * @param {boolean} [params.checkSimilarity] - Optional similarity check flag
  * @param {string} [params.idempotencyKey] - Optional client-side idempotency key
  * @returns {Promise<{ success: boolean, assignment: Object }>}
  */
@@ -136,6 +138,8 @@ export async function uploadAssignmentPdf({
   section,
   dueDate,
   description = '',
+  subject = '',
+  checkSimilarity = false,
   idempotencyKey = ''
 }) {
   if (!file) {
@@ -207,6 +211,12 @@ export async function uploadAssignmentPdf({
   formData.append('dueDate', dueDate.trim());
   if (description) {
     formData.append('description', description.trim());
+  }
+  if (subject && typeof subject === 'string' && subject.trim()) {
+    formData.append('subject', subject.trim());
+  }
+  if (checkSimilarity) {
+    formData.append('checkSimilarity', 'true');
   }
 
   const headers = {
@@ -625,6 +635,83 @@ export async function getSectionStudents({ department, year, section, institutio
   return await response.json();
 }
 
+/**
+ * Fetches the authenticated teacher-uploaded assignment PDF as a Blob (for inline preview).
+ * Reaches GET /api/assignments/:assignmentId/file.
+ *
+ * @param {string} assignmentId
+ * @returns {Promise<Blob>}
+ */
+export async function fetchAssignmentPdfBlob(assignmentId) {
+  if (!assignmentId) {
+    throw new Error('assignmentId is required.');
+  }
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/assignments/${encodeURIComponent(assignmentId)}/file`, {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+  } catch (netErr) {
+    const err = new Error(`Network error connecting to backend: ${netErr.message}`);
+    err.code = 'SERVER_UNAVAILABLE';
+    throw err;
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+    const err = new Error(errorBody.error || `Failed to load assignment PDF (${response.status})`);
+    err.code = errorBody.code || `HTTP_${response.status}`;
+    err.status = response.status;
+    throw err;
+  }
+
+  return await response.blob();
+}
+
+/**
+ * Fetches an authenticated student submission PDF as a Blob (for inline preview).
+ * Reaches GET /api/submissions/:submissionId/file.
+ *
+ * @param {string} submissionId
+ * @param {string} [overrideToken=null]
+ * @returns {Promise<Blob>}
+ */
+export async function fetchSubmissionPdfBlob(submissionId, overrideToken = null) {
+  if (!submissionId) {
+    throw new Error('submissionId is required.');
+  }
+  const token = await getAuthToken(overrideToken);
+  const apiBase = getApiBaseUrl();
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/submissions/${encodeURIComponent(submissionId)}/file`, {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+  } catch (netErr) {
+    const err = new Error(`Network error connecting to backend: ${netErr.message}`);
+    err.code = 'SERVER_UNAVAILABLE';
+    throw err;
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+    const err = new Error(errorBody.error || `Failed to load submission PDF (${response.status})`);
+    err.code = errorBody.code || `HTTP_${response.status}`;
+    err.status = response.status;
+    throw err;
+  }
+
+  return await response.blob();
+}
+
 export default {
   getApiBaseUrl,
   getStorageStatus,
@@ -636,8 +723,10 @@ export default {
   getAssignmentSubmission,
   getStudentAssignments,
   downloadAssignmentPdf,
+  fetchAssignmentPdfBlob,
   getAssignmentSubmissions,
   downloadSubmissionPdf,
+  fetchSubmissionPdfBlob,
   getSectionStudents
 };
 
