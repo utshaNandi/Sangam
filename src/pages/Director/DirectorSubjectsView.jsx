@@ -3,6 +3,10 @@ import { Icons } from '../Teacher/Icons.jsx';
 import { auth, db } from '../../firebase/config.js';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { deduplicateFacultyRecords } from './studentPartition.js';
+import {
+  evaluateFacultyAllocationEligibility,
+  filterEligibleSubjectTeachers
+} from './facultyEligibility.js';
 import { fetchTeacherAllocations } from '../../services/attendanceService.js';
 import {
   fetchSubjects,
@@ -227,45 +231,17 @@ export default function DirectorSubjectsView({ userProfile, onNavigate, scopedDe
     });
   }, [assignments, searchQuery, selectedDept, selectedYear]);
 
-  // Helper: Find eligible teachers for a specific subject based on teacher_allocations
+  // Helper: Find eligible active teachers for a specific subject based on active teacher_allocations
   const getEligibleTeachersForSubject = (subject) => {
-    if (!subject) return [];
-
-    return facultyList.map(faculty => {
-      const facultyUid = faculty.uid || faculty.id;
-      // Find matching authorized class allocations for this subject's department & year
-      const matchingAllocations = allocationsList.filter(alloc => {
-        const isMatchTeacher = alloc.teacherUid === facultyUid;
-        const isAuth = alloc.authorized !== false;
-        const isMatchDept = isMatchingDepartment(alloc.department, subject.department);
-        const isMatchYr = isMatchingYear(alloc.year, subject.year);
-        return isMatchTeacher && isAuth && isMatchDept && isMatchYr;
-      });
-
-      const allocatedSections = Array.from(new Set(
-        matchingAllocations
-          .map(a => a.section)
-          .filter(Boolean)
-      ));
-
-      const isEligible = matchingAllocations.length > 0;
-
-      // Check if already assigned to this subject
-      const subjectAssignments = assignmentsBySubject.get(subject.id) || [];
-      const currentTeacherAssignments = subjectAssignments.filter(a => a.teacherUid === facultyUid);
-      const isAlreadyAssignedYearWide = currentTeacherAssignments.some(a => a.scope === 'all' || !a.section);
-      const assignedSections = currentTeacherAssignments.map(a => a.section).filter(Boolean);
-
-      return {
-        ...faculty,
-        uid: facultyUid,
-        isEligible,
-        allocatedSections,
-        currentAssignments: currentTeacherAssignments,
-        isAlreadyAssignedYearWide,
-        assignedSections
-      };
-    }).filter(f => f.isEligible);
+    return filterEligibleSubjectTeachers({
+      facultyList,
+      allocationsList,
+      subject,
+      assignmentsBySubject,
+      directorInstitution: institution,
+      isMatchingDepartment,
+      isMatchingYear
+    });
   };
 
   // Handle Create Subject Submission
@@ -359,12 +335,33 @@ export default function DirectorSubjectsView({ userProfile, onNavigate, scopedDe
   // Handle Assign Faculty to Subject
   const handleAssignFaculty = async (targetSubjectId, facultyUid, section) => {
     if (!targetSubjectId || !facultyUid) return;
+    const targetSubject = subjects.find(s => s.id === targetSubjectId) || assignModalSubject;
+    const cleanUid = String(facultyUid).trim();
+    const targetFaculty = facultyList.find(f => ((f?.uid || f?.id || '').trim()) === cleanUid);
+
+    if (!targetFaculty) {
+      setActionError('Selected faculty profile is no longer available. Please refresh and try again.');
+      return;
+    }
+
+    const eligibility = evaluateFacultyAllocationEligibility(targetFaculty, institution);
+    if (!eligibility.eligible) {
+      setActionError(eligibility.reason || 'Selected faculty account is not eligible for subject assignment.');
+      return;
+    }
+
+    const eligibleForSubject = getEligibleTeachersForSubject(targetSubject);
+    if (!eligibleForSubject.some(t => t.uid === cleanUid)) {
+      setActionError('Selected faculty member does not have an active eligible class allocation for this subject.');
+      return;
+    }
+
     setIsAssigningFaculty(true);
     setActionError(null);
     try {
       await assignTeacherToSubject({
         subjectId: targetSubjectId,
-        assignedTeacherUid: facultyUid,
+        assignedTeacherUid: cleanUid,
         section: section || null
       });
 
@@ -1404,12 +1401,17 @@ function AssignFacultyModal({
     }
   }, [subject?.id]);
 
-  if (!isOpen) return null;
-
   const currentSubject = subjects.find(s => s.id === currentSubjectId) || subject;
   const currentAssignments = currentSubject ? (assignmentsBySubject.get(currentSubject.id) || []) : [];
   const eligibleTeachers = currentSubject ? getEligibleTeachers(currentSubject) : [];
   const currentTeacherObj = eligibleTeachers.find(t => t.uid === selectedTeacherUid);
+  const isSelectedTeacherStale = Boolean(isOpen && selectedTeacherUid && !currentTeacherObj);
+  const effectiveSelectedTeacherUid = isSelectedTeacherStale ? '' : selectedTeacherUid;
+  const effectiveFormError = formError || (
+    isSelectedTeacherStale ? 'Previously selected faculty member is no longer eligible for this subject.' : ''
+  );
+
+  if (!isOpen) return null;
 
   const handleAssignSubmit = (e) => {
     e.preventDefault();
@@ -1417,13 +1419,14 @@ function AssignFacultyModal({
       setFormError('Please select a subject first.');
       return;
     }
-    if (!selectedTeacherUid) {
-      setFormError('Please select a faculty member.');
+    if (!effectiveSelectedTeacherUid || !currentTeacherObj) {
+      setFormError('Please select an eligible active faculty member.');
+      setSelectedTeacherUid('');
       return;
     }
 
     setFormError('');
-    onAssign(currentSubject.id, selectedTeacherUid, selectedSection || null);
+    onAssign(currentSubject.id, effectiveSelectedTeacherUid, selectedSection || null);
     setSelectedTeacherUid('');
     setSelectedSection('');
   };
@@ -1460,10 +1463,10 @@ function AssignFacultyModal({
             </div>
           )}
 
-          {(formError || actionError) && (
+          {(effectiveFormError || actionError) && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-semibold flex items-center gap-2">
               <span className="w-4 h-4 bg-rose-500 text-white rounded-full flex items-center justify-center text-[10px] font-bold shrink-0">!</span>
-              <span>{formError || actionError}</span>
+              <span>{effectiveFormError || actionError}</span>
             </div>
           )}
 
@@ -1600,8 +1603,9 @@ function AssignFacultyModal({
                       Select Eligible Faculty Member *
                     </label>
                     <select
-                      value={selectedTeacherUid}
+                      value={effectiveSelectedTeacherUid}
                       onChange={(e) => {
+                        setFormError('');
                         setSelectedTeacherUid(e.target.value);
                         setSelectedSection('');
                       }}
@@ -1659,7 +1663,7 @@ function AssignFacultyModal({
                   <div className="pt-2 flex justify-end">
                     <button
                       type="submit"
-                      disabled={!selectedTeacherUid || isAssigning}
+                      disabled={!effectiveSelectedTeacherUid || !currentTeacherObj || isAssigning}
                       className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#D67756] hover:bg-[#c26444] shadow-sm transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
                     >
                       {isAssigning ? (
