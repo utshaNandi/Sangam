@@ -213,7 +213,11 @@ async function runTestSuite() {
   };
 
   // Seed teacher allocations: Sarah teaches Computer Science, 2nd Year, Section A and 3rd Year, Section C
-  mockDb.store.teacher_allocations = {
+  mockDb.store.authorized_staff = {
+  'sarah.jenkins@uem.edu.in': { role: 'faculty', authorized: true },
+  'alan.turing@uem.edu.in': { role: 'faculty', authorized: true }
+};
+mockDb.store.teacher_allocations = {
     alloc_sarah_1: {
       id: 'alloc_sarah_1',
       teacherUid: 'teacher_sarah',
@@ -326,6 +330,7 @@ async function runTestSuite() {
       studentEmail: 'alice.roy@student.uem.edu.in',
       studentRoll: 'CSE-101',
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
       section: 'Section A',
@@ -597,6 +602,7 @@ async function runTestSuite() {
     mockDb.store.assignments[emptyAsgId] = {
       id: emptyAsgId,
       teacherUid: 'teacher_sarah',
+      institution: 'UEMK',
       department: 'Computer Science',
       year: '2nd Year',
       section: 'Section A',

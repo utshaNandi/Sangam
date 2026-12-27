@@ -13,6 +13,8 @@
     "preview": "vite preview",
     "audit:secrets": "node scripts/diff_audit.cjs --all",
     "audit:secrets:test": "node scripts/diff_audit.cjs --test",
+    "test:emulator-safety": "node tests/emulator_isolation_safety.test.mjs",
+    "test:emulators": "node scripts/run_isolated_emulator_tests.mjs",
     "prepare": "git config core.hooksPath .githooks || exit 0"
   },
   "dependencies": {

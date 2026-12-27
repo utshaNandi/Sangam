@@ -6,6 +6,7 @@ import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
 import { googleDriveService, stateManager, isLocalDriveMutationsDisabled, isDemoDriveActive, getDemoDriveAdapter } from '../services/googleDriveService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
+import { assertAccountActive, assertValidInstitution, assertStaffPreAuthorized } from '../utils/accountAuthz.js';
 import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
 
 export const storageRouter = express.Router();
@@ -47,14 +48,7 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
     }
 
     const userData = userSnap.data() || {};
-    const status = String(userData.status || '').toLowerCase().trim();
-    if (status !== 'active') {
-      return res.status(403).json({
-        success: false,
-        code: 'ACCOUNT_INACTIVE',
-        error: 'Forbidden: Account is pending approval or inactive.'
-      });
-    }
+    assertAccountActive(userData);
 
     const role = String(userData.role || '').toLowerCase().trim();
     if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
@@ -65,13 +59,12 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
       });
     }
 
-    if (!normalizeInstitution(userData.institution)) {
-      return res.status(403).json({
-        success: false,
-        code: 'MISSING_INSTITUTION',
-        error: 'Forbidden: User profile is missing a valid institution assignment.'
-      });
-    }
+    assertValidInstitution(userData);
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email || req.userEmail,
+      requestedRole: role === 'director' ? 'director' : 'faculty'
+    });
 
     // 1. Create a cryptographically random, single-use state token bound to teacherUid
     const state = await stateManager.createState(teacherUid);
@@ -95,10 +88,14 @@ router.get('/google/auth-url', verifyFirebaseToken, async (req, res) => {
       provider: 'google'
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to generate Google auth URL:', error.message);
-    return res.status(500).json({
+    console.error('[StorageRoutes] Failed to generate Google auth URL:', error?.code || error?.name || 'AUTH_URL_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({
       success: false,
-      error: error.message
+      code: error?.code || 'AUTH_URL_FAILED',
+      error: statusCode >= 500
+        ? 'Failed to generate Google authorization URL.'
+        : (error?.message || 'Forbidden.')
     });
   }
 });
@@ -340,14 +337,24 @@ router.post('/google/init-folder', verifyFirebaseToken, async (req, res) => {
       });
     }
 
-    const userData = userSnap.data();
-    const role = (userData.role || '').toLowerCase();
+    const userData = userSnap.data() || {};
+    assertAccountActive(userData);
+
+    const role = String(userData.role || '').toLowerCase().trim();
     if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
       return res.status(403).json({
         success: false,
+        code: 'FORBIDDEN_ROLE',
         error: 'Forbidden: Only faculty members can manage coursework folders.'
       });
     }
+
+    assertValidInstitution(userData);
+    await assertStaffPreAuthorized({
+      db,
+      email: userData.email || req.userEmail,
+      requestedRole: role === 'director' ? 'director' : 'faculty'
+    });
 
     // Idempotently get or create Sangam Coursework folder
     const folder = await googleDriveService.getOrCreateCourseworkFolder(teacherUid);
@@ -359,12 +366,22 @@ router.post('/google/init-folder', verifyFirebaseToken, async (req, res) => {
       message: 'Sangam Coursework folder is ready.'
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to initialize coursework folder:', error.message);
-    const msg = error.message || 'Failed to initialize coursework folder.';
+    console.error('[StorageRoutes] Failed to initialize coursework folder:', error?.code || error?.name || 'INIT_FOLDER_FAILED');
+    if (Number.isInteger(error?.statusCode)) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code || 'INIT_FOLDER_FORBIDDEN',
+        error: error.statusCode >= 500
+          ? 'Failed to initialize coursework folder. Please try again.'
+          : error.message
+      });
+    }
+    const msg = error?.message || 'Failed to initialize coursework folder.';
     const isAuth = msg.includes('revoked') || msg.includes('expired') || msg.includes('not active') || msg.includes('No Google Drive integration');
     return res.status(isAuth ? 400 : 500).json({
       success: false,
-      error: msg
+      code: isAuth ? 'DRIVE_AUTH_REQUIRED' : 'INIT_FOLDER_FAILED',
+      error: isAuth ? msg : 'Failed to initialize coursework folder. Please try again.'
     });
   }
 });
@@ -711,10 +728,12 @@ export async function handleGetAssignmentSubmission(req, res) {
       submission: submission || null
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to get assignment submission:', error.message);
-    return res.status(500).json({
+    console.error('[StorageRoutes] Failed to get assignment submission:', error?.code || error?.name || 'SUBMISSION_FETCH_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({
       success: false,
-      error: error.message
+      code: error?.code || 'SUBMISSION_FETCH_FAILED',
+      error: statusCode >= 500 ? 'Failed to load assignment submission. Please try again.' : (error?.message || 'Failed to load assignment submission.')
     });
   }
 }
@@ -742,10 +761,12 @@ export async function handleGetAssignments(req, res) {
       assignments
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to fetch assignments:', error.message);
-    return res.status(error.statusCode || 500).json({
+    console.error('[StorageRoutes] Failed to fetch assignments:', error?.code || error?.name || 'ASSIGNMENTS_FETCH_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({
       success: false,
-      error: error.message
+      code: error?.code || 'ASSIGNMENTS_FETCH_FAILED',
+      error: statusCode >= 500 ? 'Failed to load assignments. Please try again.' : (error?.message || 'Failed to load assignments.')
     });
   }
 }
@@ -793,12 +814,12 @@ export async function handleDownloadAssignmentFile(req, res) {
 
     return res.send(fileBuffer);
   } catch (error) {
-    console.error('[StorageRoutes] Failed to download assignment file:', error.message);
-    const statusCode = error.statusCode || 500;
+    console.error('[StorageRoutes] Failed to download assignment file:', error?.code || error?.name || 'DOWNLOAD_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
     return res.status(statusCode).json({
       success: false,
-      code: error.code || 'DOWNLOAD_FAILED',
-      error: error.message
+      code: error?.code || 'DOWNLOAD_FAILED',
+      error: statusCode >= 500 ? 'Failed to download assignment file. Please try again.' : (error?.message || 'Download failed.')
     });
   }
 }
@@ -883,12 +904,12 @@ export async function handleDownloadSubmissionFile(req, res) {
 
     return res.send(fileBuffer);
   } catch (error) {
-    console.error('[StorageRoutes] Failed to download submission file:', error.message);
-    const statusCode = error.statusCode || 500;
+    console.error('[StorageRoutes] Failed to download submission file:', error?.code || error?.name || 'DOWNLOAD_FAILED');
+    const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
     return res.status(statusCode).json({
       success: false,
-      code: error.code || 'DOWNLOAD_FAILED',
-      error: error.message
+      code: error?.code || 'DOWNLOAD_FAILED',
+      error: statusCode >= 500 ? 'Failed to download submission file. Please try again.' : (error?.message || 'Download failed.')
     });
   }
 }

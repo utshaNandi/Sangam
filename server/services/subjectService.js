@@ -9,6 +9,7 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
+import { assertAccountActive, isAccountActive, assertStaffPreAuthorized, isAllocationAuthorizedForScope } from '../utils/accountAuthz.js';
 
 /**
  * Formats the canonical Google Drive folder name for an academic subject.
@@ -120,14 +121,16 @@ export class SubjectService {
       throw err;
     }
 
-    const userData = userSnap.data();
-    const status = (userData.status || '').trim().toLowerCase();
+    const userData = userSnap.data() || {};
+    assertAccountActive(userData);
 
-    if (status === 'pending_approval' || status === 'inactive') {
-      const err = new Error('Forbidden: Account is pending approval or inactive.');
-      err.statusCode = 403;
-      err.code = 'ACCOUNT_INACTIVE';
-      throw err;
+    const normRole = String(userData.role || '').trim().toLowerCase();
+    if (normRole === 'faculty' || normRole === 'teacher' || normRole === 'director' || normRole === 'admin') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: (normRole === 'director' || normRole === 'admin') ? 'director' : 'faculty'
+      });
     }
 
     return {
@@ -684,11 +687,20 @@ export class SubjectService {
       throw err;
     }
 
-    if (teacherData.status && teacherData.status !== 'active') {
+    if (!isAccountActive(teacherData)) {
       const err = new Error('Target faculty member account is not active.');
       err.statusCode = 400;
       err.code = 'ACCOUNT_INACTIVE';
       throw err;
+    }
+
+    if (teacherRole === 'faculty' || teacherRole === 'teacher') {
+      await assertStaffPreAuthorized({
+        db,
+        email: teacherData.email,
+        requestedRole: 'faculty',
+        message: 'Forbidden: Target faculty member is not pre-authorized in the staff whitelist.'
+      });
     }
 
     // Authoritative Allocation Check:
@@ -697,21 +709,21 @@ export class SubjectService {
       .where('teacherUid', '==', cleanTeacherUid)
       .get();
 
-    const activeAllocations = allocsSnap.docs
-      .map(d => d.data())
-      .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
-
     const cleanSection = section && typeof section === 'string' && section.trim()
       ? section.trim()
       : null;
 
-    const hasMatchingAllocation = activeAllocations.some(alloc => {
-      const instOk = isSameInstitution(alloc.institution, subject.institution);
-      const deptOk = isMatchingDepartment(alloc.department, subject.department);
-      const yrOk = isMatchingYear(alloc.year, subject.year);
-      const secOk = !cleanSection || isMatchingSection(alloc.section, cleanSection);
-      return instOk && deptOk && yrOk && secOk;
-    });
+    const hasMatchingAllocation = allocsSnap.docs
+      .map(d => d.data())
+      .some(alloc => isAllocationAuthorizedForScope(alloc, {
+        teacherUid: cleanTeacherUid,
+        institution: subject.institution,
+        department: subject.department,
+        year: subject.year,
+        section: cleanSection || '',
+        fallbackDepartment: teacherData.department || '',
+        requireSection: Boolean(cleanSection)
+      }));
 
     if (!hasMatchingAllocation) {
       const err = new Error(

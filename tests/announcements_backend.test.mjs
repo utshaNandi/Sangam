@@ -202,6 +202,8 @@ mockDb.store.users[DIR_UID] = {
   status: 'active',
   institution: INST_A
 };
+mockDb.store.authorized_staff = mockDb.store.authorized_staff || {};
+mockDb.store.authorized_staff['director@iem.edu'] = { role: 'director', authorized: true };
 registerToken(DIR_TOKEN, { uid: DIR_UID, email: 'director@iem.edu' });
 
 // Pending / Inactive Director
@@ -229,6 +231,7 @@ mockDb.store.users[TEACHER_CS_UID] = {
   institution: INST_A,
   department: 'Computer Science'
 };
+mockDb.store.authorized_staff['teacher.cs@iem.edu'] = { role: 'faculty', authorized: true };
 registerToken(TEACHER_CS_TOKEN, { uid: TEACHER_CS_UID, email: 'teacher.cs@iem.edu' });
 
 // Active Teacher Allocation in teacher_allocations
@@ -361,6 +364,7 @@ mockDb.store.users[TEACHER_ME_UID] = {
   institution: INST_A,
   department: 'Mechanical Engineering'
 };
+mockDb.store.authorized_staff['teacher.me@iem.edu'] = { role: 'faculty', authorized: true };
 registerToken(TEACHER_ME_TOKEN, { uid: TEACHER_ME_UID, email: 'teacher.me@iem.edu' });
 
 const ALLOC_ME_ID = `${TEACHER_ME_UID}_Mechanical Engineering_3rd Year_Sec B`;

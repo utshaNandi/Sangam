@@ -18,6 +18,7 @@ import {
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from './server/middleware/authMiddleware.js';
 import { validateKey } from './server/services/encryptionService.js';
 import { normalizeInstitution, isSameInstitution } from './server/utils/academicMatchers.js';
+import { isAccountActive, assertStaffPreAuthorized } from './server/utils/accountAuthz.js';
 import { validatePdfFile, cleanupTempFiles } from './server/utils/fileValidation.js';
 import storageRoutes, { assignmentRoutes, submissionRoutes, studentRoutes } from './server/routes/storageRoutes.js';
 import announcementRoutes from './server/routes/announcementRoutes.js';
@@ -26,10 +27,12 @@ import subjectRoutes from './server/routes/subjectRoutes.js';
 import attendanceRoutes from './server/routes/attendanceRoutes.js';
 
 const isDemoModeRequested = process.env.SANGAM_DEMO_MODE === 'true';
+const isIsolatedTestEmulatorMode =
+  process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true';
 if (isDemoModeRequested) {
   // Fail closed immediately on any invalid demo config before touching any env files or starting Express
   assertValidDemoBackendConfig(process.env);
-} else {
+} else if (!isIsolatedTestEmulatorMode) {
   dotenv.config();
   if (fs.existsSync('.env.local')) {
     dotenv.config({ path: '.env.local' });
@@ -411,8 +414,7 @@ async function authorizeSimilarityCaller(req, res, next) {
     }
 
     const userData = typeof userSnap.data === 'function' ? userSnap.data() : userSnap;
-    const status = String(userData?.status || '').toLowerCase().trim();
-    if (status !== 'active') {
+    if (!isAccountActive(userData)) {
       return res.status(403).json({
         success: false,
         code: 'ACCOUNT_INACTIVE',
@@ -436,6 +438,23 @@ async function authorizeSimilarityCaller(req, res, next) {
         success: false,
         code: 'MISSING_INSTITUTION',
         error: 'Forbidden: User profile is missing a valid institution assignment.'
+      });
+    }
+
+    try {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData?.email || req.userEmail,
+        requestedRole: normalizedRole
+      });
+    } catch (authzErr) {
+      const code = Number.isInteger(authzErr?.statusCode) ? authzErr.statusCode : 403;
+      return res.status(code).json({
+        success: false,
+        code: authzErr?.code || 'STAFF_NOT_AUTHORIZED',
+        error: code >= 500
+          ? 'Unable to verify staff authorization.'
+          : authzErr.message
       });
     }
 
@@ -484,7 +503,7 @@ async function verifySimilarityDocumentAccess(callerProfile, body = {}) {
       err.code = 'CROSS_INSTITUTION_ACCESS';
       throw err;
     }
-    if (callerProfile.role === 'faculty' && asg?.teacherUid && asg.teacherUid !== callerProfile.uid) {
+    if (callerProfile.role === 'faculty' && (!asg?.teacherUid || asg.teacherUid !== callerProfile.uid)) {
       const err = new Error('Forbidden: You do not have permission to analyze submissions for this assignment.');
       err.statusCode = 403;
       err.code = 'FORBIDDEN_ASSIGNMENT_ACCESS';
@@ -513,7 +532,7 @@ async function verifySimilarityDocumentAccess(callerProfile, body = {}) {
       err.code = 'SUBMISSION_ASSIGNMENT_MISMATCH';
       throw err;
     }
-    if (callerProfile.role === 'faculty' && sub?.teacherUid && sub.teacherUid !== callerProfile.uid) {
+    if (callerProfile.role === 'faculty' && (!sub?.teacherUid || sub.teacherUid !== callerProfile.uid)) {
       const err = new Error('Forbidden: You do not have permission to analyze this submission.');
       err.statusCode = 403;
       err.code = 'FORBIDDEN_SUBMISSION_ACCESS';

@@ -11,6 +11,7 @@ import {
 } from '../utils/academicMatchers.js';
 import { validatePdfBuffer } from '../utils/fileValidation.js';
 import { subjectService } from './subjectService.js';
+import { assertAccountActive, assertStaffPreAuthorized, isAllocationAuthorizedForScope } from '../utils/accountAuthz.js';
 
 export const VALID_STUDY_MATERIAL_CATEGORIES = [
   'Lecture Notes',
@@ -351,14 +352,16 @@ export class StudyMaterialService {
       throw err;
     }
 
-    const userData = userSnap.data();
-    const status = (userData.status || '').trim().toLowerCase();
+    const userData = userSnap.data() || {};
+    assertAccountActive(userData);
 
-    if (status === 'pending_approval' || status === 'inactive') {
-      const err = new Error('Forbidden: Account is pending approval or inactive.');
-      err.statusCode = 403;
-      err.code = 'ACCOUNT_INACTIVE';
-      throw err;
+    const normRole = String(userData.role || '').trim().toLowerCase();
+    if (normRole === 'faculty' || normRole === 'teacher' || normRole === 'director' || normRole === 'admin') {
+      await assertStaffPreAuthorized({
+        db,
+        email: userData.email,
+        requestedRole: (normRole === 'director' || normRole === 'admin') ? 'director' : 'faculty'
+      });
     }
 
     return {
@@ -501,17 +504,17 @@ export class StudyMaterialService {
         .where('teacherUid', '==', callerUid)
         .get();
 
-      const activeAllocations = allocsSnap.docs
+      const hasClassAllocation = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
-
-      const hasClassAllocation = activeAllocations.some(alloc => {
-        const instOk = isSameInstitution(alloc.institution, callerInstitution);
-        const deptOk = isMatchingDepartment(alloc.department, department);
-        const yrOk = isMatchingYear(alloc.year, year);
-        const secOk = !isSectionScope || !alloc.section || isMatchingSection(alloc.section, section);
-        return instOk && deptOk && yrOk && secOk;
-      });
+        .some(alloc => isAllocationAuthorizedForScope(alloc, {
+          teacherUid: callerUid,
+          institution: callerInstitution,
+          department,
+          year,
+          section: isSectionScope ? section : '',
+          fallbackDepartment: userData.department || '',
+          requireSection: isSectionScope
+        }));
 
       if (!hasClassAllocation) {
         const err = new Error(
@@ -1802,17 +1805,17 @@ export class StudyMaterialService {
         .where('teacherUid', '==', callerUid)
         .get();
 
-      const activeAllocations = allocsSnap.docs
+      const hasClassAllocation = allocsSnap.docs
         .map(d => d.data())
-        .filter(a => a && a.authorized === true && a.status !== 'revoked' && a.status !== 'inactive');
-
-      const hasClassAllocation = activeAllocations.some(alloc => {
-        const instOk = isSameInstitution(alloc.institution, subject.institution);
-        const deptOk = isMatchingDepartment(alloc.department, subject.department);
-        const yrOk = isMatchingYear(alloc.year, subject.year);
-        const secOk = !isSectionScope || !alloc.section || isMatchingSection(alloc.section, cleanSection);
-        return instOk && deptOk && yrOk && secOk;
-      });
+        .some(alloc => isAllocationAuthorizedForScope(alloc, {
+          teacherUid: callerUid,
+          institution: subject.institution,
+          department: subject.department,
+          year: subject.year,
+          section: isSectionScope ? cleanSection : '',
+          fallbackDepartment: userData.department || '',
+          requireSection: isSectionScope
+        }));
 
       if (!hasClassAllocation) {
         const err = new Error(

@@ -3,6 +3,11 @@ import { Icons } from '../Teacher/Icons';
 import { auth, db } from '../../firebase/config';
 import { collection, query, where, getDocs, updateDoc, doc } from 'firebase/firestore';
 import { partitionStudentRecords, deduplicateFacultyRecords } from './studentPartition';
+import {
+  getFacultyStatusMeta,
+  evaluateFacultyAllocationEligibility,
+  isAllocationEligible
+} from './facultyEligibility';
 import { createTeacherAllocation, deleteTeacherAllocation, fetchTeacherAllocations } from '../../services/attendanceService';
 import DirectorSubjectsView from './DirectorSubjectsView';
 
@@ -201,18 +206,27 @@ export function PeopleView({ userProfile, initialTab }) {
     if (!institution) {
       throw new Error('Your Director profile is missing a valid institution assignment. Cannot allocate faculty.');
     }
-    if (facultyMember.institution && facultyMember.institution.trim() && facultyMember.institution.trim() !== institution) {
-      throw new Error('Cannot allocate a faculty member belonging to another institution.');
-    }
-    const facultyUid = facultyMember.uid || facultyMember.id;
 
-    // Check for duplicate allocation across complete class identity
-    const isDuplicate = allocationsList.some(a => 
+    // Re-check against the latest loaded faculty list to prevent stale selection submissions
+    const requestedUid = (facultyMember?.uid || facultyMember?.id || '').trim();
+    const latestFaculty = facultyList.find(f => ((f?.uid || f?.id || '').trim()) === requestedUid);
+    if (!latestFaculty) {
+      throw new Error('Selected faculty profile is no longer available. Please refresh and try again.');
+    }
+
+    const eligibility = evaluateFacultyAllocationEligibility(latestFaculty, institution);
+    if (!eligibility.eligible) {
+      throw new Error(eligibility.reason || 'This faculty account is not eligible for class allocations.');
+    }
+    const facultyUid = eligibility.uid;
+
+    // Check for duplicate active allocation across complete class identity
+    const isDuplicate = allocationsList.some(a =>
       a.teacherUid === facultyUid &&
       a.department === department &&
       a.year === year &&
       a.section === section &&
-      a.authorized !== false
+      isAllocationEligible(a)
     );
     if (isDuplicate) {
       throw new Error(`This faculty member is already allocated to ${department} • ${year} • ${section}.`);
@@ -232,7 +246,7 @@ export function PeopleView({ userProfile, initialTab }) {
       throw allocErr;
     }
 
-    setActionSuccess(`Successfully allocated ${department} • ${year} • ${section} to ${facultyMember.name || facultyMember.email}!`);
+    setActionSuccess(`Successfully allocated ${department} • ${year} • ${section} to ${latestFaculty.name || latestFaculty.email}!`);
     setSelectedFacultyForAllocation(null);
     await fetchStudents(false);
     setTimeout(() => setActionSuccess(null), 4500);
@@ -501,7 +515,10 @@ export function PeopleView({ userProfile, initialTab }) {
             ) : (
               filteredFaculty.map(faculty => {
                 const facultyUid = faculty.uid || faculty.id;
-                const facultyAllocs = allocationsList.filter(a => a.teacherUid === facultyUid && a.authorized !== false);
+                const directorInst = (userProfile?.institution || '').trim();
+                const statusMeta = getFacultyStatusMeta(faculty);
+                const eligibility = evaluateFacultyAllocationEligibility(faculty, directorInst);
+                const facultyAllocs = allocationsList.filter(a => a.teacherUid === facultyUid && isAllocationEligible(a));
                 return (
                   <div 
                     key={faculty.id || facultyUid} 
@@ -512,14 +529,22 @@ export function PeopleView({ userProfile, initialTab }) {
                         {(faculty.name || faculty.email || 'F').charAt(0).toUpperCase()}
                       </div>
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <h4 className="font-extrabold text-slate-900 text-base">{faculty.name || faculty.email?.split('@')[0]}</h4>
-                          <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                          <span className="text-[11px] font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
                             Faculty
+                          </span>
+                          <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${statusMeta.badgeClass}`}>
+                            {statusMeta.label}
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 font-medium mt-0.5">{faculty.email}</p>
                         <p className="text-xs text-slate-400 mt-0.5">{faculty.department || 'Computer Science'} • {faculty.institution || 'Unassigned'}</p>
+                        {!eligibility.eligible && (
+                          <p className="text-[11px] text-amber-700 font-medium mt-1">
+                            {eligibility.reason}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -548,11 +573,19 @@ export function PeopleView({ userProfile, initialTab }) {
                         )}
                       </div>
 
-                      {/* Assign Class Button */}
+                      {/* Assign Class Button — enabled only for eligible active same-institution faculty */}
                       <button
                         type="button"
-                        onClick={() => setSelectedFacultyForAllocation(faculty)}
-                        className="px-4 py-2 bg-[#D67756] hover:bg-[#c26444] text-white text-xs font-bold rounded-xl shadow-sm hover:shadow transition-all flex items-center gap-1.5 active:scale-95 whitespace-nowrap"
+                        disabled={!eligibility.eligible}
+                        title={eligibility.eligible ? 'Assign class to faculty member' : eligibility.reason}
+                        onClick={() => {
+                          if (eligibility.eligible) {
+                            setSelectedFacultyForAllocation(faculty);
+                          }
+                        }}
+                        className={eligibility.eligible
+                          ? 'px-4 py-2 bg-[#D67756] hover:bg-[#c26444] text-white text-xs font-bold rounded-xl shadow-sm hover:shadow transition-all flex items-center gap-1.5 active:scale-95 whitespace-nowrap'
+                          : 'px-4 py-2 bg-slate-100 text-slate-400 border border-slate-200 text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-not-allowed whitespace-nowrap'}
                       >
                         <span>+ Assign Class</span>
                       </button>
@@ -578,9 +611,10 @@ export function PeopleView({ userProfile, initialTab }) {
       {selectedFacultyForAllocation && (
         <FacultyAllocationModal 
           faculty={selectedFacultyForAllocation}
+          directorInstitution={(userProfile?.institution || '').trim()}
           existingAllocations={allocationsList.filter(a => 
             a.teacherUid === (selectedFacultyForAllocation.uid || selectedFacultyForAllocation.id) && 
-            a.authorized !== false
+            isAllocationEligible(a)
           )}
           onClose={() => setSelectedFacultyForAllocation(null)}
           onAllocate={handleAllocateFaculty}
@@ -742,17 +776,22 @@ function ApprovalModal({ student, onClose, onApprove }) {
   );
 }
 
-function FacultyAllocationModal({ faculty, existingAllocations = [], onClose, onAllocate }) {
+function FacultyAllocationModal({ faculty, directorInstitution = '', existingAllocations = [], onClose, onAllocate }) {
   const [department, setDepartment] = useState(faculty.department || 'Computer Science');
   const [year, setYear] = useState('2nd Year');
   const [section, setSection] = useState('Sec C');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [modalError, setModalError] = useState('');
 
-  const isFormValid = department.trim() !== '' && year.trim() !== '' && section.trim() !== '';
+  const eligibility = evaluateFacultyAllocationEligibility(faculty, directorInstitution);
+  const isFormValid = eligibility.eligible && department.trim() !== '' && year.trim() !== '' && section.trim() !== '';
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!eligibility.eligible) {
+      setModalError(eligibility.reason || 'This faculty account is not eligible for class allocations.');
+      return;
+    }
     if (!isFormValid || isSubmitting) return;
 
     // Check if duplicate allocation already exists for this exact class
@@ -760,7 +799,7 @@ function FacultyAllocationModal({ faculty, existingAllocations = [], onClose, on
       a.department === department &&
       a.year === year &&
       a.section === section &&
-      a.authorized !== false
+      isAllocationEligible(a)
     );
     if (isDuplicate) {
       setModalError(`This faculty member is already allocated to ${department} • ${year} • ${section}.`);

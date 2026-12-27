@@ -254,6 +254,11 @@ googleDriveService.setCustomDriveApi(mockDrive);
 const TEST_KEY = process.env.TOKEN_ENCRYPTION_KEY;
 
 // Users
+mockDb.store.authorized_staff = {
+  'curie@uem.edu': { role: 'director', authorized: true },
+  'turing@faculty.edu': { role: 'faculty', authorized: true },
+  'lovelace@faculty.edu': { role: 'faculty', authorized: true }
+};
 mockDb.store.users['director_curie'] = {
   uid: 'director_curie',
   name: 'Director Curie',

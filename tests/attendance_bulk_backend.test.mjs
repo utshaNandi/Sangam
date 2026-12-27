@@ -5,14 +5,21 @@
  * with authenticated HTTP requests and persisted database verification.
  *
  * Run:
- *   node_modules\.bin\firebase emulators:exec --only auth,firestore --project demo-sangam-local "node tests/attendance_bulk_backend.test.mjs"
+ *   npm run test:emulators
  */
 
-process.env.NODE_ENV = 'test';
-process.env.SANGAM_DEMO_MODE = 'true';
-process.env.FIREBASE_PROJECT_ID = 'demo-sangam-local';
-process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
-process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
+import {
+  TEST_EMULATOR_PROJECT_ID,
+  TEST_AUTH_EMULATOR_HOST,
+  TEST_FIRESTORE_EMULATOR_PORT,
+  configureIsolatedTestEmulatorEnv,
+  clearIsolatedTestEmulators
+} from './helpers/emulatorTestSafety.mjs';
+
+const TEST_EMU = configureIsolatedTestEmulatorEnv({
+  projectId: TEST_EMULATOR_PROJECT_ID,
+  requireAuth: true
+});
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -38,8 +45,8 @@ const BASE_URL = `http://127.0.0.1:${server.address().port}`;
 
 const rules = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
 const testEnv = await initializeTestEnvironment({
-  projectId: 'demo-sangam-local',
-  firestore: { host: '127.0.0.1', port: 8080, rules }
+  projectId: TEST_EMU.projectId,
+  firestore: { host: '127.0.0.1', port: TEST_FIRESTORE_EMULATOR_PORT, rules }
 });
 
 const INST = 'DEMO_INST';
@@ -83,7 +90,7 @@ async function ensureUser({ uid, email, role, status = 'active', institution = I
 
 async function getIdToken(email) {
   const res = await fetch(
-    'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-api-key',
+    `http://${TEST_AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-api-key`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -168,9 +175,8 @@ const S4 = 'bulk-stu-0004';
 let tokens = {};
 
 try {
-  // Wipe demo-sangam-local completely inside emulator before seeding
-  await fetch('http://127.0.0.1:9099/emulator/v1/projects/demo-sangam-local/accounts', { method: 'DELETE' });
-  await fetch('http://127.0.0.1:8080/emulator/v1/projects/demo-sangam-local/databases/(default)/documents', { method: 'DELETE' });
+  // Wipe isolated test project inside disposable test emulators before seeding
+  await clearIsolatedTestEmulators({ projectId: TEST_EMU.projectId, clearAuth: true, clearFirestore: true });
 
   await ensureUser({ ...FAC1, role: 'faculty', whitelist: true });
   await ensureUser({ ...FAC2, role: 'faculty', whitelist: true });

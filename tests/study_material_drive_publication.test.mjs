@@ -397,6 +397,8 @@ const STUDENT_C_TOKEN = 'token_kavita_sec_c';
 
 const SUBJECT_ID = 'sub_cs302_algo';
 
+mockDb.store.authorized_staff = mockDb.store.authorized_staff || {};
+mockDb.store.authorized_staff['r.sharma@uem.edu'] = { role: 'faculty', authorized: true };
 registerToken(TEACHER_TOKEN, { uid: TEACHER_UID, email: 'r.sharma@uem.edu' });
 registerToken(STUDENT_A_TOKEN, { uid: STUDENT_A_UID, email: 'arjun@student.uem.edu' });
 registerToken(STUDENT_B_TOKEN, { uid: STUDENT_B_UID, email: 'riya@student.uem.edu' });

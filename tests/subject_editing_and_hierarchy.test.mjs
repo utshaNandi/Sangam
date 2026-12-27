@@ -158,6 +158,11 @@ const studentUser = {
 };
 
 // Seed users
+mockDb.store.authorized_staff = {
+  'director@uemk.edu.in': { role: 'director', authorized: true },
+  'director@other.edu.in': { role: 'director', authorized: true },
+  'teacher@uemk.edu.in': { role: 'faculty', authorized: true }
+};
 mockDb.store.users[directorUser.uid] = directorUser;
 mockDb.store.users[otherInstitutionDirector.uid] = otherInstitutionDirector;
 mockDb.store.users[teacherUser.uid] = teacherUser;

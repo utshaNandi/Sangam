@@ -510,6 +510,10 @@ mockDb.store.users[STUDENT_C_UID] = {
 };
 
 // 2. Auth Tokens
+mockDb.store.authorized_staff = mockDb.store.authorized_staff || {};
+mockDb.store.authorized_staff['turing@uemk.ac.in'] = { role: 'faculty', authorized: true };
+mockDb.store.authorized_staff['hopper@uemk.ac.in'] = { role: 'faculty', authorized: true };
+mockDb.store.authorized_staff['nodrive@uemk.ac.in'] = { role: 'faculty', authorized: true };
 registerToken(TEACHER1_TOKEN, { uid: TEACHER1_UID, email: 'turing@uemk.ac.in' });
 registerToken(TEACHER2_TOKEN, { uid: TEACHER2_UID, email: 'hopper@uemk.ac.in' });
 registerToken(TEACHER_DISCONNECTED_TOKEN, { uid: TEACHER_DISCONNECTED_UID, email: 'nodrive@uemk.ac.in' });

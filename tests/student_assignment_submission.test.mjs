@@ -1087,6 +1087,7 @@ async function runAllTests() {
         studentUid: 'student_alex',
         studentName: 'Alex Carter',
         studentEmail: 'alex.carter@sangam.edu',
+        institution: 'UEMK',
         storageProvider: 'google_drive',
         driveFileId: 'drive_alex_001',
         submittedAt: '2026-10-16T12:00:00Z'
@@ -1101,6 +1102,7 @@ async function runAllTests() {
         studentUid: 'student_priya_sec_a',
         studentName: 'Priya Sharma',
         studentEmail: 'priya.sharma@sangam.edu',
+        institution: 'UEMK',
         storageProvider: 'google_drive',
         driveFileId: 'drive_priya_002',
         submittedAt: '2026-10-16T12:05:00Z'

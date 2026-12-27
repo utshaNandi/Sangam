@@ -197,6 +197,18 @@ mockDb.store.users['uid_student_cs'] = {
   status: 'active'
 };
 
+mockDb.store.authorized_staff = {
+  'director@sangam.edu': { role: 'director', authorized: true },
+  'teacher.cs@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.mech@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.it@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.ece@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.ee@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.civil@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.bt@sangam.edu': { role: 'faculty', authorized: true },
+  'teacher.mgmt@sangam.edu': { role: 'faculty', authorized: true }
+};
+
 // Setup Active Teacher Allocations
 // CS Teacher is allocated to CSE AI • 1st Year • Sec B
 mockDb.store.teacher_allocations['alloc_cs_1'] = {

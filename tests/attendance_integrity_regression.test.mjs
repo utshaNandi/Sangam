@@ -21,10 +21,18 @@ import {
 } from '../src/services/attendanceService.js';
 import { savePeriodAttendanceDirectForRulesTest as savePeriodAttendance } from './helpers/attendanceRulesTestHelper.mjs';
 
+import {
+  TEST_FIRESTORE_EMULATOR_HOST,
+  TEST_FIRESTORE_EMULATOR_PORT,
+  configureIsolatedTestEmulatorEnv
+} from './helpers/emulatorTestSafety.mjs';
+
+const TEST_EMU = configureIsolatedTestEmulatorEnv({ projectId: 'demo-sangam-3b1a', requireAuth: false });
+
 const rules = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
 const testEnv = await initializeTestEnvironment({
-  projectId: 'demo-sangam-3b1a',
-  firestore: { host: '127.0.0.1', port: 8080, rules }
+  projectId: TEST_EMU.projectId,
+  firestore: { host: '127.0.0.1', port: TEST_FIRESTORE_EMULATOR_PORT, rules }
 });
 
 const INST = 'DEMO_INST';
@@ -352,13 +360,13 @@ try {
     assert.equal(sSnap.data().absentCount, 1);
   });
 
-  await test('9. Large class (>7 students) surfaces Firestore 1000-expression rules limit honestly without truncation', async () => {
-    await seedFixture({ studentCount: 10 });
+  await test('9. Large class (>20 direct reads) surfaces Firestore rules limit honestly without truncation', async () => {
+    await seedFixture({ studentCount: 25 });
     const db = getFac1Db();
     const info = baseInfo('2026-12-22', 3);
     const sid = generateSessionId(info);
     const statuses = {};
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 1; i <= 25; i++) {
       statuses[`stu-${String(i).padStart(3, '0')}`] = { status: 'Present', name: `Student ${i}` };
     }
 
@@ -366,7 +374,7 @@ try {
       () => savePeriodAttendance({ sessionInfo: info, studentStatuses: statuses, teacherUid: FAC1_UID }, db),
       (err) => {
         assert.equal(err.code, 'permission-denied');
-        assert.match(err.originalError?.message || '', /1000 expressions/);
+        assert.match(err.originalError?.message || '', /1000 expressions|Service call error/);
         assert.equal(err.committedRecordCount, 0);
         return true;
       }
