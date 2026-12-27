@@ -10,12 +10,15 @@
  * Uses strictly isolated in-memory mocks, synthetic fixtures, and ephemeral HTTP ports.
  */
 
-process.env.NODE_ENV = 'test';
-process.env.TEST_MODE = 'true';
-process.env.SANGAM_DEMO_MODE = 'true';
-process.env.FIREBASE_PROJECT_ID = 'demo-sangam-local';
-process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
-process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
+import {
+  TEST_EMULATOR_PROJECT_ID,
+  configureIsolatedTestEmulatorEnv
+} from './helpers/emulatorTestSafety.mjs';
+
+configureIsolatedTestEmulatorEnv({
+  projectId: TEST_EMULATOR_PROJECT_ID,
+  requireAuth: true
+});
 
 import assert from 'node:assert/strict';
 

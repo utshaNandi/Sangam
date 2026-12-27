@@ -13,8 +13,8 @@ Install these once on your Windows machine:
 | Software | Minimum Version | Notes |
 |---|---|---|
 | **Git** | Any recent version | To clone the repo and open Pull Requests |
-| **Node.js** | **20 LTS or newer** (tested on 24.x) | Includes `npm` |
-| **Java (JDK)** | **11 or newer** (recommended: **Temurin OpenJDK 17 or 21 LTS**) | Required by the local Cloud Firestore Emulator |
+| **Node.js** | **22 or newer** (tested on 24.x; matches pinned `firebase-tools@16.0.1`) | Includes `npm` |
+| **Java (JDK)** | **25 or newer** (recommended: **Temurin OpenJDK 25 LTS**) | Required by pinned `firebase-tools@16.0.1` for the local Cloud Firestore Emulator |
 
 > You do **NOT** need to install `firebase-tools` globally, log in to Firebase, install `gcloud`, or create any `.env` / `.env.local` file.
 
@@ -67,7 +67,16 @@ This single command automatically:
 | **Firebase Auth Emulator** | `http://127.0.0.1:9099` |
 | **Cloud Firestore Emulator** | `http://127.0.0.1:8080` |
 
-> These ports are completely separate from the backend developer's normal environment (`5173` / `3001`).
+> These ports are completely separate from the backend developer's normal environment (`5173` / `3001`) **and** from the automated emulator test suite (`demo-sangam-test` on `19099` / `18080`, `firebase.test.json`).
+
+### Interactive Demo vs Automated Test Emulators
+
+| Environment | Command | Project ID | Auth / Firestore Ports | Persistence |
+|---|---|---|---|---|
+| **Interactive Frontend Demo** | `npm run dev:frontend` | `demo-sangam-local` | `127.0.0.1:9099` / `127.0.0.1:8080` (UI: `4000`) | Persisted in `.emulator-data/` |
+| **Automated Regression Tests** | `npm run test:emulators` | `demo-sangam-test` | `127.0.0.1:19099` / `127.0.0.1:18080` (UI disabled) | Disposable in-memory only |
+
+Both environments can run simultaneously. Automated test helpers (`tests/helpers/emulatorTestSafety.mjs`) fail closed and refuse to target `demo-sangam-local`, `9099`/`8080`, `.emulator-data/`, production (`sangam-30ac8`), or real credentials.
 
 ---
 
@@ -131,7 +140,7 @@ This deletes **only** the local `demo-sangam-local` Auth/Firestore data, `.emula
 
 | Issue | Fix |
 |---|---|
-| `java was not found in PATH` | Install Temurin OpenJDK 17 or 21 LTS, close PowerShell, open a new PowerShell, and re-run `npm run dev:frontend`. |
+| `java was not found in PATH` | Install Temurin OpenJDK 25 LTS (required by pinned `firebase-tools@16.0.1`), close PowerShell, open a new PowerShell, and re-run `npm run dev:frontend`. |
 | `required loopback ports are already in use` | Another terminal or app is using `9099`, `8080`, `4000`, `3002`, or `5174`. Close that app (the launcher never kills unrelated processes) and retry. |
 | `DEMO_BACKEND_NOT_VERIFIED` (`503`) | Wait for the backend banner to show `READY`, or restart `npm run dev:frontend`. Demo mode refuses to proxy to non-demo backends. |
 | `Missing local firebase-tools dependency` | Run `npm ci` from the repository root. |

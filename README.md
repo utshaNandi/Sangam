@@ -28,7 +28,7 @@ Sangam brings a class timetable, attendance records, assignments and study mater
 
 Explore the dashboards with synthetic accounts and sample academic records. The demo uses local Firebase emulators and simulated Google Drive storage. No production credentials, cloud sign-in or `.env` file is needed.
 
-**Recommended setup** · Git, Node.js 24 with npm, and JDK 21. Connect to the internet for the initial package and emulator downloads.
+**Recommended setup** · Git, Node.js 24 with npm (minimum Node.js 22+ per pinned `firebase-tools@16.0.1`), and **JDK 25+** (required by `firebase-tools@16.0.1` for the local Firebase emulators). Connect to the internet for the initial package and emulator downloads.
 
 ```sh
 git clone https://github.com/utshaNandi/Sangam.git
@@ -52,6 +52,8 @@ Use the shared demo password `DemoLocal#2026!` only on the local demo. The [fron
 | `npm run dev:frontend` | Start the local demo again. |
 | `Ctrl+C` | Stop the launcher. Wait for the export to finish before closing the terminal. |
 | `npm run dev:reset` | **Discard local demo changes** and return to the sample dataset. |
+| `npm run test:emulators` | Run all automated emulator regression suites on an isolated disposable test environment (`demo-sangam-test`, ports `19099` / `18080`). Safe to run while `dev:frontend` is active. |
+| `npm run test:emulator-safety` | Run negative safety tests verifying automated tests refuse interactive demo and production targets. |
 
 ## How Sangam works
 

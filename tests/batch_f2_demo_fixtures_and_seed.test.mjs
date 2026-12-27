@@ -4,8 +4,8 @@
  * Run standalone for unit/safety tests:
  *   node tests/batch_f2_demo_fixtures_and_seed.test.mjs
  *
- * Run with disposable local Auth+Firestore emulators for full integration tests:
- *   node_modules\.bin\firebase emulators:exec --only auth,firestore --project demo-sangam-local "node tests/batch_f2_demo_fixtures_and_seed.test.mjs --with-emulators"
+ * Run with isolated disposable test emulators (127.0.0.1:19099 / 127.0.0.1:18080, demo-sangam-test):
+ *   npm run test:emulators
  */
 
 import assert from 'node:assert/strict';
@@ -30,10 +30,14 @@ import {
 
 import {
   assertSafeDemoScriptEnv,
-  seedDemoData
+  seedDemoData,
+  seedDemoDatasetIntoTargets
 } from '../scripts/seed_demo_data.mjs';
 
-import { resetDemoData } from '../scripts/reset_demo_data.mjs';
+import {
+  resetDemoData,
+  resetDemoDatasetForTargets
+} from '../scripts/reset_demo_data.mjs';
 import { validatePdfFile } from '../server/utils/fileValidation.js';
 
 const WITH_EMULATORS = process.argv.includes('--with-emulators');
@@ -306,32 +310,52 @@ await test('6. SimilarityEngine hard-disables external AI in demo mode even with
 });
 
 if (WITH_EMULATORS) {
+  const {
+    TEST_EMULATOR_PROJECT_ID,
+    TEST_AUTH_EMULATOR_HOST,
+    TEST_FIRESTORE_EMULATOR_PORT,
+    configureIsolatedTestEmulatorEnv,
+    clearIsolatedTestEmulators,
+    assertSafeTempSandboxDir
+  } = await import('./helpers/emulatorTestSafety.mjs');
   const { initializeTestEnvironment, assertSucceeds, assertFails } = await import('@firebase/rules-unit-testing');
   const { doc, getDoc, setDoc } = await import('firebase/firestore');
 
-  const sandboxDrive = fs.mkdtempSync(path.join(os.tmpdir(), 'sangam-f2-emu-drive-'));
-  const prevEnv = {
-    SANGAM_DEMO_MODE: process.env.SANGAM_DEMO_MODE,
-    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
-    FIREBASE_AUTH_EMULATOR_HOST: process.env.FIREBASE_AUTH_EMULATOR_HOST,
-    FIRESTORE_EMULATOR_HOST: process.env.FIRESTORE_EMULATOR_HOST
-  };
-  Object.assign(process.env, VALID_DEMO_ENV);
+  // Strict isolation: ALWAYS runs on disposable demo-sangam-test (19099/18080), NEVER demo-sangam-local (9099/8080)
+  const TEST_EMU = configureIsolatedTestEmulatorEnv({
+    projectId: TEST_EMULATOR_PROJECT_ID,
+    requireAuth: true
+  });
+  const sandboxDrive = assertSafeTempSandboxDir(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'sangam-f2-emu-drive-'))
+  );
 
-  const testDemoEnv = { ...VALID_DEMO_ENV, NODE_ENV: 'test' };
+  // Import Admin SDK strictly AFTER isolated test env validation
+  const { getAdminAuth, getAdminFirestore } = await import('../server/config/firebaseAdmin.js');
+  const auth = getAdminAuth();
+  const db = getAdminFirestore();
+
   try {
+    await clearIsolatedTestEmulators({ projectId: TEST_EMU.projectId, clearAuth: true, clearFirestore: true });
+
     await test('7. First seed creates all 18 Auth users, Firestore docs, and Mock Drive PDFs', async () => {
-      const res = await seedDemoData({ env: testDemoEnv, mockDriveRoot: sandboxDrive });
+      const res = await seedDemoDatasetIntoTargets({
+        auth,
+        db,
+        projectId: TEST_EMU.projectId,
+        env: process.env,
+        mockDriveRoot: sandboxDrive
+      });
       assert.equal(res.auth.created, 18);
       assert.equal(res.auth.skipped, 0);
       assert.ok(res.firestore.created > 70);
       assert.equal(res.mockDrive.filesCreated, 7);
     });
 
-    await test('8. All 18 dummy Auth accounts authenticate successfully on local Auth Emulator', async () => {
+    await test('8. All 18 dummy Auth accounts authenticate successfully on isolated Auth Emulator (19099)', async () => {
       for (const acct of DEMO_ACCOUNTS) {
         const res = await fetch(
-          'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-api-key',
+          `http://${TEST_AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-api-key`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -348,12 +372,16 @@ if (WITH_EMULATORS) {
       }
     });
 
-    await test('9. Repeated seeding is idempotent and preserves developer edits', async () => {
-      const { getAdminFirestore } = await import('../server/config/firebaseAdmin.js');
-      const db = getAdminFirestore();
+    await test('9. Repeated seeding is idempotent and preserves developer edits (isolated test emulator)', async () => {
       await db.collection('announcements').doc('ann_demo_inst_001').update({ title: 'DEV CUSTOM TITLE' });
 
-      const res = await seedDemoData({ env: testDemoEnv, mockDriveRoot: sandboxDrive });
+      const res = await seedDemoDatasetIntoTargets({
+        auth,
+        db,
+        projectId: TEST_EMU.projectId,
+        env: process.env,
+        mockDriveRoot: sandboxDrive
+      });
       assert.equal(res.auth.created, 0);
       assert.equal(res.auth.skipped, 18);
       assert.equal(res.firestore.created, 0);
@@ -368,8 +396,8 @@ if (WITH_EMULATORS) {
     await test('10. Existing Firestore rules enforce RBAC, pending restrictions, and server-only lockdowns', async () => {
       const rules = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
       const testEnv = await initializeTestEnvironment({
-        projectId: 'demo-sangam-local',
-        firestore: { host: '127.0.0.1', port: 8080, rules }
+        projectId: TEST_EMU.projectId,
+        firestore: { host: '127.0.0.1', port: TEST_FIRESTORE_EMULATOR_PORT, rules }
       });
 
       const dirDb = testEnv.authenticatedContext('demo-dir-001', { email: 'director@sangam-demo.example.edu' }).firestore();
@@ -407,13 +435,12 @@ if (WITH_EMULATORS) {
       await assertFails(getDoc(doc(pendFacDb, 'users', 'demo-stu-001')));
       await assertFails(getDoc(doc(pendFacDb, 'teacher_allocations', 'demo-fac-001_Computer Science_2nd Year_Sec A')));
 
-      // Unlink testEnv WITHOUT deleting demo-sangam-local data (reset test runs next)
       await testEnv.cleanup();
     });
 
-    await test('11. Reset restores clean baseline and NEVER clears unrelated emulator projects', async () => {
-      // Seed a sentinel doc in an unrelated emulator project via REST API
-      const sentinelUrl = 'http://127.0.0.1:8080/v1/projects/other-project-sentinel/databases/(default)/documents/sentinel/keepme';
+    await test('11. Reset restores clean baseline and NEVER clears unrelated emulator projects (isolated 19099/18080)', async () => {
+      // Seed a sentinel doc in an unrelated project inside the isolated test emulator on port 18080
+      const sentinelUrl = `http://127.0.0.1:${TEST_FIRESTORE_EMULATOR_PORT}/v1/projects/other-project-sentinel/databases/(default)/documents/sentinel/keepme`;
       const createRes = await fetch(sentinelUrl, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner' },
@@ -421,14 +448,22 @@ if (WITH_EMULATORS) {
       });
       assert.equal(createRes.ok, true);
 
-      const resetRes = await resetDemoData({ env: testDemoEnv, mockDriveRoot: sandboxDrive });
+      const resetRes = await resetDemoDatasetForTargets({
+        projectId: TEST_EMU.projectId,
+        authEmulatorHost: TEST_AUTH_EMULATOR_HOST,
+        firestoreEmulatorHost: `127.0.0.1:${TEST_FIRESTORE_EMULATOR_PORT}`,
+        auth,
+        db,
+        env: process.env,
+        mockDriveRoot: sandboxDrive,
+        allowDefaultExportDelete: false
+      });
       assert.equal(resetRes.reset, true);
       assert.equal(resetRes.seedResult.auth.created, 18);
       assert.equal(resetRes.seedResult.mockDrive.filesCreated, 7);
 
       // Verify developer edit from Test #9 is restored to original synthetic title
-      const { getAdminFirestore } = await import('../server/config/firebaseAdmin.js');
-      const snap = await getAdminFirestore().collection('announcements').doc('ann_demo_inst_001').get();
+      const snap = await db.collection('announcements').doc('ann_demo_inst_001').get();
       assert.equal(snap.data().title, 'Welcome to Sangam Demo Semester');
 
       // Verify unrelated project sentinel doc is 100% untouched
@@ -439,15 +474,11 @@ if (WITH_EMULATORS) {
       const sentinelBody = await checkRes.json();
       assert.equal(sentinelBody.fields?.intact?.booleanValue, true);
 
-      // Clean up sentinel project politely
-      await fetch('http://127.0.0.1:8080/emulator/v1/projects/other-project-sentinel/databases/(default)/documents', { method: 'DELETE' });
+      // Clean up sentinel project strictly on isolated test port 18080
+      await fetch(`http://127.0.0.1:${TEST_FIRESTORE_EMULATOR_PORT}/emulator/v1/projects/other-project-sentinel/databases/(default)/documents`, { method: 'DELETE' });
     });
   } finally {
     fs.rmSync(sandboxDrive, { recursive: true, force: true });
-    for (const [k, v] of Object.entries(prevEnv)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
   }
 }
 

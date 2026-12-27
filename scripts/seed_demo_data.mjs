@@ -79,20 +79,37 @@ export async function verifyEmulatorsReachable(validated, fetchImpl = globalThis
 }
 
 /**
- * Idempotently seeds Auth accounts, Firestore synthetic records, and Mock Drive sample PDFs.
- * Existing accounts/documents/files are preserved unchanged.
+ * Shared single-source seeding core executed by BOTH:
+ * - `seedDemoData()` (interactive demo, strictly guarded by `assertSafeDemoScriptEnv`)
+ * - Isolated automated test verification (strictly requires `NODE_ENV=test`,
+ *   `SANGAM_TEST_EMULATOR_MODE=true`, non-demo/non-prod project, and temp Mock Drive root).
+ *
+ * There is NO override flag permitting direct calls against `demo-sangam-local`
+ * or `.emulator-data` in test mode.
  */
-export async function seedDemoData({
+export async function seedDemoDatasetIntoTargets({
+  auth,
+  db,
+  projectId,
   env = process.env,
   now = new Date(),
-  mockDriveRoot = DEFAULT_MOCK_DRIVE_ROOT,
-  fetchImpl = globalThis.fetch
-} = {}) {
-  const validated = assertSafeDemoScriptEnv(env);
-  await verifyEmulatorsReachable(validated, fetchImpl);
+  mockDriveRoot = DEFAULT_MOCK_DRIVE_ROOT
+}) {
+  const isVerifiedInteractiveDemoCall = env.SANGAM_DEMO_MODE === 'true';
+  if (isVerifiedInteractiveDemoCall) {
+    assertSafeDemoScriptEnv(env);
+  } else {
+    if (env.NODE_ENV !== 'test' || env.SANGAM_TEST_EMULATOR_MODE !== 'true') {
+      throw new Error('DEMO ISOLATION ERROR: seedDemoDatasetIntoTargets requires either verified demo mode via seedDemoData() or isolated test mode.');
+    }
+    if (!projectId || projectId === DEMO_PROJECT_ID || projectId === 'sangam-30ac8') {
+      throw new Error(`TEST ISOLATION ERROR: Refusing direct test seed for project '${projectId || '(empty)'}'.`);
+    }
+    if (path.resolve(mockDriveRoot) === path.resolve(DEFAULT_MOCK_DRIVE_ROOT)) {
+      throw new Error('TEST ISOLATION ERROR: Refusing to seed interactive .emulator-data/mock-drive in test mode.');
+    }
+  }
 
-  const auth = getAdminAuth();
-  const db = getAdminFirestore();
   const { collections, summary: datasetTotals } = buildDemoDataset({ now });
 
   // 1. Seed Auth accounts (idempotent)
@@ -171,11 +188,36 @@ export async function seedDemoData({
   }
 
   return {
-    projectId: validated.projectId,
+    projectId,
     auth: { created: authCreated, skipped: authSkipped, total: DEMO_ACCOUNTS.length },
     firestore: { created: docsCreated, skipped: docsSkipped, collections: collectionStats, datasetTotals },
     mockDrive: { filesCreated: driveFilesCreated, filesSkipped: driveFilesSkipped, total: sampleFiles.length }
   };
+}
+
+/**
+ * Idempotently seeds Auth accounts, Firestore synthetic records, and Mock Drive sample PDFs.
+ * Existing accounts/documents/files are preserved unchanged.
+ */
+export async function seedDemoData({
+  env = process.env,
+  now = new Date(),
+  mockDriveRoot = DEFAULT_MOCK_DRIVE_ROOT,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const validated = assertSafeDemoScriptEnv(env);
+  await verifyEmulatorsReachable(validated, fetchImpl);
+
+  const auth = getAdminAuth();
+  const db = getAdminFirestore();
+  return await seedDemoDatasetIntoTargets({
+    auth,
+    db,
+    projectId: validated.projectId,
+    env,
+    now,
+    mockDriveRoot
+  });
 }
 
 const isDirectExecution = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

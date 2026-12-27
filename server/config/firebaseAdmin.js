@@ -89,12 +89,51 @@ export function isVerifiedDemoMode(env = process.env) {
   }
 }
 
-// NEVER load `.env` or `.env.local` in explicit demo mode so local/prod credentials cannot contaminate demo mode
-if (process.env.SANGAM_DEMO_MODE !== 'true') {
+// NEVER load `.env` or `.env.local` in explicit demo mode or isolated emulator test mode
+// so local/prod credentials cannot contaminate offline runs
+const isIsolatedOfflineMode =
+  process.env.SANGAM_DEMO_MODE === 'true' ||
+  (process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true');
+if (!isIsolatedOfflineMode) {
   dotenv.config();
   if (fs.existsSync('.env.local')) {
     dotenv.config({ path: '.env.local' });
   }
+}
+
+const TEST_ONLY_ALLOWED_FIRESTORE_HOST = '127.0.0.1:18080';
+const TEST_ONLY_ALLOWED_AUTH_HOST = '127.0.0.1:19099';
+const TEST_ONLY_FORBIDDEN_PROJECTS = new Set(['demo-sangam-local', 'sangam-30ac8', 'sangam-30ac8-test']);
+
+function assertValidIsolatedTestModeEnv(env = process.env) {
+  if (env.NODE_ENV !== 'test' || env.SANGAM_TEST_EMULATOR_MODE !== 'true') return null;
+  if (env.VERCEL || env.K_SERVICE || env.GAE_SERVICE) {
+    throw new Error('TEST ISOLATION ERROR: SANGAM_TEST_EMULATOR_MODE is forbidden in cloud/production runtimes.');
+  }
+  if (env.SANGAM_DEMO_MODE === 'true') {
+    throw new Error('TEST ISOLATION ERROR: SANGAM_DEMO_MODE=true cannot be combined with SANGAM_TEST_EMULATOR_MODE=true.');
+  }
+  if (
+    env.GOOGLE_APPLICATION_CREDENTIALS ||
+    env.USE_LOCAL_ADC === 'true' ||
+    env.FIREBASE_PRIVATE_KEY ||
+    env.FIREBASE_CLIENT_EMAIL
+  ) {
+    throw new Error('TEST ISOLATION ERROR: Cloud, ADC, or service account credentials are forbidden in SANGAM_TEST_EMULATOR_MODE.');
+  }
+  const projectId = String(env.FIREBASE_PROJECT_ID || '').trim();
+  if (!projectId || TEST_ONLY_FORBIDDEN_PROJECTS.has(projectId)) {
+    throw new Error(`TEST ISOLATION ERROR: Forbidden or missing FIREBASE_PROJECT_ID='${projectId || '(empty)'}' in SANGAM_TEST_EMULATOR_MODE.`);
+  }
+  const fsHost = String(env.FIRESTORE_EMULATOR_HOST || '').trim();
+  if (fsHost !== TEST_ONLY_ALLOWED_FIRESTORE_HOST) {
+    throw new Error(`TEST ISOLATION ERROR: FIRESTORE_EMULATOR_HOST must be '${TEST_ONLY_ALLOWED_FIRESTORE_HOST}' in SANGAM_TEST_EMULATOR_MODE (got '${fsHost || '(empty)'}').`);
+  }
+  const authHost = String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+  if (authHost && authHost !== TEST_ONLY_ALLOWED_AUTH_HOST) {
+    throw new Error(`TEST ISOLATION ERROR: FIREBASE_AUTH_EMULATOR_HOST must be '${TEST_ONLY_ALLOWED_AUTH_HOST}' in SANGAM_TEST_EMULATOR_MODE (got '${authHost}').`);
+  }
+  return { projectId, firestoreEmulatorHost: fsHost, authEmulatorHost: authHost || null };
 }
 
 let adminApp = null;
@@ -111,6 +150,9 @@ export function getProjectId() {
   if (process.env.SANGAM_DEMO_MODE === 'true') {
     const validated = assertValidDemoBackendConfig(process.env);
     return validated.projectId;
+  }
+  if (process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true') {
+    return assertValidIsolatedTestModeEnv(process.env).projectId;
   }
   return (
     process.env.FIREBASE_PROJECT_ID ||
@@ -202,6 +244,19 @@ export function getFirebaseAdmin() {
       projectId: demo.projectId
     });
     initializedAuthMode = 'local_demo_emulator';
+    initializedServiceAccount = null;
+    return adminApp;
+  }
+
+  // Explicit isolated automated emulator test mode — NEVER falls through to Options 0-3 (ADC/service account)
+  if (process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true') {
+    const testCfg = assertValidIsolatedTestModeEnv(process.env);
+    process.env.GOOGLE_CLOUD_PROJECT = testCfg.projectId;
+    process.env.GCLOUD_PROJECT = testCfg.projectId;
+    adminApp = initializeApp({
+      projectId: testCfg.projectId
+    });
+    initializedAuthMode = 'isolated_test_emulator';
     initializedServiceAccount = null;
     return adminApp;
   }

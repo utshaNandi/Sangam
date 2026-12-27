@@ -21,10 +21,18 @@ import {
 } from '../src/services/attendanceService.js';
 import { savePeriodAttendanceDirectForRulesTest as savePeriodAttendance } from './helpers/attendanceRulesTestHelper.mjs';
 
+import {
+  TEST_FIRESTORE_EMULATOR_HOST,
+  TEST_FIRESTORE_EMULATOR_PORT,
+  configureIsolatedTestEmulatorEnv
+} from './helpers/emulatorTestSafety.mjs';
+
+const TEST_EMU = configureIsolatedTestEmulatorEnv({ projectId: 'demo-sangam-3b1a', requireAuth: false });
+
 const rules = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
 const testEnv = await initializeTestEnvironment({
-  projectId: 'demo-sangam-3b1a',
-  firestore: { host: '127.0.0.1', port: 8080, rules }
+  projectId: TEST_EMU.projectId,
+  firestore: { host: '127.0.0.1', port: TEST_FIRESTORE_EMULATOR_PORT, rules }
 });
 
 const INST = 'DEMO_INST';

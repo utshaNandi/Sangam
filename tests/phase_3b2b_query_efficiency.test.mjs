@@ -6,15 +6,19 @@
  * 1,000 synthetic record measurements).
  *
  * Run:
- *   node_modules\.bin\firebase emulators:exec --only auth,firestore --project demo-sangam-local "node tests/phase_3b2b_query_efficiency.test.mjs"
+ *   npm run test:emulators
  */
 
-process.env.NODE_ENV = 'test';
-process.env.TEST_MODE = 'true';
-process.env.SANGAM_DEMO_MODE = 'true';
-process.env.FIREBASE_PROJECT_ID = 'demo-sangam-local';
-process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
-process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
+import {
+  TEST_EMULATOR_PROJECT_ID,
+  configureIsolatedTestEmulatorEnv,
+  clearIsolatedTestEmulators
+} from './helpers/emulatorTestSafety.mjs';
+
+const TEST_EMU = configureIsolatedTestEmulatorEnv({
+  projectId: TEST_EMULATOR_PROJECT_ID,
+  requireAuth: false
+});
 
 import assert from 'node:assert/strict';
 
@@ -436,7 +440,7 @@ try {
 
   // 7. Local Emulator Benchmarks (100 & 1,000 synthetic records)
   await test('Emulator benchmark: getAssignmentSubmissions (100 & 1,000 docs) and getStudentsForSection (100 & 1,000 docs)', async () => {
-    await fetch('http://127.0.0.1:8080/emulator/v1/projects/demo-sangam-local/databases/(default)/documents', { method: 'DELETE' });
+    await clearIsolatedTestEmulators({ projectId: TEST_EMU.projectId, clearAuth: false, clearFirestore: true });
 
     const seedBatch = async (count) => {
       await adminDb.collection('users').doc('bench_fac').set({
@@ -471,7 +475,7 @@ try {
     };
 
     for (const size of [100, 1000]) {
-      await fetch('http://127.0.0.1:8080/emulator/v1/projects/demo-sangam-local/databases/(default)/documents', { method: 'DELETE' });
+      await clearIsolatedTestEmulators({ projectId: TEST_EMU.projectId, clearAuth: false, clearFirestore: true });
       await seedBatch(size);
 
       googleDriveService.setTestDb(adminDb);

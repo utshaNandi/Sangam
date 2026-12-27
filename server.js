@@ -26,10 +26,12 @@ import subjectRoutes from './server/routes/subjectRoutes.js';
 import attendanceRoutes from './server/routes/attendanceRoutes.js';
 
 const isDemoModeRequested = process.env.SANGAM_DEMO_MODE === 'true';
+const isIsolatedTestEmulatorMode =
+  process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true';
 if (isDemoModeRequested) {
   // Fail closed immediately on any invalid demo config before touching any env files or starting Express
   assertValidDemoBackendConfig(process.env);
-} else {
+} else if (!isIsolatedTestEmulatorMode) {
   dotenv.config();
   if (fs.existsSync('.env.local')) {
     dotenv.config({ path: '.env.local' });

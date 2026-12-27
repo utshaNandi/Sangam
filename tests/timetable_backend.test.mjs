@@ -33,15 +33,21 @@ import {
 const rulesPath = path.resolve('firestore.rules');
 const rules = fs.readFileSync(rulesPath, 'utf8');
 
-const PROJECT_ID = 'sangam-timetable-test';
+import {
+  TEST_FIRESTORE_EMULATOR_PORT,
+  configureIsolatedTestEmulatorEnv
+} from './helpers/emulatorTestSafety.mjs';
 
-console.log('Connecting to Firestore emulator on port 8080 for timetable backend testing...');
+const PROJECT_ID = 'sangam-timetable-test';
+const TEST_EMU = configureIsolatedTestEmulatorEnv({ projectId: PROJECT_ID, requireAuth: false });
+
+console.log(`Connecting to isolated Firestore test emulator on port ${TEST_FIRESTORE_EMULATOR_PORT} for timetable backend testing...`);
 const testEnv = await initializeTestEnvironment({
-  projectId: PROJECT_ID,
+  projectId: TEST_EMU.projectId,
   firestore: {
     rules,
     host: '127.0.0.1',
-    port: 8080,
+    port: TEST_FIRESTORE_EMULATOR_PORT,
   },
 });
 
