@@ -1,7 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Icons } from '../Teacher/Icons';
-import { fetchAnnouncements } from '../../services/announcementService.js';
+import {
+  fetchAnnouncements,
+  downloadAnnouncementAttachment
+} from '../../services/announcementService.js';
 import StudentStudyMaterialsView from './StudentStudyMaterialsView';
+import AnnouncementAttachmentModal from '../../components/AnnouncementAttachmentModal';
+import { formatFileSize, isSafeAttachmentUrl } from '../../utils/announcementAttachments.js';
 
 export default function AcademicSpace({ userProfile, initialTab = 'materials' }) {
   const department = userProfile?.department;
@@ -19,6 +24,7 @@ export default function AcademicSpace({ userProfile, initialTab = 'materials' })
   const [announcements, setAnnouncements] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [previewModalState, setPreviewModalState] = useState(null);
 
   useEffect(() => {
     if (initialTab) {
@@ -177,6 +183,53 @@ export default function AcademicSpace({ userProfile, initialTab = 'materials' })
                         )}
                       </div>
                       <p className="text-slate-600 text-sm font-medium leading-relaxed whitespace-pre-line">{ann.content}</p>
+                      {Array.isArray(ann.attachments) && ann.attachments.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          {ann.attachments.map((att, idx) => (
+                            <div
+                              key={att.id || idx}
+                              className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-full bg-slate-100 border border-slate-200/80 text-xs text-slate-700"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setPreviewModalState({ announcement: ann, initialAttachmentIndex: idx })}
+                                className="inline-flex items-center gap-1.5 font-semibold hover:text-slate-950 transition-colors cursor-pointer"
+                                title={`Preview ${att.name}`}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                                </svg>
+                                <span className="truncate max-w-[210px]">{att.name}</span>
+                                {att.size ? (
+                                  <span className="text-[11px] font-medium text-slate-400">
+                                    {formatFileSize(att.size)}
+                                  </span>
+                                ) : null}
+                              </button>
+                              {isSafeAttachmentUrl(att.url) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    downloadAnnouncementAttachment(att).catch((err) =>
+                                      setError(err?.message || 'Unable to download attachment.')
+                                    );
+                                  }}
+                                  aria-label={`Download ${att.name}`}
+                                  title="Download"
+                                  className="w-6 h-6 rounded-full inline-flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/80 transition-colors cursor-pointer"
+                                >
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="7 10 12 15 17 10" />
+                                    <line x1="12" y1="15" x2="12" y2="3" />
+                                  </svg>
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       <div className="flex items-center gap-2.5 text-xs font-bold text-slate-400 pt-1">
                         <span className="text-slate-600 bg-slate-50 px-2.5 py-1.5 rounded-md">{author}</span>
                         <span className="text-slate-300">•</span>
@@ -189,6 +242,14 @@ export default function AcademicSpace({ userProfile, initialTab = 'materials' })
             )}
           </div>
         </div>
+      )}
+
+      {previewModalState && (
+        <AnnouncementAttachmentModal
+          announcement={previewModalState.announcement}
+          initialAttachmentIndex={previewModalState.initialAttachmentIndex}
+          onClose={() => setPreviewModalState(null)}
+        />
       )}
 
     </div>

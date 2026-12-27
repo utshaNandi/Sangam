@@ -2,6 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { createPortal } from 'react-dom';
 import {
   fetchDashboardAnnouncements,
+  downloadAnnouncementAttachment,
   ANNOUNCEMENT_THEMES,
   isDirectorOrHodRole,
   isDirectorOrHodAnnouncement,
@@ -9,6 +10,12 @@ import {
   filterAnnouncementsByPeriod,
   mapAnnouncementToPanelItem
 } from '../../services/announcementService.js';
+import PdfPreview, { preloadPdf } from './PdfPreview';
+import {
+  formatFileSize,
+  isSafeAttachmentUrl,
+  getAttachmentPreviewKind
+} from '../../utils/announcementAttachments.js';
 
 export {
   ANNOUNCEMENT_THEMES,
@@ -75,6 +82,8 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
   const [toastMessage, setToastMessage] = useState(null);
   const [isSwitching, setIsSwitching] = useState(false);
   const [expandedSnapshot, setExpandedSnapshot] = useState(null);
+  const [activePreviewAttachmentIdx, setActivePreviewAttachmentIdx] = useState(null);
+  const [attachmentPreviewErrors, setAttachmentPreviewErrors] = useState({});
 
   const switchTimeoutRef = useRef(null);
   const toastTimeoutRef = useRef(null);
@@ -316,12 +325,31 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
       ? detailsPanelRef.current.getBoundingClientRect()
       : null;
 
+    const rawAttachments = Array.isArray(rawMatch?.attachments)
+      ? rawMatch.attachments
+      : rawMatch?.attachment
+      ? [rawMatch.attachment]
+      : Array.isArray(currentItem.attachments)
+      ? currentItem.attachments
+      : [];
+
+    // Warm up small PDF previews silently when expanding (skip large >2MB files until clicked)
+    rawAttachments.forEach((att) => {
+      const isSmallEnoughToPreload = !att?.size || Number(att.size) <= 2 * 1024 * 1024;
+      if (att?.url && isSmallEnoughToPreload && getAttachmentPreviewKind(att) === 'pdf') {
+        preloadPdf(att.url);
+      }
+    });
+
+    setActivePreviewAttachmentIdx(null);
+    setAttachmentPreviewErrors({});
     isCollapsingRef.current = false;
     setExpandedSnapshot({
       item: currentItem,
       fullObservation,
       fullActionItems,
       showActionItems,
+      attachments: rawAttachments,
       originRect
     });
   }, [expandedSnapshot, currentItem, eligibleAnnouncements, selectedIndex]);
@@ -342,6 +370,8 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
         dialog.close();
       }
       isCollapsingRef.current = false;
+      setActivePreviewAttachmentIdx(null);
+      setAttachmentPreviewErrors({});
       setExpandedSnapshot(null);
     };
 
@@ -870,6 +900,41 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
           word-break: break-word;
           text-wrap: balance;
         }
+
+        .sangam-announcement-dialog .expanded-split-shell {
+          display: flex;
+          flex: 1 1 0%;
+          min-height: 0;
+          width: 100%;
+          overflow: hidden;
+        }
+
+        .sangam-announcement-dialog .expanded-preview-pane {
+          transition:
+            flex-basis 340ms cubic-bezier(0.32, 0.72, 0, 1),
+            opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+            transform 340ms cubic-bezier(0.32, 0.72, 0, 1);
+          will-change: opacity, transform;
+        }
+
+        .sangam-announcement-dialog .expanded-attachment-chip {
+          background-color: rgba(255, 255, 255, 0.44);
+          border: 1px solid rgba(30, 30, 30, 0.08);
+          transition:
+            background-color 0.18s ease,
+            border-color 0.18s ease,
+            transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .sangam-announcement-dialog .expanded-attachment-chip:hover {
+          background-color: rgba(255, 255, 255, 0.72);
+          border-color: rgba(30, 30, 30, 0.16);
+        }
+
+        .sangam-announcement-dialog .expanded-attachment-chip.is-active {
+          background-color: rgba(255, 255, 255, 0.88);
+          border-color: rgba(30, 30, 30, 0.24);
+        }
       `}</style>
 
       {/* Section Headers Row: Side-by-side matching the columns below */}
@@ -1158,15 +1223,55 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
             data-state="open"
             onCancel={(e) => {
               e.preventDefault();
-              handleCollapseAnnouncement();
+              if (activePreviewAttachmentIdx !== null) {
+                setActivePreviewAttachmentIdx(null);
+              } else {
+                handleCollapseAnnouncement();
+              }
             }}
             onClose={() => {
               if (!isCollapsingRef.current) {
                 cancelActiveAnimations();
+                setActivePreviewAttachmentIdx(null);
+                setAttachmentPreviewErrors({});
                 setExpandedSnapshot(null);
               }
             }}
           >
+            {(() => {
+              const expAttachments = Array.isArray(expandedSnapshot.attachments)
+                ? expandedSnapshot.attachments
+                : [];
+              const isPreviewOpen =
+                activePreviewAttachmentIdx !== null &&
+                Boolean(expAttachments[activePreviewAttachmentIdx]);
+              const activeAtt = isPreviewOpen
+                ? expAttachments[activePreviewAttachmentIdx]
+                : null;
+              const activeAttKey = activeAtt?.id || String(activePreviewAttachmentIdx);
+              const isPdfMeta =
+                activeAtt &&
+                (String(activeAtt.type || '').toLowerCase() === 'application/pdf' ||
+                  /\.pdf$/i.test(String(activeAtt.name || '')));
+              const activeAttKind = !activeAtt
+                ? 'unsupported'
+                : isPdfMeta
+                ? 'pdf'
+                : !attachmentPreviewErrors[activeAttKey]
+                ? getAttachmentPreviewKind(activeAtt)
+                : 'unsupported';
+
+              const handleDownloadExpandedAtt = async (att) => {
+                try {
+                  await downloadAnnouncementAttachment(att);
+                } catch (err) {
+                  setToastMessage(err?.message || 'Unable to download attachment.');
+                  if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+                  toastTimeoutRef.current = setTimeout(() => setToastMessage(null), 2600);
+                }
+              };
+
+              return (
             <div
               ref={expandedSurfaceRef}
               className="fixed inset-0 flex flex-col"
@@ -1204,118 +1309,348 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
                 </svg>
               </button>
 
-              {/* Scrollable Full-Screen Reading Canvas (scrolls only when necessary) */}
-              <div
-                ref={expandedScrollRef}
-                className="expanded-scroll-area flex-1 min-h-0 overflow-y-auto px-6 py-16 sm:px-12 sm:py-20 lg:px-16"
-              >
-                <article
-                  ref={expandedContentRef}
-                  className="max-w-[760px] w-full mx-auto flex flex-col gap-6 sm:gap-7"
+              {/* Unified Full-Screen Container: Single Column or Two-Column Split with Preview */}
+              <div className="expanded-split-shell flex-col md:flex-row">
+                {/* Left Side: Announcement Content (scrolls only when necessary) */}
+                <div
+                  ref={expandedScrollRef}
+                  className={`expanded-scroll-area min-h-0 overflow-y-auto px-6 py-16 sm:px-12 sm:py-20 lg:px-16 transition-[flex-basis,width] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] ${
+                    isPreviewOpen
+                      ? 'flex-1 md:flex-none md:w-1/2 border-b md:border-b-0 md:border-r border-[#1E1E1E]/[0.12]'
+                      : 'flex-1 w-full'
+                  }`}
                 >
-                  {/* Header: Badge + Title + Demographics + Tags */}
-                  <header className="flex flex-col gap-3.5 sm:gap-4">
-                    <div className="flex flex-wrap items-center gap-2.5 pr-12">
-                      <span className="bg-white text-[#1E1E1E] text-[11px] font-bold tracking-tight px-3.5 py-1 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.06)] whitespace-nowrap">
-                        {expandedSnapshot.item.badgeCode}
-                      </span>
+                  <article
+                    ref={expandedContentRef}
+                    className={`${isPreviewOpen ? 'max-w-[580px]' : 'max-w-[760px]'} w-full mx-auto flex flex-col gap-6 sm:gap-7`}
+                  >
+                    {/* Header: Badge + Title + Demographics + Tags */}
+                    <header className="flex flex-col gap-3.5 sm:gap-4">
+                      <div className="flex flex-wrap items-center gap-2.5 pr-12">
+                        <span className="bg-white text-[#1E1E1E] text-[11px] font-bold tracking-tight px-3.5 py-1 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.06)] whitespace-nowrap">
+                          {expandedSnapshot.item.badgeCode}
+                        </span>
+                        <span
+                          className="text-[12.5px] font-semibold"
+                          style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                        >
+                          {expandedSnapshot.item.time}
+                        </span>
+                      </div>
+
+                      <h1
+                        id={expandedTitleId}
+                        className="expanded-title text-[26px] sm:text-[34px] lg:text-[38px] font-bold text-[#1E1E1E] tracking-[-0.02em] leading-[1.18] m-0"
+                      >
+                        {expandedSnapshot.item.name}
+                      </h1>
+
+                      <p className="text-[14px] sm:text-[15px] font-semibold text-[#2A2A2A] m-0 leading-[1.45] wrap-anywhere">
+                        {expandedSnapshot.item.demographics}
+                      </p>
+
+                      {Array.isArray(expandedSnapshot.item.tags) && expandedSnapshot.item.tags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          {expandedSnapshot.item.tags.map((tag, idx) => (
+                            <span
+                              key={idx}
+                              className="text-[#1E1E1E] text-[12px] font-semibold px-3.5 py-1 rounded-full"
+                              style={{ backgroundColor: expandedSnapshot.item.tagBg || '#EFECE1' }}
+                            >
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </header>
+
+                    {/* Hairline Separator */}
+                    <div className="border-t border-[#1E1E1E]/[0.12]" />
+
+                    {/* Published By Metadata */}
+                    <div className="flex flex-col sm:flex-row sm:items-baseline gap-1.5 sm:gap-4 text-[13.5px] sm:text-[14px] leading-[1.5]">
                       <span
-                        className="text-[12.5px] font-semibold"
+                        className="font-medium shrink-0 sm:w-[116px]"
                         style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
                       >
-                        {expandedSnapshot.item.time}
+                        {PANEL_HEADERS.labels[0]}
                       </span>
-                    </div>
-
-                    <h1
-                      id={expandedTitleId}
-                      className="expanded-title text-[26px] sm:text-[34px] lg:text-[38px] font-bold text-[#1E1E1E] tracking-[-0.02em] leading-[1.18] m-0"
-                    >
-                      {expandedSnapshot.item.name}
-                    </h1>
-
-                    <p className="text-[14px] sm:text-[15px] font-semibold text-[#2A2A2A] m-0 leading-[1.45] wrap-anywhere">
-                      {expandedSnapshot.item.demographics}
-                    </p>
-
-                    {Array.isArray(expandedSnapshot.item.tags) && expandedSnapshot.item.tags.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        {expandedSnapshot.item.tags.map((tag, idx) => (
-                          <span
-                            key={idx}
-                            className="text-[#1E1E1E] text-[12px] font-semibold px-3.5 py-1 rounded-full"
-                            style={{ backgroundColor: expandedSnapshot.item.tagBg || '#EFECE1' }}
+                      <div className="text-[#1F1F1F] font-medium min-w-0 wrap-anywhere">
+                        <span>
+                          <span className="underline decoration-[#1F1F1F]/70 underline-offset-2 font-semibold">
+                            {expandedSnapshot.item.checkedBy}
+                          </span>{' '}
+                          {expandedSnapshot.item.checkedDate}
+                        </span>
+                        <div className="mt-1">
+                          <span>{PANEL_HEADERS.subPrefix}</span>
+                          <button
+                            type="button"
+                            onClick={() => handlePrescriptionClick(expandedSnapshot.item)}
+                            className="text-[#2B6CB0] hover:text-[#1D4ED8] underline font-semibold transition-colors cursor-pointer wrap-anywhere text-left"
                           >
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </header>
-
-                  {/* Hairline Separator */}
-                  <div className="border-t border-[#1E1E1E]/[0.12]" />
-
-                  {/* Published By Metadata */}
-                  <div className="flex flex-col sm:flex-row sm:items-baseline gap-1.5 sm:gap-4 text-[13.5px] sm:text-[14px] leading-[1.5]">
-                    <span
-                      className="font-medium shrink-0 sm:w-[116px]"
-                      style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
-                    >
-                      {PANEL_HEADERS.labels[0]}
-                    </span>
-                    <div className="text-[#1F1F1F] font-medium min-w-0 wrap-anywhere">
-                      <span>
-                        <span className="underline decoration-[#1F1F1F]/70 underline-offset-2 font-semibold">
-                          {expandedSnapshot.item.checkedBy}
-                        </span>{' '}
-                        {expandedSnapshot.item.checkedDate}
-                      </span>
-                      <div className="mt-1">
-                        <span>{PANEL_HEADERS.subPrefix}</span>
-                        <button
-                          type="button"
-                          onClick={() => handlePrescriptionClick(expandedSnapshot.item)}
-                          className="text-[#2B6CB0] hover:text-[#1D4ED8] underline font-semibold transition-colors cursor-pointer wrap-anywhere text-left"
-                        >
-                          {expandedSnapshot.item.refCode}
-                        </button>
+                            {expandedSnapshot.item.refCode}
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  {/* Full Untruncated Announcement Body */}
-                  <div className="flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-4">
-                    <span
-                      className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px]"
-                      style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
-                    >
-                      {PANEL_HEADERS.labels[1]}
-                    </span>
-                    <div className="expanded-prose text-[15.5px] sm:text-[17px] leading-[1.7] font-medium text-[#1F1F1F] whitespace-pre-wrap min-w-0 flex-1">
-                      {expandedSnapshot.fullObservation}
-                    </div>
-                  </div>
-
-                  {/* Full Action Items (when explicit or multi-line content exists) */}
-                  {expandedSnapshot.showActionItems && expandedSnapshot.fullActionItems.length > 0 && (
+                    {/* Full Untruncated Announcement Body */}
                     <div className="flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-4">
                       <span
                         className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px]"
                         style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
                       >
-                        {PANEL_HEADERS.labels[2]}
+                        {PANEL_HEADERS.labels[1]}
                       </span>
-                      <div className="expanded-prose text-[15px] sm:text-[16px] leading-[1.65] font-medium text-[#1F1F1F] space-y-2.5 min-w-0 flex-1">
-                        {expandedSnapshot.fullActionItems.map((line, idx) => (
-                          <p key={idx} className="m-0 whitespace-pre-wrap">
-                            {line}
-                          </p>
-                        ))}
+                      <div className="expanded-prose text-[15.5px] sm:text-[17px] leading-[1.7] font-medium text-[#1F1F1F] whitespace-pre-wrap min-w-0 flex-1">
+                        {expandedSnapshot.fullObservation}
                       </div>
                     </div>
-                  )}
-                </article>
+
+                    {/* Full Action Items (when explicit or multi-line content exists) */}
+                    {expandedSnapshot.showActionItems && expandedSnapshot.fullActionItems.length > 0 && (
+                      <div className="flex flex-col sm:flex-row sm:items-baseline gap-2 sm:gap-4">
+                        <span
+                          className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px]"
+                          style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                        >
+                          {PANEL_HEADERS.labels[2]}
+                        </span>
+                        <div className="expanded-prose text-[15px] sm:text-[16px] leading-[1.65] font-medium text-[#1F1F1F] space-y-2.5 min-w-0 flex-1">
+                          {expandedSnapshot.fullActionItems.map((line, idx) => (
+                            <p key={idx} className="m-0 whitespace-pre-wrap">
+                              {line}
+                            </p>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Inline Attachments Row (Click to reveal unified right-side preview) */}
+                    {expAttachments.length > 0 && (
+                      <div className="flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4 pt-1">
+                        <span
+                          className="text-[13.5px] sm:text-[14px] font-medium shrink-0 sm:w-[116px] sm:pt-2"
+                          style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                        >
+                          Attachments
+                        </span>
+                        <div className="flex flex-wrap gap-2 min-w-0 flex-1">
+                          {expAttachments.map((att, idx) => {
+                            const isSelected = activePreviewAttachmentIdx === idx;
+                            return (
+                              <div
+                                key={att.id || idx}
+                                className={`expanded-attachment-chip inline-flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-full max-w-full ${
+                                  isSelected ? 'is-active' : ''
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActivePreviewAttachmentIdx((prev) =>
+                                      prev === idx ? null : idx
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-2 min-w-0 text-left cursor-pointer focus:outline-none"
+                                  title={isSelected ? 'Hide preview' : `Preview ${att.name}`}
+                                >
+                                  <svg
+                                    width="14"
+                                    height="14"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    className="shrink-0 opacity-75"
+                                    aria-hidden="true"
+                                  >
+                                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                                  </svg>
+                                  <span className="text-[13px] font-semibold text-[#1E1E1E] truncate max-w-[240px]">
+                                    {att.name}
+                                  </span>
+                                  {att.size ? (
+                                    <span
+                                      className="text-[11.5px] font-medium shrink-0"
+                                      style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                                    >
+                                      {formatFileSize(att.size)}
+                                    </span>
+                                  ) : null}
+                                </button>
+                                {isSafeAttachmentUrl(att.url) && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDownloadExpandedAtt(att);
+                                    }}
+                                    aria-label={`Download ${att.name}`}
+                                    title="Download"
+                                    className="w-7 h-7 rounded-full inline-flex items-center justify-center text-[#1E1E1E]/75 hover:text-[#1E1E1E] hover:bg-black/[0.06] transition-colors shrink-0 cursor-pointer"
+                                  >
+                                    <svg
+                                      width="13"
+                                      height="13"
+                                      viewBox="0 0 24 24"
+                                      fill="none"
+                                      stroke="currentColor"
+                                      strokeWidth="1.9"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      aria-hidden="true"
+                                    >
+                                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                      <polyline points="7 10 12 15 17 10" />
+                                      <line x1="12" y1="15" x2="12" y2="3" />
+                                    </svg>
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                </div>
+
+                {/* Right Side: Unified Inline Attachment Preview (same container & background color) */}
+                {isPreviewOpen && activeAtt && (
+                  <div className="expanded-preview-pane flex-1 md:flex-none md:w-1/2 min-h-[300px] md:min-h-0 flex flex-col px-6 pt-5 pb-6 sm:px-8 sm:pt-7 sm:pb-8 overflow-hidden">
+                    <div className="flex items-center justify-between gap-3 mb-4 pr-12 shrink-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <svg
+                          width="14"
+                          height="14"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="shrink-0 opacity-70"
+                          aria-hidden="true"
+                        >
+                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                        </svg>
+                        <span className="text-[13px] font-semibold text-[#1E1E1E] truncate">
+                          {activeAtt.name}
+                        </span>
+                        {activeAtt.size ? (
+                          <span
+                            className="text-[12px] font-medium shrink-0"
+                            style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                          >
+                            ({formatFileSize(activeAtt.size)})
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isSafeAttachmentUrl(activeAtt.url) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadExpandedAtt(activeAtt)}
+                            aria-label={`Download ${activeAtt.name}`}
+                            title="Download"
+                            className="h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-[#1E1E1E]/85 hover:text-[#1E1E1E] hover:bg-black/[0.06] transition-colors cursor-pointer"
+                          >
+                            <svg
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.9"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                              <polyline points="7 10 12 15 17 10" />
+                              <line x1="12" y1="15" x2="12" y2="3" />
+                            </svg>
+                            <span className="hidden sm:inline">Download</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActivePreviewAttachmentIdx(null)}
+                          aria-label="Close attachment preview"
+                          title="Close preview"
+                          className="w-8 h-8 rounded-full inline-flex items-center justify-center text-[#1E1E1E]/75 hover:text-[#1E1E1E] hover:bg-black/[0.06] transition-colors cursor-pointer"
+                        >
+                          <svg
+                            width="15"
+                            height="15"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.9"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 min-h-0 w-full flex flex-col items-center justify-center overflow-hidden select-none">
+                      {activeAttKind === 'pdf' && (
+                        <PdfPreview
+                          url={activeAtt.url}
+                          name={activeAtt.name}
+                        />
+                      )}
+
+                      {activeAttKind === 'image' && (
+                        <div className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
+                          <img
+                            src={activeAtt.url}
+                            alt={activeAtt.name}
+                            onError={() =>
+                              setAttachmentPreviewErrors((prev) =>
+                                prev[activeAttKey] ? prev : { ...prev, [activeAttKey]: true }
+                              )
+                            }
+                            className="max-w-full max-h-full w-auto h-auto object-contain rounded-[14px]"
+                          />
+                        </div>
+                      )}
+
+                      {activeAttKind === 'unsupported' && (
+                        <div className="flex flex-col items-center justify-center text-center px-6 py-8 max-w-[320px]">
+                          <div className="text-[14px] font-semibold text-[#1E1E1E] break-all mb-1">
+                            {activeAtt.name}
+                          </div>
+                          <div
+                            className="text-[12px] mb-4"
+                            style={{ color: expandedSnapshot.item.mutedColor || '#6B6860' }}
+                          >
+                            Preview unavailable
+                          </div>
+                          {isSafeAttachmentUrl(activeAtt.url) && (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadExpandedAtt(activeAtt)}
+                              className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-white/60 hover:bg-white/90 text-[12.5px] font-semibold text-[#1E1E1E] transition-colors cursor-pointer"
+                            >
+                              Download File
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Toast inside Top-Layer Dialog when Reference Link is Clicked */}
@@ -1327,6 +1662,8 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
                 {toastMessage || 'Opened reference details'}
               </div>
             </div>
+              );
+            })()}
           </dialog>,
           document.body
         )}

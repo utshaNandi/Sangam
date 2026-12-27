@@ -1,6 +1,16 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Icons } from '../Teacher/Icons';
-import { fetchAnnouncements, postAnnouncement } from '../../services/announcementService.js';
+import {
+  fetchAnnouncements,
+  postAnnouncement,
+  downloadAnnouncementAttachment
+} from '../../services/announcementService.js';
+import AnnouncementAttachmentModal from '../../components/AnnouncementAttachmentModal';
+import {
+  formatFileSize,
+  isSafeAttachmentUrl,
+  validateSelectedAttachmentFiles
+} from '../../utils/announcementAttachments.js';
 
 export const DIRECTOR_DEPARTMENTS = [
   'Computer Science',
@@ -52,6 +62,9 @@ export function DirectorAnnouncementsView({ userProfile }) {
   const [section, setSection] = useState('Section A');
   const [priority, setPriority] = useState('normal'); // 'normal' | 'urgent'
   const [category, setCategory] = useState('general');
+  const [composeAttachments, setComposeAttachments] = useState([]);
+  const [previewModalState, setPreviewModalState] = useState(null);
+  const fileInputRef = useRef(null);
 
   const institutionName = userProfile?.institution || 'Institution';
 
@@ -123,7 +136,14 @@ export function DirectorAnnouncementsView({ userProfile }) {
         year: (scopeType === 'year' || scopeType === 'section') ? year : undefined,
         section: scopeType === 'section' ? section : undefined,
         priority,
-        category: category.trim() || 'general'
+        category: category.trim() || 'general',
+        attachments: composeAttachments.map((att) => ({
+          id: att.id,
+          name: att.name,
+          size: att.size,
+          type: att.type,
+          file: att.file
+        }))
       });
 
       setPostSuccess(
@@ -137,6 +157,7 @@ export function DirectorAnnouncementsView({ userProfile }) {
       );
       setTitle('');
       setContent('');
+      setComposeAttachments([]);
       setIsPostingOpen(false);
       await loadAnnouncements();
     } catch (err) {
@@ -417,6 +438,72 @@ export function DirectorAnnouncementsView({ userProfile }) {
               />
             </div>
 
+            {/* Attachments */}
+            <div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,image/png,image/jpeg,image/webp"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const { accepted, rejectedMessages } = validateSelectedAttachmentFiles(
+                    e.target.files,
+                    composeAttachments.length
+                  );
+                  if (accepted.length > 0) {
+                    setComposeAttachments((prev) => [
+                      ...prev,
+                      ...accepted.map(({ file, effectiveMime }) => ({
+                        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                        name: file.name,
+                        size: file.size,
+                        type: effectiveMime,
+                        file
+                      }))
+                    ]);
+                  }
+                  if (rejectedMessages.length > 0) {
+                    setPostError(rejectedMessages.join(' '));
+                  } else if (postError) {
+                    setPostError(null);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                  <span>Attach PDF / Image</span>
+                </button>
+                {composeAttachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-2 pl-3 pr-2 py-1.5 rounded-full bg-slate-100 border border-slate-200/80 text-xs font-medium text-slate-700"
+                  >
+                    <span className="truncate max-w-[180px]">{att.name}</span>
+                    <span className="text-[11px] text-slate-400">{formatFileSize(att.size)}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${att.name}`}
+                      onClick={() =>
+                        setComposeAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      className="text-slate-400 hover:text-slate-800 cursor-pointer leading-none"
+                    >
+                      &times;
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
             {/* Form Actions */}
             <div className="flex justify-end gap-2.5 pt-2">
               <button
@@ -568,6 +655,54 @@ export function DirectorAnnouncementsView({ userProfile }) {
                 {a.content}
               </p>
 
+              {Array.isArray(a.attachments) && a.attachments.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 mb-4">
+                  {a.attachments.map((att, idx) => (
+                    <div
+                      key={att.id || idx}
+                      className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-full bg-slate-100 border border-slate-200/80 text-xs text-slate-700"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPreviewModalState({ announcement: a, initialAttachmentIndex: idx })}
+                        className="inline-flex items-center gap-1.5 font-semibold hover:text-[#D67756] transition-colors cursor-pointer"
+                        title={`Preview ${att.name}`}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                        </svg>
+                        <span className="truncate max-w-[210px]">{att.name}</span>
+                        {att.size ? (
+                          <span className="text-[11px] font-medium text-slate-400">
+                            {formatFileSize(att.size)}
+                          </span>
+                        ) : null}
+                      </button>
+                      {isSafeAttachmentUrl(att.url) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            downloadAnnouncementAttachment(att).catch((err) =>
+                              setError(err?.message || 'Unable to download attachment.')
+                            );
+                          }}
+                          aria-label={`Download ${att.name}`}
+                          title="Download"
+                          className="w-6 h-6 rounded-full inline-flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/80 transition-colors cursor-pointer"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="7 10 12 15 17 10" />
+                            <line x1="12" y1="15" x2="12" y2="3" />
+                          </svg>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="flex items-center justify-between flex-wrap gap-2 pt-3 border-t border-slate-100">
                 <span className={`text-xs font-bold px-3 py-1 rounded-lg inline-block ${
                   a.scopeType === 'institution'
@@ -596,6 +731,14 @@ export function DirectorAnnouncementsView({ userProfile }) {
             </div>
           ))}
         </div>
+      )}
+
+      {previewModalState && (
+        <AnnouncementAttachmentModal
+          announcement={previewModalState.announcement}
+          initialAttachmentIndex={previewModalState.initialAttachmentIndex}
+          onClose={() => setPreviewModalState(null)}
+        />
       )}
     </div>
   );

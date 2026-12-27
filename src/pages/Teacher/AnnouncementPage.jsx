@@ -1,6 +1,17 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import PdfPreview, { preloadPdf } from './PdfPreview';
-import { fetchAnnouncements, postAnnouncement, mapBackendAnnouncementToItem } from '../../services/announcementService';
+import {
+  fetchAnnouncements,
+  postAnnouncement,
+  mapBackendAnnouncementToItem,
+  downloadAnnouncementAttachment
+} from '../../services/announcementService';
+import {
+  formatFileSize as formatAttachmentSize,
+  isSafeAttachmentUrl,
+  getAttachmentPreviewKind as resolveAttachmentPreviewKind,
+  validateSelectedAttachmentFiles
+} from '../../utils/announcementAttachments.js';
 
 /**
  * @typedef {'All' | 'Academic' | 'Routine' | 'General'} AnnouncementCategory
@@ -105,88 +116,11 @@ function formatSangamDate(date = new Date()) {
 }
 
 function formatFileSize(bytes) {
-  if (typeof bytes === 'string') return bytes;
-  if (!bytes || isNaN(bytes)) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  return `${mb.toFixed(1)} MB`;
-}
-
-const ALLOWED_INLINE_ATTACHMENT_MIMES = new Set([
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/webp'
-]);
-const MAX_INLINE_ATTACHMENT_BYTES = 500 * 1024; // 500 KB decoded (ADR-4 transitional limit)
-const MAX_TOTAL_INLINE_ATTACHMENT_BYTES = 700 * 1024; // 700 KB aggregate decoded limit
-
-function isSafeAttachmentUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== 'string') return false;
-  let cleaned = '';
-  for (let i = 0; i < rawUrl.length; i++) {
-    const code = rawUrl.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) cleaned += rawUrl[i];
-  }
-  cleaned = cleaned.trim();
-  if (!cleaned) return false;
-  const lower = cleaned.toLowerCase();
-  if (lower.startsWith('https://')) return true;
-  if (lower.startsWith('http://localhost') || lower.startsWith('http://127.0.0.1')) return true;
-  if (lower.startsWith('blob:') || lower.startsWith('/')) return !lower.startsWith('//');
-  if (lower.startsWith('data:')) {
-    return /^data:(image\/(png|jpeg|webp)|application\/pdf);base64,[A-Za-z0-9+/=\s]+$/i.test(cleaned);
-  }
-  return false;
+  return formatAttachmentSize(bytes);
 }
 
 function getAttachmentPreviewKind(att) {
-  if (!att) return 'unsupported';
-  const mime = (att.type || '').toLowerCase();
-  const name = (att.name || '').toLowerCase();
-  const url = (att.url || '').toLowerCase();
-
-  // Never render unsafe URLs or executable/SVG content inline
-  if (!isSafeAttachmentUrl(att.url)) return 'unsupported';
-  if (mime === 'image/svg+xml' || /\.svgz?$/i.test(name) || url.startsWith('data:image/svg+xml')) {
-    return 'unsupported';
-  }
-
-  if (
-    mime === 'image/png' ||
-    mime === 'image/jpeg' ||
-    mime === 'image/webp' ||
-    url.startsWith('data:image/png') ||
-    url.startsWith('data:image/jpeg') ||
-    url.startsWith('data:image/webp') ||
-    /\.(png|jpe?g|webp)$/i.test(name) ||
-    /\.(png|jpe?g|webp)(\?.*)?$/i.test(url)
-  ) {
-    return 'image';
-  }
-
-  if (
-    mime === 'application/pdf' ||
-    url.startsWith('data:application/pdf') ||
-    /\.pdf$/i.test(name) ||
-    /\.pdf(\?.*)?$/i.test(url)
-  ) {
-    return 'pdf';
-  }
-
-  return 'unsupported';
-}
-
-function readDataUrl(file) {
-  return new Promise((resolve) => {
-    if (!file || typeof FileReader === 'undefined') return resolve(null);
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
+  return resolveAttachmentPreviewKind(att);
 }
 
 const INITIAL_ANNOUNCEMENTS = [
@@ -409,7 +343,8 @@ export function App({ onBack, group, userProfile }) {
           ? [item.attachment]
           : [];
         attList.forEach((att) => {
-          if (att?.url && getAttachmentPreviewKind(att) === 'pdf') {
+          const isSmallEnoughToPreload = !att?.size || Number(att.size) <= 2 * 1024 * 1024;
+          if (att?.url && isSmallEnoughToPreload && getAttachmentPreviewKind(att) === 'pdf') {
             preloadPdf(att.url);
           }
         });
@@ -446,6 +381,19 @@ export function App({ onBack, group, userProfile }) {
 
   const handleToggleMaximizeDetailModal = useCallback(() => {
     setIsDetailMaximized((prev) => !prev);
+  }, []);
+
+  const handleAttachmentPreviewError = useCallback((attKey) => {
+    setPreviewLoadErrors((prev) => (prev[attKey] ? prev : { ...prev, [attKey]: true }));
+  }, []);
+
+  const handleDownloadAttachment = useCallback(async (att) => {
+    if (!att) return;
+    try {
+      await downloadAnnouncementAttachment(att);
+    } catch (err) {
+      console.warn('[AnnouncementPage] Attachment download failed:', err?.message || err);
+    }
   }, []);
 
   // Dynamic academic hierarchy branch breadcrumb (e.g. UEMK / CSE AI / 1st Year / Sec B)
@@ -564,6 +512,13 @@ export function App({ onBack, group, userProfile }) {
           : selectedAnnouncement.attachment
           ? [selectedAnnouncement.attachment]
           : [];
+        const currentAtt =
+          attList.length > 0
+            ? attList[Math.min(activeAttachmentIndex, attList.length - 1)]
+            : null;
+        if (getAttachmentPreviewKind(currentAtt) !== 'image') {
+          return;
+        }
         const imgIndices = attList
           .map((att, idx) => (getAttachmentPreviewKind(att) === 'image' ? idx : -1))
           .filter((idx) => idx !== -1);
@@ -592,6 +547,7 @@ export function App({ onBack, group, userProfile }) {
     isMoreMenuOpen,
     isTranslateMenuOpen,
     selectedAnnouncement,
+    activeAttachmentIndex,
     handleCloseComposer,
     handleCloseDetailModal,
   ]);
@@ -700,54 +656,19 @@ export function App({ onBack, group, userProfile }) {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const currentTotal = composeAttachments.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
-    let runningTotal = currentTotal;
-    const rejectedMessages = [];
-    const acceptedFiles = [];
+    const { accepted, rejectedMessages } = validateSelectedAttachmentFiles(
+      files,
+      composeAttachments.length
+    );
 
-    for (const file of Array.from(files)) {
-      const effectiveMime = (file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '')).toLowerCase();
-      if (!ALLOWED_INLINE_ATTACHMENT_MIMES.has(effectiveMime)) {
-        rejectedMessages.push(`'${file.name}' rejected: only PNG, JPEG, WebP, and PDF files are supported.`);
-        continue;
-      }
-      if (file.size === 0) {
-        rejectedMessages.push(`'${file.name}' rejected: file is empty.`);
-        continue;
-      }
-      if (file.size > MAX_INLINE_ATTACHMENT_BYTES) {
-        rejectedMessages.push(`'${file.name}' exceeds the 500 KB inline attachment limit.`);
-        continue;
-      }
-      if (runningTotal + file.size > MAX_TOTAL_INLINE_ATTACHMENT_BYTES) {
-        rejectedMessages.push(`'${file.name}' exceeds the 700 KB total attachment limit per announcement.`);
-        continue;
-      }
-      runningTotal += file.size;
-      acceptedFiles.push({ file, effectiveMime });
-    }
-
-    const newlyAttached = acceptedFiles.map(({ file, effectiveMime }) => {
-      const blobUrl = URL.createObjectURL(file);
-      const att = {
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: file.name,
-        size: file.size,
-        type: effectiveMime,
-        url: blobUrl,
-        file: file
-      };
-
-      if (typeof FileReader !== 'undefined') {
-        const reader = new FileReader();
-        reader.onload = () => {
-          att.dataUrl = reader.result;
-        };
-        reader.readAsDataURL(file);
-      }
-
-      return att;
-    });
+    const newlyAttached = accepted.map(({ file, effectiveMime }) => ({
+      id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: file.name,
+      size: file.size,
+      type: effectiveMime,
+      url: URL.createObjectURL(file),
+      file
+    }));
 
     if (newlyAttached.length > 0) {
       setComposeAttachments((prev) => [...prev, ...newlyAttached]);
@@ -808,23 +729,16 @@ export function App({ onBack, group, userProfile }) {
         return;
       }
 
-      // Prepare persistent serializable attachments with data URIs
-      const persistentAttachments = await Promise.all(
-        composeAttachments.map(async (att) => {
-          let finalUrl = att.dataUrl || att.url;
-          if ((!finalUrl || finalUrl.startsWith('blob:')) && att.file) {
-            const dataUrl = await readDataUrl(att.file);
-            if (dataUrl) finalUrl = dataUrl;
-          }
-          return {
-            id: att.id,
-            name: att.name,
-            size: att.size,
-            type: att.type,
-            url: finalUrl
-          };
-        })
-      );
+      // Pass real File objects so postAnnouncement uploads persistently via multipart/form-data
+      // (Drive-backed up to 15 MB, with server-side <= 500 KB inline fallback if Drive is disconnected).
+      const uploadAttachments = composeAttachments.map((att) => ({
+        id: att.id,
+        name: att.name,
+        size: att.size,
+        type: att.type,
+        url: att.file ? undefined : att.url,
+        file: att.file || undefined
+      }));
 
       const newAnnouncement = {
         id: `ann-${Date.now()}`,
@@ -839,7 +753,7 @@ export function App({ onBack, group, userProfile }) {
         category: composeCategory,
         status: composeStatus,
         isSaved: false,
-        attachments: persistentAttachments.length > 0 ? persistentAttachments : undefined,
+        attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
       };
 
       // Check if an external Sangam backend handler is registered on window
@@ -849,7 +763,7 @@ export function App({ onBack, group, userProfile }) {
       if (typeof win?.__SANGAM_PUBLISH_ANNOUNCEMENT__ === 'function') {
         created = await win.__SANGAM_PUBLISH_ANNOUNCEMENT__({
           ...newAnnouncement,
-          attachments: persistentAttachments,
+          attachments: uploadAttachments,
           department: dept,
           year: yr,
           section: sec,
@@ -865,10 +779,21 @@ export function App({ onBack, group, userProfile }) {
           section: sec,
           priority: composeStatus === 'Important' ? 'urgent' : 'normal',
           category: composeCategory.toLowerCase(),
-          attachments: persistentAttachments
+          attachments: uploadAttachments
         });
         created = res?.announcement;
       }
+
+      // Release temporary blob preview URLs now that backend returned persistent URLs
+      composeAttachments.forEach((att) => {
+        if (att?.url && att.url.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(att.url);
+          } catch {
+            // Ignore revoke errors
+          }
+        }
+      });
 
       const itemToAdd = created ? mapBackendAnnouncementToItem(created) : newAnnouncement;
       setAnnouncements((prev) => [itemToAdd, ...prev.filter(a => a.id !== itemToAdd.id)]);
@@ -1282,10 +1207,17 @@ export function App({ onBack, group, userProfile }) {
         const currentAttachment = hasAttachments
           ? attachmentsList[Math.min(activeAttachmentIndex, attachmentsList.length - 1)]
           : null;
-        const previewKind =
-          currentAttachment && !previewLoadErrors[currentAttachment.id || 'curr']
-            ? getAttachmentPreviewKind(currentAttachment)
-            : 'unsupported';
+        const isPdfByMetadata =
+          currentAttachment &&
+          (String(currentAttachment.type || '').toLowerCase() === 'application/pdf' ||
+            /\.pdf$/i.test(String(currentAttachment.name || '')));
+        const previewKind = !currentAttachment
+          ? 'unsupported'
+          : isPdfByMetadata
+          ? 'pdf'
+          : !previewLoadErrors[currentAttachment.id || 'curr']
+          ? getAttachmentPreviewKind(currentAttachment)
+          : 'unsupported';
 
         const imageAttachmentIndices = attachmentsList
           .map((att, idx) => (getAttachmentPreviewKind(att) === 'image' ? idx : -1))
@@ -1697,14 +1629,12 @@ export function App({ onBack, group, userProfile }) {
 
                       <div className="flex items-center gap-1.5 shrink-0">
                         {currentAttachment && isSafeAttachmentUrl(currentAttachment.url) && (
-                          <a
-                            href={currentAttachment.url}
-                            download={currentAttachment.name}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadAttachment(currentAttachment)}
                             aria-label={`Download ${currentAttachment.name}`}
                             title="Download attachment"
-                            className="h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-[#3D3C39] hover:text-[#141413] hover:bg-black/[0.05] transition-colors"
+                            className="h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-[#3D3C39] hover:text-[#141413] hover:bg-black/[0.05] transition-colors cursor-pointer"
                           >
                             <svg
                               width="13"
@@ -1721,7 +1651,7 @@ export function App({ onBack, group, userProfile }) {
                               <line x1="12" y1="15" x2="12" y2="3" />
                             </svg>
                             <span className="hidden sm:inline">Download</span>
-                          </a>
+                          </button>
                         )}
 
                         <div
@@ -1872,12 +1802,6 @@ export function App({ onBack, group, userProfile }) {
                         <PdfPreview
                           url={currentAttachment.url}
                           name={currentAttachment.name}
-                          onError={() =>
-                            setPreviewLoadErrors((prev) => ({
-                              ...prev,
-                              [currentAttachment.id || 'curr']: true,
-                            }))
-                          }
                         />
                       )}
 
@@ -1907,12 +1831,10 @@ export function App({ onBack, group, userProfile }) {
                             </div>
                           )}
                           {isSafeAttachmentUrl(currentAttachment.url) && (
-                            <a
-                              href={currentAttachment.url}
-                              download={currentAttachment.name}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-black/[0.06] hover:bg-black/[0.1] text-[12.5px] font-medium text-[#222220] transition-colors"
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadAttachment(currentAttachment)}
+                              className="inline-flex items-center gap-2 h-[35px] px-5 rounded-full bg-black/[0.06] hover:bg-black/[0.1] text-[12.5px] font-medium text-[#222220] transition-colors cursor-pointer"
                             >
                               <svg
                                 width="13"
@@ -1928,7 +1850,7 @@ export function App({ onBack, group, userProfile }) {
                                 <polyline points="7 10 12 15 17 10" />
                               </svg>
                               <span>Download File</span>
-                            </a>
+                            </button>
                           )}
                         </div>
                       )}
@@ -2107,6 +2029,7 @@ export function App({ onBack, group, userProfile }) {
               <input
                 ref={fileInputRef}
                 type="file"
+                accept="application/pdf,image/png,image/jpeg,image/webp"
                 multiple
                 onChange={handleAttachmentSelect}
                 className="hidden"
