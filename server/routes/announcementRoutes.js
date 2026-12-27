@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,25 +31,133 @@ try {
   // Gracefully handle read-only environments
 }
 
+export const MAX_ANNOUNCEMENT_MULTIPART_FIELDS = 20;
+export const MAX_ANNOUNCEMENT_MULTIPART_FIELD_BYTES = 1024 * 1024; // 1 MB (accommodates transitional inline JSON payloads)
+export const MAX_ANNOUNCEMENT_MULTIPART_PARTS = MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT + MAX_ANNOUNCEMENT_MULTIPART_FIELDS;
+
+const announcementStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, ANNOUNCEMENTS_TEMP_DIR);
+  },
+  filename: (req, _file, cb) => {
+    const fname = crypto.randomBytes(16).toString('hex');
+    if (req?._announcementTempFilePaths instanceof Set) {
+      req._announcementTempFilePaths.add(path.join(ANNOUNCEMENTS_TEMP_DIR, fname));
+    }
+    cb(null, fname);
+  }
+});
+
 const announcementMulter = multer({
-  dest: ANNOUNCEMENTS_TEMP_DIR,
+  storage: announcementStorage,
   limits: {
     fileSize: MAX_ANNOUNCEMENT_UPLOAD_FILE_BYTES,
-    files: MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT
+    files: MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT,
+    fields: MAX_ANNOUNCEMENT_MULTIPART_FIELDS,
+    fieldSize: MAX_ANNOUNCEMENT_MULTIPART_FIELD_BYTES,
+    parts: MAX_ANNOUNCEMENT_MULTIPART_PARTS
   }
 });
 
 /**
+ * Pre-multer gate: enforces active account, dual-collection staff preauthorization,
+ * valid institution, and non-student publishing role BEFORE multer buffers multipart files.
+ */
+async function requireActiveAnnouncementPublisher(req, res, next) {
+  try {
+    const callerUid = req.userId;
+    if (!callerUid) {
+      return res.status(401).json({
+        success: false,
+        code: 'UNAUTHORIZED',
+        error: 'Unauthorized: User identity could not be verified.'
+      });
+    }
+    const profile = await announcementService.getValidatedUserProfile(callerUid);
+    if (profile.role === 'student') {
+      return res.status(403).json({
+        success: false,
+        code: 'STUDENT_CANNOT_PUBLISH',
+        error: 'Forbidden: Students cannot publish official announcements.'
+      });
+    }
+    if (!profile.institution) {
+      return res.status(403).json({
+        success: false,
+        code: 'MISSING_INSTITUTION',
+        error: 'Forbidden: User profile is not assigned to an authorized institution.'
+      });
+    }
+    req.validatedPublisherProfile = profile;
+    return next();
+  } catch (error) {
+    const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
+    return res.status(statusCode).json({
+      success: false,
+      code: error?.code || 'ANNOUNCEMENT_AUTH_FAILED',
+      error: statusCode >= 500 ? 'Unable to verify publishing authorization. Please try again.' : (error?.message || 'Forbidden.')
+    });
+  }
+}
+
+/**
  * Conditionally parses multipart/form-data when files are uploaded with an announcement.
  * Leaves standard application/json requests untouched for full backward compatibility.
+ * Handles aborted requests and premature disconnects with idempotent, race-free temp cleanup.
  */
 function handleOptionalAnnouncementUpload(req, res, next) {
   if (!req.is('multipart/form-data')) {
     return next();
   }
+
+  req._announcementTempFilePaths = new Set();
+  req._announcementUploadAborted = false;
+
+  let responseFinished = false;
+  let multerDone = false;
+  let routeEntered = false;
+  let cleanupRan = false;
+
+  const cleanupAllTemp = () => {
+    if (cleanupRan) return;
+    cleanupRan = true;
+    const files = Array.isArray(req.files) ? req.files : [];
+    const tracked = req._announcementTempFilePaths ? [...req._announcementTempFilePaths] : [];
+    cleanupTempFiles(...files, ...tracked);
+  };
+  req._cleanupAnnouncementTempFiles = cleanupAllTemp;
+  req._markAnnouncementRouteEntered = () => {
+    routeEntered = true;
+  };
+
+  const onFinish = () => {
+    responseFinished = true;
+  };
+  const onAbortOrPrematureClose = () => {
+    if (responseFinished) return;
+    req._announcementUploadAborted = true;
+    // Never unlink while multer write streams may still be open; defer until multer callback.
+    if (multerDone && !routeEntered) {
+      cleanupAllTemp();
+    }
+  };
+  const onResClose = () => {
+    if (!res.writableEnded && !responseFinished) {
+      onAbortOrPrematureClose();
+    }
+  };
+
+  res.once('finish', onFinish);
+  req.once('aborted', onAbortOrPrematureClose);
+  res.once('close', onResClose);
+
   announcementMulter.array('files', MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT)(req, res, (err) => {
+    multerDone = true;
     if (err) {
-      cleanupTempFiles(...(Array.isArray(req.files) ? req.files : []));
+      cleanupAllTemp();
+      if (res.headersSent || req._announcementUploadAborted) {
+        return;
+      }
       if (err.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({
           success: false,
@@ -63,33 +172,68 @@ function handleOptionalAnnouncementUpload(req, res, next) {
           error: `attachments cannot exceed ${MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT} files.`
         });
       }
+      if (err.code === 'LIMIT_FIELD_VALUE') {
+        return res.status(413).json({
+          success: false,
+          code: 'FIELD_TOO_LARGE',
+          error: 'Announcement form field exceeds maximum allowed size.'
+        });
+      }
+      if (err.code === 'LIMIT_FIELD_COUNT' || err.code === 'LIMIT_PART_COUNT') {
+        return res.status(400).json({
+          success: false,
+          code: 'TOO_MANY_FORM_FIELDS',
+          error: 'Announcement upload contains too many form fields or parts.'
+        });
+      }
       return res.status(400).json({
         success: false,
         code: 'UPLOAD_ERROR',
-        error: `File upload error: ${err.message}`
+        error: 'Invalid file upload request.'
       });
     }
+
+    if (req._announcementUploadAborted) {
+      cleanupAllTemp();
+      return;
+    }
+
     next();
+  });
+}
+
+function sendSanitizedAnnouncementError(res, error, fallbackCode, fallbackMessage) {
+  const statusCode = Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 600
+    ? error.statusCode
+    : 500;
+  return res.status(statusCode).json({
+    success: false,
+    code: error?.code || fallbackCode,
+    error: statusCode >= 500 ? fallbackMessage : (error?.message || fallbackMessage)
   });
 }
 
 /**
  * POST /api/announcements
  * Creates a new official announcement.
- *
- * Enforces server-side authorization:
- * - Director: may publish institution-wide, department-wide, department+year, or section announcements within their authorized institution.
- * - Teacher: may publish ONLY to sections listed in their active authorized teacher_allocations.
- * - Student: strictly forbidden from publishing official announcements (403).
- * - Inactive or pending accounts are blocked (403).
  */
-router.post('/', verifyFirebaseToken, handleOptionalAnnouncementUpload, async (req, res) => {
+router.post('/', verifyFirebaseToken, requireActiveAnnouncementPublisher, handleOptionalAnnouncementUpload, async (req, res) => {
+  if (typeof req._markAnnouncementRouteEntered === 'function') {
+    req._markAnnouncementRouteEntered();
+  }
   const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+  const createdDriveFiles = [];
+  let createdDriveAccessToken = null;
+  let persisted = false;
   try {
+    if (req._announcementUploadAborted) {
+      return;
+    }
     const callerUid = req.userId;
     if (!callerUid) {
       return res.status(401).json({
         success: false,
+        code: 'UNAUTHORIZED',
         error: 'Unauthorized: User identity could not be verified.'
       });
     }
@@ -123,26 +267,40 @@ router.post('/', verifyFirebaseToken, handleOptionalAnnouncementUpload, async (r
       }
     }
 
+    // Validate body, attachments, institution, role, scope, and faculty allocation
+    // BEFORE creating any Google Drive folders or uploading any files (Finding A).
+    // Reuses WeakMap-verified profile from requireActiveAnnouncementPublisher to avoid redundant reads.
+    const publishContext = await announcementService.validateAnnouncementPublishRequest({
+      callerUid,
+      title,
+      content,
+      scopeType,
+      department,
+      year,
+      section,
+      category,
+      attachments: parsedAttachments,
+      validatedProfile: req.validatedPublisherProfile
+    });
+
     let serverUploadedAttachments = [];
     if (uploadedFiles.length > 0) {
-      const existingList = Array.isArray(parsedAttachments) ? parsedAttachments : [];
-      const existingInlineBytes = existingList.reduce((sum, item) => {
-        const u = typeof item?.url === 'string' ? item.url.trim() : '';
-        if (u.toLowerCase().startsWith('data:')) {
-          const comma = u.indexOf(',');
-          if (comma !== -1) {
-            const b64 = u.slice(comma + 1).replace(/\s+/g, '');
-            const pad = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
-            return sum + Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
-          }
-        }
-        return sum;
-      }, 0);
       serverUploadedAttachments = await announcementService.prepareUploadedAttachments({
         callerUid,
         files: uploadedFiles,
-        existingInlineBytes,
-        existingCount: existingList.length
+        existingInlineBytes: publishContext.totalInlineDecodedBytes,
+        existingCount: publishContext.sanitizedAttachments.length,
+        publishContext,
+        onDriveCreated: (item) => {
+          if (item && item.createdInCurrentRequest === true && item.driveFileId && item.ownerUid === callerUid) {
+            createdDriveAccessToken = item._accessToken || createdDriveAccessToken;
+            createdDriveFiles.push({
+              driveFileId: item.driveFileId,
+              ownerUid: item.ownerUid,
+              createdInCurrentRequest: true
+            });
+          }
+        }
       });
     }
 
@@ -157,8 +315,12 @@ router.post('/', verifyFirebaseToken, handleOptionalAnnouncementUpload, async (r
       priority,
       category,
       attachments: parsedAttachments,
-      serverUploadedAttachments
+      serverUploadedAttachments,
+      // Reuse server-validated context ONLY when no files were uploaded.
+      // Multipart uploads always perform fresh authorization and allocation revalidation before persistence.
+      prevalidatedContext: uploadedFiles.length === 0 ? publishContext : null
     });
+    persisted = true;
 
     return res.status(201).json({
       success: true,
@@ -166,15 +328,34 @@ router.post('/', verifyFirebaseToken, handleOptionalAnnouncementUpload, async (r
       announcement
     });
   } catch (error) {
-    console.error('[AnnouncementRoutes] Publish failed:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ANNOUNCEMENT_PUBLISH_FAILED',
-      error: error.message
-    });
+    if (!persisted && createdDriveFiles.length > 0) {
+      if (error?.driveCleanupAlreadyAttempted === true) {
+        // Partial upload failure already attempted cleanup inside prepareUploadedAttachments.
+      } else if (error?.persistenceAttempted === false) {
+        await announcementService.cleanupUploadedDriveFiles({
+          createdFiles: createdDriveFiles,
+          accessToken: createdDriveAccessToken,
+          ownerUid: req.userId
+        });
+      } else {
+        console.warn('[AnnouncementRoutes] Skipping automatic Drive cleanup because persistence outcome is not confirmed pre-write.', {
+          count: createdDriveFiles.length,
+          code: error?.code || 'AMBIGUOUS_WRITE',
+          persistenceAttempted: Boolean(error?.persistenceAttempted)
+        });
+      }
+    }
+    console.error('[AnnouncementRoutes] Publish failed:', error?.code || 'INTERNAL_ERROR');
+    if (res.headersSent) {
+      return;
+    }
+    return sendSanitizedAnnouncementError(res, error, 'ANNOUNCEMENT_PUBLISH_FAILED', 'Failed to publish announcement. Please try again.');
   } finally {
-    cleanupTempFiles(...uploadedFiles);
+    if (typeof req._cleanupAnnouncementTempFiles === 'function') {
+      req._cleanupAnnouncementTempFiles();
+    } else {
+      cleanupTempFiles(...uploadedFiles);
+    }
   }
 });
 
@@ -216,13 +397,8 @@ router.get('/', verifyFirebaseToken, async (req, res) => {
       ...result
     });
   } catch (error) {
-    console.error('[AnnouncementRoutes] Fetch failed:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ANNOUNCEMENT_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[AnnouncementRoutes] Fetch failed:', error?.code || 'INTERNAL_ERROR');
+    return sendSanitizedAnnouncementError(res, error, 'ANNOUNCEMENT_FETCH_FAILED', 'Failed to load announcements. Please try again.');
   }
 });
 
@@ -252,13 +428,8 @@ router.get('/dashboard', verifyFirebaseToken, async (req, res) => {
       ...result
     });
   } catch (error) {
-    console.error('[AnnouncementRoutes] Fetch dashboard announcements failed:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ANNOUNCEMENT_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[AnnouncementRoutes] Fetch dashboard announcements failed:', error?.code || 'INTERNAL_ERROR');
+    return sendSanitizedAnnouncementError(res, error, 'ANNOUNCEMENT_FETCH_FAILED', 'Failed to load announcements. Please try again.');
   }
 });
 
@@ -307,13 +478,8 @@ async function handleDownloadAnnouncementAttachment(req, res) {
 
     return res.send(result.fileBuffer);
   } catch (error) {
-    console.error('[AnnouncementRoutes] Attachment download failed:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ATTACHMENT_DOWNLOAD_FAILED',
-      error: error.message
-    });
+    console.error('[AnnouncementRoutes] Attachment download failed:', error?.code || 'INTERNAL_ERROR');
+    return sendSanitizedAnnouncementError(res, error, 'ATTACHMENT_DOWNLOAD_FAILED', 'Failed to retrieve attachment. Please try again.');
   }
 }
 
@@ -346,13 +512,8 @@ router.get('/:id', verifyFirebaseToken, async (req, res) => {
       announcement
     });
   } catch (error) {
-    console.error('[AnnouncementRoutes] Fetch by ID failed:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ANNOUNCEMENT_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[AnnouncementRoutes] Fetch by ID failed:', error?.code || 'INTERNAL_ERROR');
+    return sendSanitizedAnnouncementError(res, error, 'ANNOUNCEMENT_FETCH_FAILED', 'Failed to load announcement. Please try again.');
   }
 });
 
