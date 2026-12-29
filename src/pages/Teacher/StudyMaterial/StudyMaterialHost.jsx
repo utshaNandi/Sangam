@@ -27,10 +27,14 @@ export default function StudyMaterialHost({ group, userProfile, onExit }) {
     [teacher, classroom, group?.subjectId]
   );
 
+  const scopeKey = `${teacher.id}|${classroom.id}|${group?.subjectId || ''}`;
+
   return (
     <StudyMaterialRef
+      key={scopeKey}
       teacher={teacher}
       group={classroom}
+      subjectId={group?.subjectId || null}
       repo={repo}
       onExit={onExit}
     />

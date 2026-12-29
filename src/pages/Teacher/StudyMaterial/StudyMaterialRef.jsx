@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useElasticDrop } from './ElasticDrop.jsx';
 import { FOLDER_COLORS } from './fileKind.js';
 import {
   CutoutClipDefs,
@@ -213,7 +214,7 @@ function MaterialCard({ post, file, repo, paused, onOpen, onEdit }) {
   );
 }
 
-export default function StudyMaterialRef({ teacher, group, repo, onExit }) {
+export default function StudyMaterialRef({ teacher, group, repo, subjectId = null, onExit }) {
   const [catalog, setCatalog] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [here, setHere] = useState('');
@@ -238,6 +239,7 @@ export default function StudyMaterialRef({ teacher, group, repo, onExit }) {
   const drivePathRef = useRef(null);
   const driveTreeRef = useRef(null);
   const driveOffsetsRef = useRef(new Map());
+  const mainRef = useRef(null);
   const railRef = useRef(null);
   const trackBarRef = useRef(null);
   const pagingRef = useRef(null);
@@ -471,6 +473,60 @@ export default function StudyMaterialRef({ teacher, group, repo, onExit }) {
     () => files.filter((f) => f.inDrive !== false && (f.parent || '') === here),
     [files, here]
   );
+
+  const sectionLabel = group.section
+    ? /^section\b/i.test(String(group.section).trim())
+      ? String(group.section).trim()
+      : `Section ${String(group.section).trim()}`
+    : '';
+  const canDirectDrop = Boolean(
+    catalog &&
+      catalog.driveConnected !== false &&
+      !loadError &&
+      !modal &&
+      group.section &&
+      !group.isYearWide
+  );
+
+  const drop = useElasticDrop({
+    scope: JSON.stringify([
+      teacher.id,
+      group.id,
+      subjectId ?? group.subjectId ?? null,
+      group.section,
+      Boolean(group.isYearWide),
+    ]),
+    zoneRef: railRef,
+    sectionRef: mainRef,
+    label: sectionLabel,
+    enabled: canDirectDrop,
+    files,
+    materials,
+    add: async (file) => {
+      const material = await repo.publish({
+        file,
+        title: file.name.trim(),
+        description: '',
+      });
+      if (!material) {
+        throw new Error('Publication unconfirmed. Refresh before retrying.');
+      }
+      return material;
+    },
+    after: async (file, material, current) => {
+      setSearch('');
+      setDrawerOpen(false);
+      try {
+        const next = await repo.load();
+        if (!current()) return false;
+        setCatalog(next);
+        setLoadError('');
+      } catch {
+        if (current()) toast('Added. Refresh to see the updated list.');
+        return false;
+      }
+    },
+  });
 
   const visibleMaterials = useMemo(() => {
     const term = search.toLowerCase().trim();
@@ -821,6 +877,12 @@ export default function StudyMaterialRef({ teacher, group, repo, onExit }) {
                           key={f.id}
                           type="button"
                           className="entry file-entry"
+                          {...drop.row(f)}
+                          aria-description={
+                            group.isYearWide || !group.section || catalog.driveConnected === false || loadError
+                              ? undefined
+                              : 'Open to review or share. Shift plus Enter adds to this section.'
+                          }
                           title={f.name}
                           onClick={() => setModal({ type: 'viewer', file: f, post: null, startPage: 1 })}
                         >
@@ -841,7 +903,8 @@ export default function StudyMaterialRef({ teacher, group, repo, onExit }) {
         </div>
       </aside>
 
-      <main aria-label="Study Material">
+      {drop.overlay}
+      <main ref={mainRef} aria-label="Study Material">
         <header>
           <button
             type="button"
