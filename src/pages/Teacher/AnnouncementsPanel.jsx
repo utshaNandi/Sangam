@@ -738,6 +738,39 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
           transform: translateY(6px);
         }
 
+        /* Stack master-detail cleanly on narrow mobile viewports (< 640px) */
+        @media (max-width: 639px) {
+          .announcement-widget .announcement-headers-row {
+            grid-template-columns: minmax(0, 1fr) !important;
+          }
+          .announcement-widget .announcement-details-header {
+            display: none;
+          }
+          .announcement-widget .board-stage {
+            grid-template-columns: minmax(0, 1fr);
+            row-gap: 12px;
+            height: auto;
+            clip-path: none;
+          }
+          .announcement-widget .left-list {
+            min-width: 0;
+            width: 100%;
+          }
+          .announcement-widget .active-row-connector {
+            display: none;
+          }
+          .announcement-widget .list-item-btn.is-selected {
+            background-color: var(--active-color);
+          }
+          .announcement-widget .details-panel {
+            min-width: 0;
+            width: 100%;
+            height: auto;
+            min-height: 170px;
+            padding: 16px 18px;
+          }
+        }
+
         .announcement-widget .details-content-inner.is-expanded-hidden {
           opacity: 0;
           transition: opacity 0.12s ease;
@@ -939,7 +972,7 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
 
       {/* Section Headers Row: Side-by-side matching the columns below */}
       <div
-        className="items-center mb-3 px-0.5"
+        className="announcement-headers-row items-center mb-3 px-0.5"
         style={{
           display: 'grid',
           gridTemplateColumns: 'var(--left-width) 1fr',
@@ -1001,7 +1034,7 @@ export default function AnnouncementsPanel({ userProfile, onNavigate, announceme
         </div>
 
         {/* Right Column Header */}
-        <div className="flex items-center justify-between pl-1">
+        <div className="announcement-details-header flex items-center justify-between pl-1">
           <h2 className="text-[17px] font-medium tracking-tight text-[#222222]">
             {PANEL_HEADERS.rightHeader}
           </h2>

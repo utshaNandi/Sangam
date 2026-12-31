@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -243,6 +244,35 @@ async function runAll() {
   googleDriveService.customDb = mockDb;
   googleDriveService.verifyFolder = (folderId, token) => mockDrive.verifyFolder(folderId, token);
   googleDriveService.createDriveFolder = (name, token) => mockDrive.createFolder(name, token);
+  googleDriveService.createSubfolder = async (parentId, name) => {
+    const id = `sub_${crypto.randomBytes(4).toString('hex')}`;
+    mockDrive.folders.set(id, { id, name, parents: [parentId], trashed: false });
+    return { id, name, parents: [parentId] };
+  };
+  googleDriveService.findFolderByName = async (parentId, name) => {
+    for (const f of mockDrive.folders.values()) {
+      if (!f.trashed && f.name === name && Array.isArray(f.parents) && f.parents.includes(parentId)) {
+        return { id: f.id, name: f.name, exists: true };
+      }
+    }
+    return null;
+  };
+  googleDriveService.getFileMetadata = async (id) => {
+    const f = mockDrive.folders.get(id) || mockDrive.files.get(id);
+    if (!f) return null;
+    return { id: f.id, name: f.name, trashed: Boolean(f.trashed), exists: !f.trashed, parents: f.parents || [] };
+  };
+  googleDriveService.checkFolderSharingExposure = async (id) => ({
+    id,
+    checked: true,
+    privacyState: 'VERIFIED_PRIVATE',
+    verifiedPrivate: true,
+    exposed: false,
+    status: 'private',
+    limitedAccessEnabled: false,
+    shared: false,
+    reasons: []
+  });
   googleDriveService.uploadFileToFolder = (folderId, fileName, mimeType, buffer, token, opts) =>
     mockDrive.uploadFile(folderId, fileName, mimeType, buffer, token, opts);
 

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
 import { googleDriveService } from './googleDriveService.js';
+import { driveSyncCache } from './driveSyncCache.js';
 import {
   normalizeInstitution,
   isSameInstitution,
@@ -741,8 +742,13 @@ export class SubjectService {
     const existingAssocSnap = await db.collection('teacher_subject_assignments').doc(assignmentId).get();
     if (existingAssocSnap.exists && existingAssocSnap.data()?.status === 'active') {
       const existingData = existingAssocSnap.data();
-      // If assignment exists but folder was deferred, attempt provisioning if Drive is now connected
-      if (!existingData.driveFolderId && existingData.driveFolderStatus === 'deferred') {
+      // If assignment exists but folder was deferred, failed, or missing, retry provisioning safely
+      if (
+        !existingData.driveFolderId ||
+        existingData.driveFolderStatus === 'deferred' ||
+        existingData.driveFolderStatus === 'failed'
+      ) {
+        const retryAt = new Date().toISOString();
         try {
           const folderRes = await this.getOrCreateSubjectFolder({
             teacherUid: cleanTeacherUid,
@@ -756,7 +762,10 @@ export class SubjectService {
               driveFolderId: folderRes.driveFolderId,
               driveFolderName: folderRes.driveFolderName,
               driveFolderStatus: 'active',
-              updatedAt: new Date().toISOString()
+              driveFolderError: null,
+              driveFolderReason: null,
+              lastSyncAttemptAt: retryAt,
+              updatedAt: retryAt
             };
             await db.collection('teacher_subject_assignments').doc(assignmentId).set(updatedAssoc, { merge: true });
             return {
@@ -765,8 +774,26 @@ export class SubjectService {
               folder: folderRes
             };
           }
+          if (folderRes && folderRes.status === 'deferred') {
+            const updatedAssoc = {
+              ...existingData,
+              driveFolderStatus: 'deferred',
+              driveFolderReason: folderRes.reason || 'DRIVE_NOT_CONNECTED',
+              lastSyncAttemptAt: retryAt,
+              updatedAt: retryAt
+            };
+            await db.collection('teacher_subject_assignments').doc(assignmentId).set(updatedAssoc, { merge: true });
+          }
         } catch (provErr) {
           console.warn('[SubjectService] Re-provisioning attempt warning:', provErr.message);
+          const updatedAssoc = {
+            ...existingData,
+            driveFolderStatus: 'failed',
+            driveFolderError: provErr.message || 'Provisioning retry failed',
+            lastSyncAttemptAt: retryAt,
+            updatedAt: retryAt
+          };
+          await db.collection('teacher_subject_assignments').doc(assignmentId).set(updatedAssoc, { merge: true });
         }
       }
 
@@ -800,7 +827,7 @@ export class SubjectService {
 
     // Attempt Google Drive subject subfolder provisioning
     // If Drive is not connected, provisioning is deferred safely without failing the assignment.
-    let folderResult = null;
+    let folderResult;
     try {
       folderResult = await this.getOrCreateSubjectFolder({
         teacherUid: cleanTeacherUid,
@@ -820,14 +847,19 @@ export class SubjectService {
       assignmentRecord.driveFolderId = folderResult.driveFolderId;
       assignmentRecord.driveFolderName = folderResult.driveFolderName;
       assignmentRecord.driveFolderStatus = 'active';
+      assignmentRecord.driveFolderError = null;
+      assignmentRecord.driveFolderReason = null;
+      assignmentRecord.lastSyncAttemptAt = nowIso;
     } else if (folderResult && folderResult.status === 'deferred') {
       assignmentRecord.driveFolderId = null;
       assignmentRecord.driveFolderStatus = 'deferred';
       assignmentRecord.driveFolderReason = folderResult.reason || 'DRIVE_NOT_CONNECTED';
+      assignmentRecord.lastSyncAttemptAt = nowIso;
     } else {
       assignmentRecord.driveFolderId = null;
       assignmentRecord.driveFolderStatus = 'failed';
       assignmentRecord.driveFolderError = folderResult?.error || 'Unknown provisioning failure';
+      assignmentRecord.lastSyncAttemptAt = nowIso;
     }
 
     await db.collection('teacher_subject_assignments').doc(assignmentId).set(assignmentRecord, { merge: true });
@@ -1013,7 +1045,6 @@ export class SubjectService {
   async getOrCreateSubjectFolder({
     teacherUid,
     subjectId,
-    callerUid = null,
     encryptionKey = null,
     allowPreAssignment = false
   }) {
@@ -1070,7 +1101,7 @@ export class SubjectService {
         integration = await driveService.getIntegration(cleanTeacherUid);
       }
 
-      if (!integration || integration.status === 'disconnected' || !integration.encryptedAccessToken) {
+      if (!integration || integration.status !== 'connected' || !integration.encryptedAccessToken) {
         return {
           status: 'deferred',
           reason: 'DRIVE_NOT_CONNECTED',
@@ -1091,7 +1122,7 @@ export class SubjectService {
         };
       }
 
-      // 4. Ensure Teacher's root 'Sangam Coursework' folder exists
+      // 4. Ensure Teacher's canonical master coursework folder exists
       const rootFolder = await driveService.getOrCreateCourseworkFolder(cleanTeacherUid, encryptionKey);
       if (!rootFolder || !rootFolder.id) {
         throw new Error('Failed to retrieve or create teacher root coursework folder in Google Drive.');
@@ -1101,112 +1132,195 @@ export class SubjectService {
       const expectedFolderName = formatSubjectFolderName(subject);
       const mappingDocId = `${cleanTeacherUid}_${cleanSubjectId}`;
       const mappingRef = db.collection('faculty_subject_folders').doc(mappingDocId);
-      const mappingSnap = await mappingRef.get();
-      const nowIso = new Date().toISOString();
 
-      // 5. Check stored mapping in Firestore
-      if (mappingSnap.exists) {
-        const stored = mappingSnap.data();
-        if (stored.driveFolderId && stored.status !== 'revoked') {
-          // Verify folder still exists in Google Drive and is not trashed
-          let meta = null;
-          try {
-            meta = await driveService.getFileMetadata(stored.driveFolderId, accessToken);
-          } catch (metaErr) {
-            console.warn('[SubjectService] Warning fetching folder metadata:', metaErr.message);
-          }
+      // 5–7. Cross-instance lease loop prevents duplicate subject folders across concurrent instances
+      const MAX_RETRIES = 10;
+      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        const mappingSnap = await mappingRef.get();
+        const nowIso = new Date().toISOString();
+        let invalidatedFolderId = null;
 
-          if (meta && !meta.trashed) {
-            // Folder exists and is active!
-            // Check if name needs synchronizing (e.g. if subject was renamed)
-            if (meta.name !== expectedFolderName) {
-              try {
-                await driveService.updateDriveFileName(stored.driveFolderId, expectedFolderName, accessToken);
-              } catch (renameErr) {
-                console.warn('[SubjectService] Warning syncing Drive folder name:', renameErr.message);
+        if (mappingSnap.exists) {
+          const stored = mappingSnap.data();
+          if (stored.driveFolderId && stored.status !== 'revoked') {
+            // Verify folder still exists in Google Drive and is not trashed
+            let meta;
+            try {
+              meta = await driveService.getFileMetadata(stored.driveFolderId, accessToken);
+            } catch (metaErr) {
+              // Fail closed on transient/auth errors — NEVER fall through and duplicate!
+              if (
+                metaErr.code === 'GOOGLE_AUTH_REVOKED' ||
+                metaErr.statusCode === 401 ||
+                metaErr.code === 'DRIVE_TEMPORARY_ERROR' ||
+                metaErr.statusCode === 429 ||
+                metaErr.statusCode >= 500 ||
+                metaErr.isTemporary
+              ) {
+                throw metaErr;
               }
+              console.warn('[SubjectService] Warning fetching folder metadata:', metaErr.message);
+              throw metaErr;
             }
 
-            const updatedDoc = {
-              ...stored,
-              driveFolderName: expectedFolderName,
-              subjectName: subject.name,
-              subjectCode: subject.code || '',
-              status: 'active',
-              updatedAt: nowIso
-            };
-            await mappingRef.set(updatedDoc, { merge: true });
+            if (meta && !meta.trashed) {
+              // Folder exists and is active: sync name if subject was renamed
+              if (meta.name !== expectedFolderName) {
+                try {
+                  await driveService.updateDriveFileName(stored.driveFolderId, expectedFolderName, accessToken);
+                } catch (renameErr) {
+                  console.warn('[SubjectService] Warning syncing Drive folder name:', renameErr.message);
+                }
+              }
 
+              const updatedDoc = {
+                ...stored,
+                driveFolderName: expectedFolderName,
+                subjectName: subject.name,
+                subjectCode: subject.code || '',
+                folderCategory: 'SYSTEM_SUBJECT',
+                status: 'active',
+                folderLockUntil: null,
+                lastSyncAttemptAt: nowIso,
+                lastSyncError: null,
+                updatedAt: nowIso
+              };
+              await mappingRef.set(updatedDoc, { merge: true });
+
+              return {
+                status: 'active',
+                isExisting: true,
+                driveFolderId: stored.driveFolderId,
+                driveFolderName: expectedFolderName,
+                rootFolderId: stored.rootFolderId || rootFolderId
+              };
+            }
+            // Definitively missing or trashed in Drive: safe to rediscover/recreate under lease
+            invalidatedFolderId = stored.driveFolderId;
+          }
+        }
+
+        // Cross-instance lease via Firestore transaction
+        let leaseAcquired = false;
+        let waitAndRetry = false;
+        if (typeof db.runTransaction === 'function') {
+          await db.runTransaction(async (transaction) => {
+            const snap = await transaction.get(mappingRef);
+            const curr = snap.exists ? (snap.data() || {}) : {};
+            if (curr.driveFolderId && curr.status === 'active' && curr.driveFolderId !== invalidatedFolderId) {
+              return;
+            }
+            const now = Date.now();
+            if (curr.folderLockUntil && curr.folderLockUntil > now) {
+              waitAndRetry = true;
+              return;
+            }
+            transaction.set(
+              mappingRef,
+              {
+                ...curr,
+                id: mappingDocId,
+                teacherUid: cleanTeacherUid,
+                subjectId: subject.id,
+                folderCategory: 'SYSTEM_SUBJECT',
+                folderLockUntil: now + 15000,
+                updatedAt: new Date().toISOString()
+              },
+              { merge: true }
+            );
+            leaseAcquired = true;
+          });
+        } else {
+          leaseAcquired = true;
+        }
+
+        if (waitAndRetry) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          continue;
+        }
+
+        if (!leaseAcquired) {
+          const latestSnap = await mappingRef.get();
+          const latest = latestSnap.exists ? latestSnap.data() : null;
+          if (latest && latest.driveFolderId && latest.status === 'active' && latest.driveFolderId !== invalidatedFolderId) {
             return {
               status: 'active',
               isExisting: true,
-              driveFolderId: stored.driveFolderId,
-              driveFolderName: expectedFolderName,
-              rootFolderId: stored.rootFolderId || rootFolderId
+              driveFolderId: latest.driveFolderId,
+              driveFolderName: latest.driveFolderName || expectedFolderName,
+              rootFolderId: latest.rootFolderId || rootFolderId
             };
           }
-          // Folder was trashed or missing in Drive: fall through to re-discover or re-create
+          continue;
+        }
+
+        // We hold the lease: rediscover existing folder by name before creating
+        try {
+          const existingDriveFolder = await driveService.findFolderByName(rootFolderId, expectedFolderName, accessToken);
+          const resolvedFolder = (existingDriveFolder && existingDriveFolder.id)
+            ? { id: existingDriveFolder.id, isExisting: true }
+            : await driveService.createSubfolder(
+                rootFolderId,
+                expectedFolderName,
+                accessToken,
+                `Sangam subject folder: ${expectedFolderName}`,
+                {
+                  appProperties: {
+                    sangamRole: 'system_subject',
+                    subjectId: String(subject.id)
+                  }
+                }
+              ).then((f) => ({ id: f.id, isExisting: false }));
+
+          const writeNow = new Date().toISOString();
+          const mappingRecord = {
+            id: mappingDocId,
+            teacherUid: cleanTeacherUid,
+            subjectId: subject.id,
+            subjectName: subject.name,
+            subjectCode: subject.code || '',
+            institution: subject.institution,
+            department: subject.department,
+            year: subject.year,
+            driveFolderId: resolvedFolder.id,
+            driveFolderName: expectedFolderName,
+            rootFolderId: rootFolderId,
+            folderCategory: 'SYSTEM_SUBJECT',
+            status: 'active',
+            folderLockUntil: null,
+            lastSyncAttemptAt: writeNow,
+            lastSyncError: null,
+            createdAt: mappingSnap.exists ? (mappingSnap.data().createdAt || writeNow) : writeNow,
+            updatedAt: writeNow
+          };
+          await mappingRef.set(mappingRecord, { merge: true });
+          driveSyncCache.invalidateTeacher(cleanTeacherUid);
+
+          return {
+            status: 'active',
+            isExisting: resolvedFolder.isExisting,
+            driveFolderId: resolvedFolder.id,
+            driveFolderName: expectedFolderName,
+            rootFolderId: rootFolderId
+          };
+        } catch (provErr) {
+          try {
+            await mappingRef.set(
+              {
+                folderLockUntil: null,
+                lastSyncAttemptAt: new Date().toISOString(),
+                lastSyncError: provErr.code || provErr.name || 'PROVISION_FAILED'
+              },
+              { merge: true }
+            );
+          } catch {
+            // Ignore cleanup failure
+          }
+          throw provErr;
         }
       }
 
-      // 6. Search teacher's root folder for an existing non-trashed folder by exact name
-      const existingDriveFolder = await driveService.findFolderByName(rootFolderId, expectedFolderName, accessToken);
-      if (existingDriveFolder && existingDriveFolder.id) {
-        // Discovered existing folder in Drive: map to it instead of creating a duplicate!
-        const mappingRecord = {
-          id: mappingDocId,
-          teacherUid: cleanTeacherUid,
-          subjectId: subject.id,
-          subjectName: subject.name,
-          subjectCode: subject.code || '',
-          institution: subject.institution,
-          department: subject.department,
-          year: subject.year,
-          driveFolderId: existingDriveFolder.id,
-          driveFolderName: expectedFolderName,
-          rootFolderId: rootFolderId,
-          status: 'active',
-          createdAt: mappingSnap.exists ? (mappingSnap.data().createdAt || nowIso) : nowIso,
-          updatedAt: nowIso
-        };
-        await mappingRef.set(mappingRecord, { merge: true });
-
-        return {
-          status: 'active',
-          isExisting: true,
-          driveFolderId: existingDriveFolder.id,
-          driveFolderName: expectedFolderName,
-          rootFolderId: rootFolderId
-        };
-      }
-
-      // 7. No existing folder found: create new subfolder in Drive
-      const newFolder = await driveService.createSubfolder(rootFolderId, expectedFolderName, accessToken);
-      const newMappingRecord = {
-        id: mappingDocId,
-        teacherUid: cleanTeacherUid,
-        subjectId: subject.id,
-        subjectName: subject.name,
-        subjectCode: subject.code || '',
-        institution: subject.institution,
-        department: subject.department,
-        year: subject.year,
-        driveFolderId: newFolder.id,
-        driveFolderName: expectedFolderName,
-        rootFolderId: rootFolderId,
-        status: 'active',
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-      await mappingRef.set(newMappingRecord);
-
-      return {
-        status: 'active',
-        isExisting: false,
-        driveFolderId: newFolder.id,
-        driveFolderName: expectedFolderName,
-        rootFolderId: rootFolderId
-      };
+      throw new Error('Subject folder provisioning timed out due to concurrent contention. Please try again.');
     })();
 
     this.subjectFolderLocks.set(lockKey, task);
@@ -1237,7 +1351,17 @@ export class SubjectService {
       .where('status', '==', 'active')
       .get();
 
-    const distinctSubjectIds = [...new Set(assignmentsSnap.docs.map(d => d.data().subjectId))];
+    const assignmentDocsBySubject = new Map();
+    for (const d of assignmentsSnap.docs) {
+      const data = d.data() || {};
+      if (!data.subjectId) continue;
+      if (!assignmentDocsBySubject.has(data.subjectId)) {
+        assignmentDocsBySubject.set(data.subjectId, []);
+      }
+      assignmentDocsBySubject.get(data.subjectId).push({ id: d.id, data });
+    }
+
+    const distinctSubjectIds = [...assignmentDocsBySubject.keys()];
     const results = {
       provisioned: [],
       deferred: [],
@@ -1245,6 +1369,8 @@ export class SubjectService {
     };
 
     for (const subjectId of distinctSubjectIds) {
+      const syncNow = new Date().toISOString();
+      const matchingDocs = assignmentDocsBySubject.get(subjectId) || [];
       try {
         const folderRes = await this.getOrCreateSubjectFolder({
           teacherUid: cleanTeacherUid,
@@ -1253,11 +1379,47 @@ export class SubjectService {
         });
         if (folderRes && folderRes.status === 'active') {
           results.provisioned.push({ subjectId, ...folderRes });
+          for (const item of matchingDocs) {
+            await db.collection('teacher_subject_assignments').doc(item.id).set(
+              {
+                driveFolderId: folderRes.driveFolderId,
+                driveFolderName: folderRes.driveFolderName,
+                driveFolderStatus: 'active',
+                driveFolderError: null,
+                driveFolderReason: null,
+                lastSyncAttemptAt: syncNow,
+                updatedAt: syncNow
+              },
+              { merge: true }
+            );
+          }
         } else {
           results.deferred.push({ subjectId, ...folderRes });
+          for (const item of matchingDocs) {
+            await db.collection('teacher_subject_assignments').doc(item.id).set(
+              {
+                driveFolderStatus: 'deferred',
+                driveFolderReason: folderRes?.reason || 'DRIVE_NOT_CONNECTED',
+                lastSyncAttemptAt: syncNow,
+                updatedAt: syncNow
+              },
+              { merge: true }
+            );
+          }
         }
       } catch (err) {
         results.errors.push({ subjectId, error: err.message });
+        for (const item of matchingDocs) {
+          await db.collection('teacher_subject_assignments').doc(item.id).set(
+            {
+              driveFolderStatus: 'failed',
+              driveFolderError: err.message || 'Provisioning failed',
+              lastSyncAttemptAt: syncNow,
+              updatedAt: syncNow
+            },
+            { merge: true }
+          );
+        }
       }
     }
 

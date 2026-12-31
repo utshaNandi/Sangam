@@ -2,9 +2,9 @@ import React, { useState } from 'react';
 import { Icons } from '../Teacher/Icons';
 import OfficialGroupView from '../../components/OfficialGroupView';
 import DirectorSubjectsView from './DirectorSubjectsView';
+import DirectorAssignmentsOversightView from './DirectorAssignmentsOversightView';
 import { getCanonicalDepartmentFromPath } from '../../services/academicHierarchyUtils.js';
-
-export { getCanonicalDepartmentFromPath };
+import { getSectionStudents } from '../../services/storageService';
 
 const programmes = ['B.Tech', 'BBA', 'BCA', 'BBA LLB', 'LLB', 'MBA', 'M.Tech'];
 const btechBranches = ['CSE', 'ESE', 'ME', 'CE', 'BT'];
@@ -63,8 +63,11 @@ const tree = generateDirectorTree();
 export default function DirectorAcademicSpacesView({ onOpenStudentList, userProfile, onNavigate }) {
   const [selectedGroup, setSelectedGroup] = useState(null);
   const [selectedSubjectsScope, setSelectedSubjectsScope] = useState(null);
+  const [selectedAssignmentsScope, setSelectedAssignmentsScope] = useState(null);
+  const [selectedOversightFaculty, setSelectedOversightFaculty] = useState(null);
   const [expandedPaths, setExpandedPaths] = useState(new Set());
-  const [activePath, setActivePath] = useState(['UEMK']); // Default UEMK active
+  const [activePath, setActivePath] = useState(['UEMK']); // Default root key
+  const institutionLabel = (userProfile?.institution || '').trim() || 'Institution';
 
   const toggleExpand = (pathArr, isExpanded) => {
     const pathStr = pathArr.join('|');
@@ -103,8 +106,30 @@ export default function DirectorAcademicSpacesView({ onOpenStudentList, userProf
     });
   };
 
+  const handleOpenAssignmentsScope = (pathArr, sectionName) => {
+    const yearSegment = pathArr.find(seg => seg.includes('Year')) || pathArr[pathArr.length - 2] || '';
+    const canonicalDept = getCanonicalDepartmentFromPath(pathArr);
+    const newExpanded = new Set(expandedPaths);
+    for (let i = 1; i <= pathArr.length; i++) {
+      newExpanded.add(pathArr.slice(0, i).join('|'));
+    }
+    setExpandedPaths(newExpanded);
+    setActivePath(pathArr);
+    setSelectedOversightFaculty(null);
+    setSelectedAssignmentsScope({
+      path: pathArr,
+      department: canonicalDept,
+      year: yearSegment,
+      section: sectionName
+    });
+  };
+
   const handleNavigateBack = () => {
-    if (selectedSubjectsScope) {
+    if (selectedAssignmentsScope && selectedOversightFaculty) {
+      setSelectedOversightFaculty(null);
+    } else if (selectedAssignmentsScope) {
+      setSelectedAssignmentsScope(null);
+    } else if (selectedSubjectsScope) {
       setSelectedSubjectsScope(null);
     } else if (selectedGroup) {
       setSelectedGroup(null);
@@ -122,6 +147,22 @@ export default function DirectorAcademicSpacesView({ onOpenStudentList, userProf
   };
 
   const handleNavigateTo = (index) => {
+    if (selectedAssignmentsScope) {
+      if (index < selectedAssignmentsScope.path.length) {
+        const targetPath = selectedAssignmentsScope.path.slice(0, index + 1);
+        setSelectedOversightFaculty(null);
+        setSelectedAssignmentsScope(null);
+        const newExpanded = new Set();
+        for (let i = 1; i <= targetPath.length; i++) {
+          newExpanded.add(targetPath.slice(0, i).join('|'));
+        }
+        setExpandedPaths(newExpanded);
+        setActivePath(targetPath);
+      } else if (index === selectedAssignmentsScope.path.length && selectedOversightFaculty) {
+        setSelectedOversightFaculty(null);
+      }
+      return;
+    }
     if (selectedSubjectsScope) {
       if (index < selectedSubjectsScope.path.length) {
         const targetPath = selectedSubjectsScope.path.slice(0, index + 1);
@@ -149,8 +190,29 @@ export default function DirectorAcademicSpacesView({ onOpenStudentList, userProf
 
   const currentPathForBreadcrumb = selectedGroup ? [...selectedGroup.path, 'Official Group'] : activePath;
 
+  if (selectedAssignmentsScope) {
+    const displaySegments = selectedAssignmentsScope.path.map((seg, i) => (i === 0 ? institutionLabel : seg));
+    const oversightBreadcrumb = selectedOversightFaculty
+      ? [...displaySegments, 'Assignments', selectedOversightFaculty.teacherName]
+      : [...displaySegments, 'Assignments'];
+    return (
+      <div className="space-y-6 animate-fade-in relative z-10 pb-10">
+        <BreadcrumbNav
+          activePath={oversightBreadcrumb}
+          onNavigateBack={handleNavigateBack}
+          onNavigateTo={handleNavigateTo}
+        />
+        <DirectorAssignmentsOversightView
+          scope={selectedAssignmentsScope}
+          selectedFaculty={selectedOversightFaculty}
+          onSelectFaculty={setSelectedOversightFaculty}
+        />
+      </div>
+    );
+  }
+
   if (selectedSubjectsScope) {
-    const breadcrumbSegments = [...selectedSubjectsScope.path, 'Subjects'];
+    const breadcrumbSegments = [...selectedSubjectsScope.path.map((seg, i) => (i === 0 ? institutionLabel : seg)), 'Subjects'];
     return (
       <div className="space-y-6 animate-fade-in relative z-10 pb-10">
         <BreadcrumbNav
@@ -188,7 +250,11 @@ export default function DirectorAcademicSpacesView({ onOpenStudentList, userProf
       </div>
 
       {currentPathForBreadcrumb.length > 0 && (
-        <BreadcrumbNav activePath={currentPathForBreadcrumb} onNavigateBack={handleNavigateBack} onNavigateTo={handleNavigateTo} />
+        <BreadcrumbNav
+          activePath={currentPathForBreadcrumb.map((seg, i) => (i === 0 ? institutionLabel : seg))}
+          onNavigateBack={handleNavigateBack}
+          onNavigateTo={handleNavigateTo}
+        />
       )}
 
       <div className="bg-white rounded-[24px] border border-slate-100 p-5 md:p-6 shadow-[0_2px_20px_rgba(0,0,0,0.02)] overflow-x-auto transition-all duration-500 w-full max-w-4xl">
@@ -197,10 +263,12 @@ export default function DirectorAcademicSpacesView({ onOpenStudentList, userProf
             <InstitutionNode
               key={inst}
               name={inst}
+              displayName={institutionLabel}
               programmes={programmes}
               onSelectGroup={setSelectedGroup}
               onOpenStudentList={onOpenStudentList}
               onSelectSubjectsScope={handleOpenSubjectsScope}
+              onSelectAssignmentsScope={handleOpenAssignmentsScope}
               expandedPaths={expandedPaths}
               toggleExpand={toggleExpand}
               setActivePath={setActivePath}
@@ -217,8 +285,8 @@ function BreadcrumbNav({ activePath, onNavigateBack, onNavigateTo }) {
   if (activePath.length === 0) return null;
 
   return (
-    <div className="flex items-center gap-2 text-sm font-bold bg-white px-4 py-2.5 rounded-xl border border-slate-200 shadow-sm w-fit animate-fade-in">
-      <button onClick={onNavigateBack} className="flex items-center gap-1.5 text-slate-500 hover:text-theme-primary transition-colors pr-3 border-r border-slate-100">
+    <div className="flex items-center gap-2 text-sm font-bold bg-white px-4 py-2.5 rounded-xl border border-slate-200 shadow-sm w-fit max-w-full overflow-hidden animate-fade-in">
+      <button onClick={onNavigateBack} className="flex items-center gap-1.5 text-slate-500 hover:text-theme-primary transition-colors pr-3 border-r border-slate-100 shrink-0">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg>
         <span>Back</span>
       </button>
@@ -304,9 +372,10 @@ function NodeVisibilityWrapper({ isVisible, children }) {
   );
 }
 
-function InstitutionNode({ name, programmes, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, expandedPaths, toggleExpand, setActivePath, activePath }) {
+function InstitutionNode({ name, displayName, programmes, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, onSelectAssignmentsScope, expandedPaths, toggleExpand, setActivePath, activePath }) {
   const fullPath = [name];
   const isActive = activePath.join('|') === fullPath.join('|');
+  const label = displayName || name;
 
   return (
     <div>
@@ -315,9 +384,9 @@ function InstitutionNode({ name, programmes, onSelectGroup, onOpenStudentList, o
         onClick={() => setActivePath(fullPath)}
       >
         <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-lg shadow-sm transition-all duration-300 group-hover:scale-105 ${isActive ? 'bg-theme-primary text-white scale-105 shadow-md' : 'bg-theme-bg text-theme-primary'}`}>
-          {name.charAt(0)}
+          {label.charAt(0)}
         </div>
-        <h3 className={`text-xl font-extrabold tracking-tight transition-colors duration-300 ${isActive ? 'text-theme-primary' : 'text-slate-900 group-hover:text-theme-primary'}`}>{name}</h3>
+        <h3 className={`text-xl font-extrabold tracking-tight transition-colors duration-300 ${isActive ? 'text-theme-primary' : 'text-slate-900 group-hover:text-theme-primary'}`}>{label}</h3>
       </div>
       <div className="ml-5 pl-6 border-l-2 border-slate-100 mt-3 relative pb-2">
         {isActive && <OfficialGroupConnector path={fullPath} scopeName="Institution-wide" onSelectGroup={onSelectGroup} />}
@@ -325,7 +394,7 @@ function InstitutionNode({ name, programmes, onSelectGroup, onOpenStudentList, o
           const isVisible = activePath.length <= 1 || activePath[1] === prog;
           return (
             <NodeVisibilityWrapper key={prog} isVisible={isVisible}>
-              <ProgrammeNode name={prog} branches={branches} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
+              <ProgrammeNode name={prog} branches={branches} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} onSelectAssignmentsScope={onSelectAssignmentsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
             </NodeVisibilityWrapper>
           );
         })}
@@ -334,7 +403,7 @@ function InstitutionNode({ name, programmes, onSelectGroup, onOpenStudentList, o
   );
 }
 
-function ProgrammeNode({ name, branches, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, expandedPaths, toggleExpand, activePath }) {
+function ProgrammeNode({ name, branches, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, onSelectAssignmentsScope, expandedPaths, toggleExpand, activePath }) {
   const fullPath = [...path, name];
   const expanded = expandedPaths.has(fullPath.join('|'));
   const isActive = activePath.join('|') === fullPath.join('|');
@@ -359,7 +428,7 @@ function ProgrammeNode({ name, branches, path, onSelectGroup, onOpenStudentList,
                   const isVisible = activePath.length <= 2 || activePath[2] === branch;
                   return (
                     <NodeVisibilityWrapper key={branch} isVisible={isVisible}>
-                      <BranchNode name={branch} specializations={specializations} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
+                      <BranchNode name={branch} specializations={specializations} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} onSelectAssignmentsScope={onSelectAssignmentsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
                     </NodeVisibilityWrapper>
                   );
                 })}
@@ -372,7 +441,7 @@ function ProgrammeNode({ name, branches, path, onSelectGroup, onOpenStudentList,
   );
 }
 
-function BranchNode({ name, specializations, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, expandedPaths, toggleExpand, activePath }) {
+function BranchNode({ name, specializations, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, onSelectAssignmentsScope, expandedPaths, toggleExpand, activePath }) {
   const fullPath = [...path, name];
   const expanded = expandedPaths.has(fullPath.join('|'));
   const isActive = activePath.join('|') === fullPath.join('|');
@@ -396,7 +465,7 @@ function BranchNode({ name, specializations, path, onSelectGroup, onOpenStudentL
                   const isVisible = activePath.length <= 3 || activePath[3] === spec;
                   return (
                     <NodeVisibilityWrapper key={spec} isVisible={isVisible}>
-                      <SpecializationNode name={spec} years={years} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
+                      <SpecializationNode name={spec} years={years} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} onSelectAssignmentsScope={onSelectAssignmentsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
                     </NodeVisibilityWrapper>
                   );
                 })}
@@ -409,7 +478,7 @@ function BranchNode({ name, specializations, path, onSelectGroup, onOpenStudentL
   );
 }
 
-function SpecializationNode({ name, years, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, expandedPaths, toggleExpand, activePath }) {
+function SpecializationNode({ name, years, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, onSelectAssignmentsScope, expandedPaths, toggleExpand, activePath }) {
   const fullPath = [...path, name];
   const expanded = expandedPaths.has(fullPath.join('|'));
   const isActive = activePath.join('|') === fullPath.join('|');
@@ -433,7 +502,7 @@ function SpecializationNode({ name, years, path, onSelectGroup, onOpenStudentLis
                   const isVisible = activePath.length <= 4 || activePath[4] === year;
                   return (
                     <NodeVisibilityWrapper key={year} isVisible={isVisible}>
-                      <YearNode name={year} sections={sections} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
+                      <YearNode name={year} sections={sections} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectSubjectsScope={onSelectSubjectsScope} onSelectAssignmentsScope={onSelectAssignmentsScope} expandedPaths={expandedPaths} toggleExpand={toggleExpand} activePath={activePath} />
                     </NodeVisibilityWrapper>
                   );
                 })}
@@ -446,7 +515,7 @@ function SpecializationNode({ name, years, path, onSelectGroup, onOpenStudentLis
   );
 }
 
-function YearNode({ name, sections, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, expandedPaths, toggleExpand, activePath }) {
+function YearNode({ name, sections, path, onSelectGroup, onOpenStudentList, onSelectSubjectsScope, onSelectAssignmentsScope, expandedPaths, toggleExpand, activePath }) {
   const fullPath = [...path, name];
   const expanded = expandedPaths.has(fullPath.join('|'));
   const isActive = activePath.join('|') === fullPath.join('|');
@@ -495,7 +564,7 @@ function YearNode({ name, sections, path, onSelectGroup, onOpenStudentList, onSe
                   const isVisible = activePath.length <= 5 || activePath[5] === sec;
                   return (
                     <NodeVisibilityWrapper key={sec} isVisible={isVisible}>
-                      <SectionNode name={sec} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} activePath={activePath} setActivePath={toggleExpand} expandedPaths={expandedPaths} toggleExpand={toggleExpand} />
+                      <SectionNode name={sec} path={fullPath} onSelectGroup={onSelectGroup} onOpenStudentList={onOpenStudentList} onSelectAssignmentsScope={onSelectAssignmentsScope} activePath={activePath} expandedPaths={expandedPaths} toggleExpand={toggleExpand} />
                     </NodeVisibilityWrapper>
                   );
                 })}
@@ -508,11 +577,34 @@ function YearNode({ name, sections, path, onSelectGroup, onOpenStudentList, onSe
   );
 }
 
-function SectionNode({ name, path, onSelectGroup, onOpenStudentList, activePath, setActivePath, expandedPaths, toggleExpand }) {
+function SectionNode({ name, path, onSelectGroup, onOpenStudentList, onSelectAssignmentsScope, activePath, expandedPaths, toggleExpand }) {
   const fullPath = [...path, name];
   const isActive = activePath.join('|') === fullPath.join('|');
   const expanded = expandedPaths.has(fullPath.join('|'));
   const shouldRenderChildren = useDelayedUnmount(expanded, 400);
+  const [enrolledCount, setEnrolledCount] = useState(null);
+
+  const pathKey = fullPath.join('|');
+  React.useEffect(() => {
+    if (!expanded || !isActive) return undefined;
+    let cancelled = false;
+    const segments = pathKey.split('|');
+    const dept = getCanonicalDepartmentFromPath(segments);
+    const yr = segments.find(seg => seg.includes('Year')) || '';
+    getSectionStudents({ department: dept, year: yr, section: name })
+      .then((res) => {
+        if (!cancelled) {
+          const total = typeof res?.totalStudents === 'number'
+            ? res.totalStudents
+            : (Array.isArray(res?.students) ? res.students.length : null);
+          setEnrolledCount(total);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setEnrolledCount(null);
+      });
+    return () => { cancelled = true; };
+  }, [expanded, isActive, name, pathKey]);
 
   const handleOpenStudentList = (e) => {
     e.stopPropagation();
@@ -572,7 +664,44 @@ function SectionNode({ name, path, onSelectGroup, onOpenStudentList, activePath,
                       </div>
                       <div>
                         <p className="text-sm font-bold text-slate-900 group-hover:text-theme-primary transition-colors">Students List</p>
-                        <p className="text-[11px] text-slate-500 font-medium mt-0.5 group-hover:text-slate-600 transition-colors">85 enrolled students</p>
+                        <p className="text-[11px] text-slate-500 font-medium mt-0.5 group-hover:text-slate-600 transition-colors">
+                          {enrolledCount === null
+                            ? 'Enrolled students'
+                            : `${enrolledCount} enrolled student${enrolledCount === 1 ? '' : 's'}`}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="text-xs font-bold text-theme-primary px-3 py-1.5 bg-theme-bg/50 group-hover:bg-theme-bg rounded-lg transition-all duration-300 border border-theme-primary/10"
+                    >
+                      View
+                    </button>
+                  </div>
+                </div>
+                <div className="ml-1 pl-5 border-l-2 border-slate-100 pt-1 pb-1 animate-fade-in">
+                  <div
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onSelectAssignmentsScope) onSelectAssignmentsScope(fullPath, name);
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (onSelectAssignmentsScope) onSelectAssignmentsScope(fullPath, name);
+                      }
+                    }}
+                    className="flex items-center justify-between bg-slate-50/50 border border-slate-100 rounded-xl p-3 cursor-pointer hover:shadow-[0_4px_12px_rgba(0,0,0,0.03)] hover:-translate-y-0.5 active:scale-[0.98] hover:border-theme-primary/30 hover:bg-white transition-all duration-300 group w-full max-w-sm relative before:absolute before:left-[-21px] before:top-[20px] before:w-[20px] before:h-[2px] before:bg-slate-100"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-white border border-slate-100 text-theme-primary flex items-center justify-center transition-transform duration-300 group-hover:scale-110 shadow-sm">
+                        <Icons.Assignments />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-slate-900 group-hover:text-theme-primary transition-colors">Assignments</p>
+                        <p className="text-[11px] text-slate-500 font-medium mt-0.5 group-hover:text-slate-600 transition-colors">Section assignment oversight</p>
                       </div>
                     </div>
                     <button

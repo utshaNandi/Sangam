@@ -257,7 +257,7 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       return await createDriveFolder({ name, parentId: parent });
     },
 
-    async uploadFiles(files, parent, asDirectory = false) {
+    async uploadFiles(files, parent, asDirectory = false, transferOptions = {}) {
       if (!driveConnected) {
         throw new Error('Google Drive is not connected. Connect Google Drive in Settings to upload files.');
       }
@@ -266,11 +266,28 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       for (const file of files) {
         const relativePath = asDirectory ? (file.webkitRelativePath || '') : '';
         try {
-          const uploaded = await uploadDriveFile({ file, parentId: parent, relativePath });
+          const uploaded = await uploadDriveFile({
+            file,
+            parentId: parent,
+            relativePath,
+            signal: transferOptions.signal || null,
+            onProgress: transferOptions.onProgress || null,
+            onStatusChange: transferOptions.onStatusChange || null,
+            existingSessionId: files.length === 1 ? (transferOptions.existingSessionId || null) : null,
+            onSessionCreated: transferOptions.onSessionCreated || null,
+          });
           fileSources.set(uploaded.id, { kind: 'drive', driveFileId: uploaded.id });
           added.push(uploaded);
         } catch (err) {
-          failed.push({ name: file.name, error: err?.message || 'Upload failed' });
+          failed.push({
+            name: file.name,
+            error: err?.message || 'Upload failed',
+            code: err?.code || '',
+            rawError: err,
+          });
+          if (err?.code === 'UPLOAD_CANCELLED' || transferOptions.signal?.aborted) {
+            break;
+          }
         }
       }
       return { added, failed };

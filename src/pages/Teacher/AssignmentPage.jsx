@@ -12,6 +12,10 @@ import {
   getSectionStudents,
 } from '../../services/storageService.js';
 import { fetchMyAssignedSubjects } from '../../services/subjectService.js';
+import { MAX_UPLOAD_SIZE_BYTES } from '../../services/uploadLimits.js';
+import { useUploadTracker } from '../../hooks/useUploadTracker.js';
+import { UploadProgressBar } from '../../components/UploadProgressBar.jsx';
+import { classifyUploadError } from '../../services/uploadErrorMapper.js';
 import { resolveAcademicScope } from '../../services/attendanceService.js';
 import {
   isMatchingDepartment,
@@ -515,6 +519,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
   const composeCloseTimerRef = useRef(null);
   const detailPressedOutsideRef = useRef(false);
   const composePressedOutsideRef = useRef(false);
+  const assignmentUploadTracker = useUploadTracker();
 
   // Revoke any cached blob URLs on unmount
   useEffect(() => {
@@ -839,6 +844,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
           Boolean(asg.fileName);
 
     let cancelled = false;
+    const abortController = new AbortController();
 
     Promise.resolve().then(async () => {
       if (cancelled) return;
@@ -883,8 +889,8 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
       try {
         const blob =
           target.kind === 'submission' && target.sub?.id
-            ? await fetchSubmissionPdfBlob(target.sub.id)
-            : await fetchAssignmentPdfBlob(asg.id);
+            ? await fetchSubmissionPdfBlob(target.sub.id, null, { signal: abortController.signal })
+            : await fetchAssignmentPdfBlob(asg.id, { signal: abortController.signal });
 
         if (cancelled) return;
 
@@ -897,7 +903,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
         setPreviewBlobUrl(blobUrl);
         setIsLoadingPreview(false);
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || err?.code === 'DOWNLOAD_CANCELLED' || err?.name === 'AbortError') return;
         setIsLoadingPreview(false);
         setPreviewError(err?.message || 'Unable to load PDF preview.');
       }
@@ -905,6 +911,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
 
     return () => {
       cancelled = true;
+      abortController.abort();
     };
   }, [viewingAssignment, previewTarget, previewRetryCount]);
 
@@ -1038,7 +1045,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
       (selected.name && selected.name.toLowerCase().endsWith('.pdf'));
     if (!isPdf) {
       setUploadError(
-        'Assignment publishing currently stores a single PDF document (.pdf, up to 10 MB) in Google Drive. Please select a PDF file.'
+        'Assignment publishing currently stores a single PDF document (.pdf, up to 50 MB) in Google Drive. Please select a PDF file.'
       );
       setUploadErrorCode('INVALID_MIME_TYPE');
       return;
@@ -1048,8 +1055,8 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
       setUploadErrorCode('EMPTY_FILE');
       return;
     }
-    if (selected.size > 10 * 1024 * 1024) {
-      setUploadError('The selected PDF file exceeds the 10MB limit.');
+    if (selected.size > MAX_UPLOAD_SIZE_BYTES) {
+      setUploadError('The selected PDF file exceeds the 50 MB limit.');
       setUploadErrorCode('LIMIT_FILE_SIZE');
       return;
     }
@@ -1088,11 +1095,12 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
     setUploadError(null);
     setUploadErrorCode(null);
     setUploadSuccessMessage(null);
+    assignmentUploadTracker.reset();
   };
 
   const handleCreateAssignment = async (event) => {
     event.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || assignmentUploadTracker.isActive) return;
 
     const targetSection = effectiveTargetSection;
 
@@ -1127,64 +1135,63 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
     setUploadError(null);
     setUploadErrorCode(null);
 
-    try {
-      const response = await uploadAssignmentPdf({
-        file: composePdf,
-        title: composeTitle.trim(),
-        department: br,
-        year: yr,
-        section: targetSection,
-        dueDate: composeDueDate,
-        description: composeDescription.trim(),
-        subject: effectiveSelectedSubject,
-        checkSimilarity: composeCheckSimilarity,
-        idempotencyKey: currentKey,
-      });
+    const outcome = await assignmentUploadTracker.run({
+      file: composePdf,
+      resume: true,
+      executor: ({ signal, onProgress, onStatusChange, existingSessionId, onSessionCreated }) =>
+        uploadAssignmentPdf({
+          file: composePdf,
+          title: composeTitle.trim(),
+          department: br,
+          year: yr,
+          section: targetSection,
+          dueDate: composeDueDate,
+          description: composeDescription.trim(),
+          subject: effectiveSelectedSubject,
+          checkSimilarity: composeCheckSimilarity,
+          idempotencyKey: currentKey,
+          signal,
+          onProgress,
+          onStatusChange,
+          existingSessionId,
+          onSessionCreated,
+        }),
+    });
 
-      if (response && response.success && response.assignment) {
-        await fetchAssignments();
-        setUploadSuccessMessage('Assignment published and saved to Google Drive.');
-        window.setTimeout(() => {
-          setIsSubmitting(false);
-          resetComposerFields();
-          setIsComposeOpen(false);
-          setIsComposeClosing(false);
-        }, 650);
-      } else {
-        throw new Error('Unexpected response format from storage service.');
-      }
-    } catch (err) {
+    if (outcome?.ignored) return;
+
+    if (outcome?.ok && outcome.result?.success && outcome.result?.assignment) {
+      await fetchAssignments();
+      const finishedBeforeCancel = Boolean(outcome.completedBeforeCancel || outcome.result?.completedBeforeCancel);
+      setUploadSuccessMessage(
+        finishedBeforeCancel
+          ? 'Upload already completed — assignment saved to Google Drive.'
+          : 'Assignment published and saved to Google Drive.'
+      );
+      window.setTimeout(() => {
+        setIsSubmitting(false);
+        resetComposerFields();
+        setIsComposeOpen(false);
+        setIsComposeClosing(false);
+      }, finishedBeforeCancel ? 1400 : 650);
+    } else if (outcome?.ok) {
       setIsSubmitting(false);
-      const code = err.code || 'UNKNOWN_ERROR';
-      setUploadErrorCode(code);
-
-      if (code === 'GOOGLE_DRIVE_DISCONNECTED' || code === 'DRIVE_NOT_CONNECTED') {
-        setUploadError(
-          'Google Drive is not connected. Connect your Google Drive in Settings to save assignments to cloud storage.'
-        );
-      } else if (
-        code === 'FORBIDDEN_NOT_TEACHER' ||
-        code === 'FORBIDDEN_ALLOCATION_NOT_FOUND'
-      ) {
-        setUploadError(
-          'You are not authorized to create assignments for this class allocation.'
-        );
-      } else if (code === 'LIMIT_FILE_SIZE') {
-        setUploadError('The selected file exceeds the 10MB limit.');
-      } else if (code === 'INVALID_PDF_SIGNATURE' || code === 'INVALID_MIME_TYPE') {
-        setUploadError('Invalid PDF file: Please select a valid PDF document.');
-      } else if (code === 'EMPTY_FILE') {
-        setUploadError('The selected PDF file is empty (0 bytes).');
-      } else if (code === 'GOOGLE_DRIVE_TIMEOUT' || code === 'TIMEOUT') {
-        setUploadError(
-          'Google Drive request timed out. You can retry with the same request without creating duplicate files.'
-        );
-      } else if (code === 'SERVER_UNAVAILABLE') {
-        setUploadError(
-          'Backend server is currently unavailable. Please verify the server is running.'
-        );
+      const info = classifyUploadError(new Error('Unexpected response format from storage service.'));
+      setUploadErrorCode('UNEXPECTED_RESPONSE');
+      setUploadError(info.message);
+    } else {
+      setIsSubmitting(false);
+      const err = outcome?.error;
+      const info = outcome?.info || classifyUploadError(err);
+      setUploadErrorCode(err?.code || info.category.toUpperCase());
+      if (info.isCancelled) {
+        // Clear cancelled attachment & idempotency key so Publish cannot accidentally
+        // re-submit the cancelled file; keep title/description/subject/dueDate intact!
+        setComposePdf(null);
+        setIdempotencyKey(null);
+        setUploadError(null);
       } else {
-        setUploadError(err.message || 'Failed to upload assignment.');
+        setUploadError(info.message);
       }
     }
   };
@@ -1851,7 +1858,14 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
                       Due: <strong className="font-medium text-[#222220]">{formatDueDateDisplay(viewingAssignment.dueDate)}</strong>
                     </span>
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/[0.045]">
-                      Marks: <strong className="font-medium text-[#222220]">{viewingAssignment.total || 20}</strong>
+                      Marks: <strong className="font-medium text-[#222220]">
+                        {(() => {
+                          const rawMarks = viewingAssignment.maxMarks ?? viewingAssignment.totalMarks ?? viewingAssignment.total;
+                          if (rawMarks === null || rawMarks === undefined || rawMarks === '') return 'Not set';
+                          const n = Number(rawMarks);
+                          return Number.isFinite(n) && n >= 0 ? n : 'Not set';
+                        })()}
+                      </strong>
                     </span>
                     {isDriveBacked(viewingAssignment) ? (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#C7D1F6]/50 text-[#24293D]">
@@ -2284,7 +2298,18 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => setPreviewRetryCount((c) => c + 1)}
+                              onClick={() => {
+                                const cacheKey =
+                                  previewTarget.kind === 'submission' && previewTarget.sub?.id
+                                    ? `sub:${previewTarget.sub.id}`
+                                    : `asg:${viewingAssignment?.id}`;
+                                const oldUrl = previewCacheRef.current.get(cacheKey);
+                                if (oldUrl) {
+                                  try { URL.revokeObjectURL(oldUrl); } catch { /* ignore */ }
+                                  previewCacheRef.current.delete(cacheKey);
+                                }
+                                setPreviewRetryCount((c) => c + 1);
+                              }}
                               className="h-[34px] px-5 rounded-full bg-black/[0.08] hover:bg-black/[0.14] text-[12.5px] font-medium text-[#222220] transition-colors cursor-pointer"
                             >
                               Retry
@@ -2573,8 +2598,23 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
                 )}
               </div>
 
+              {/* Inline Upload Progress / Cancel / Retry */}
+              {assignmentUploadTracker.state.phase !== 'idle' &&
+                assignmentUploadTracker.state.phase !== 'file_selected' &&
+                assignmentUploadTracker.state.phase !== 'completed' && (
+                  <div className="pb-3 shrink-0">
+                    <UploadProgressBar
+                      state={assignmentUploadTracker.state}
+                      onCancel={assignmentUploadTracker.cancel}
+                      onRetry={() => handleCreateAssignment({ preventDefault() {} })}
+                      variant="warm"
+                      compact
+                    />
+                  </div>
+                )}
+
               {/* Subtle Inline Error / Notice / Local Draft Fallback */}
-              {uploadError && (
+              {uploadError && assignmentUploadTracker.state.phase !== 'failed' && (
                 <div
                   role="status"
                   className="text-[12.5px] text-[#7a1e1e] pb-3 flex flex-wrap items-center justify-between gap-2 shrink-0"
@@ -2635,7 +2675,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
                     disabled={isSubmitting}
                     onClick={() => fileInputRef.current?.click()}
                     aria-label="Attach PDF to assignment"
-                    title="Attach PDF (up to 10 MB)"
+                    title="Attach PDF (up to 50 MB)"
                     className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-black/20 cursor-pointer disabled:opacity-40 ${
                       composePdf
                         ? 'text-[#141413] bg-black/[0.05]'
@@ -2724,7 +2764,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
                 >
                   {isSubmitting
                     ? 'Publishing...'
-                    : uploadError
+                    : uploadError && assignmentUploadTracker.state.phase !== 'uncertain'
                     ? 'Retry Upload'
                     : 'Publish'}
                 </button>

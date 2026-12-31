@@ -1,26 +1,100 @@
-import React, { useState, useEffect } from 'react';
+import { Component, useState, useEffect, useRef } from 'react';
 import { Icons } from '../Teacher/Icons';
-import { submitStudentAssignment, getStudentSubmissions, getStudentAssignments, downloadAssignmentPdf } from '../../services/storageService.js';
+import PdfPreview from '../Teacher/PdfPreview';
+import {
+  submitStudentAssignment,
+  getStudentSubmissions,
+  getStudentAssignments,
+  downloadAssignmentPdf,
+  downloadSubmissionPdf,
+  fetchSubmissionPdfBlob
+} from '../../services/storageService.js';
+import { createChunkedUploadController } from '../../services/chunkedUploadClient.js';
+import { classifyUploadError } from '../../services/uploadErrorMapper.js';
+import { UploadProgressBar } from '../../components/UploadProgressBar.jsx';
+
+function formatSubmissionSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function isAssignmentDeadlinePassed(dueDate) {
+  if (!dueDate) return false;
+  const raw = String(dueDate).trim();
+  if (!raw) return false;
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? new Date(`${raw}T23:59:59.999`)
+    : new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return false;
+  return Date.now() > parsed.getTime();
+}
+
+class SubmissionPreviewBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(err) {
+    console.error('[StudentAssignments] Preview render failed:', err?.message || err);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-8 text-center text-sm text-slate-600">
+          Unable to preview this PDF right now. You can still download your submitted file.
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function StudentAssignments({ userProfile }) {
   const [expandedId, setExpandedId] = useState(null);
   const [uploadFiles, setUploadFiles] = useState({});
   const [persistedSubmissions, setPersistedSubmissions] = useState({});
+  const [resubmittingIds, setResubmittingIds] = useState({});
   const [submittingIds, setSubmittingIds] = useState({});
   const [submissionErrors, setSubmissionErrors] = useState({});
+  const [uploadStates, setUploadStates] = useState({}); // per-assignment progress/cancel/retry state
+  const uploadControllersRef = useRef({});
+  const uploadRunIdsRef = useRef({});
+  const uploadSessionsRef = useRef({});
   const [idempotencyKeys, setIdempotencyKeys] = useState({});
   const [cloudAssignments, setCloudAssignments] = useState([]);
   const [downloadingIds, setDownloadingIds] = useState({});
   const [downloadErrors, setDownloadErrors] = useState({});
+  const [subDownloadingIds, setSubDownloadingIds] = useState({});
+  const [subFileErrors, setSubFileErrors] = useState({});
+  const [previewState, setPreviewState] = useState(null); // { submissionId, fileName, assignmentId, blobUrl, loading, error }
+  const previewUrlRef = useRef(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
 
-  const studentName = (userProfile?.name && userProfile.name.trim())
-    || (userProfile?.email ? userProfile.email.split('@')[0] : '')
-    || 'Student';
   const studentId = userProfile?.uid || 'student';
-  const studentRef = userProfile?.uid ? userProfile.uid.slice(0, 8).toUpperCase() : 'STUDENT';
   const section = userProfile?.section || '';
+
+  const closePreview = () => {
+    if (previewUrlRef.current) {
+      try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* ignore */ }
+      previewUrlRef.current = null;
+    }
+    setPreviewState(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* ignore */ }
+        previewUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Load persisted submissions and assignments from backend on mount or when user changes
   useEffect(() => {
@@ -78,14 +152,15 @@ export default function StudentAssignments({ userProfile }) {
     isBackendAssignment: true
   }));
 
-  const studentAssignments = formattedCloudAssignments;
-
-  const pendingAssignments = studentAssignments.map(a => {
-    const persisted = persistedSubmissions[a.id];
+  const pendingAssignments = formattedCloudAssignments.map(a => {
+    const persisted = persistedSubmissions[a.id] || null;
     const isSubmitted = Boolean(persisted);
     const hasPdf = Boolean(a.hasFile);
     const fileName = a.fileName || 'assignment.pdf';
     const fileSize = a.fileSizeBytes || null;
+    const isPastDue = isAssignmentDeadlinePassed(a.dueDate);
+    const isGraded = Boolean(persisted && (persisted.grade !== undefined && persisted.grade !== null && persisted.grade !== ''));
+    const isLocked = Boolean(persisted?.isLocked || persisted?.status === 'graded' || isGraded);
 
     return {
       id: a.id,
@@ -101,9 +176,12 @@ export default function StudentAssignments({ userProfile }) {
       fileName,
       fileSize,
       isBackendAssignment: true,
-      persistedSubmission: persisted || null,
+      persistedSubmission: persisted,
       isSubmitted,
-      isCloudBacked: Boolean(persisted?.driveFileId)
+      isCloudBacked: Boolean(persisted?.driveFileId),
+      isPastDue,
+      isGraded,
+      canResubmit: isSubmitted && Boolean(persisted?.driveFileId) && !isPastDue && !isLocked
     };
   });
 
@@ -112,19 +190,6 @@ export default function StudentAssignments({ userProfile }) {
     if (downloadingIds[assignment.id]) return;
 
     setDownloadErrors(prev => ({ ...prev, [assignment.id]: null }));
-
-    // If purely local mock with valid pdfUrl
-    if (!assignment.isBackendAssignment && assignment.pdfUrl) {
-      const link = document.createElement('a');
-      link.href = assignment.pdfUrl;
-      link.download = assignment.fileName || 'assignment.pdf';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      return;
-    }
-
-    // Cloud backend assignment download
     setDownloadingIds(prev => ({ ...prev, [assignment.id]: true }));
     try {
       await downloadAssignmentPdf(assignment.id, assignment.fileName);
@@ -139,72 +204,266 @@ export default function StudentAssignments({ userProfile }) {
     }
   };
 
+  const handleDownloadSubmission = async (assignment, e) => {
+    e.stopPropagation();
+    const sub = assignment.persistedSubmission;
+    if (!sub?.id || subDownloadingIds[assignment.id]) return;
+
+    const displayName = sub.originalFileName || sub.fileName || 'submission.pdf';
+    setSubFileErrors(prev => ({ ...prev, [assignment.id]: null }));
+    setSubDownloadingIds(prev => ({ ...prev, [assignment.id]: true }));
+    try {
+      await downloadSubmissionPdf(sub.id, displayName);
+    } catch (err) {
+      console.error('[StudentAssignments] Download submission error:', err);
+      setSubFileErrors(prev => ({
+        ...prev,
+        [assignment.id]: err.message || 'File temporarily unavailable. Please retry.'
+      }));
+    } finally {
+      setSubDownloadingIds(prev => ({ ...prev, [assignment.id]: false }));
+    }
+  };
+
+  const handlePreviewSubmission = async (assignment, e) => {
+    e.stopPropagation();
+    const sub = assignment.persistedSubmission;
+    if (!sub?.id) return;
+
+    const displayName = sub.originalFileName || sub.fileName || 'submission.pdf';
+    if (previewUrlRef.current) {
+      try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* ignore */ }
+      previewUrlRef.current = null;
+    }
+    setSubFileErrors(prev => ({ ...prev, [assignment.id]: null }));
+    setPreviewState({
+      submissionId: sub.id,
+      assignmentId: assignment.id,
+      fileName: displayName,
+      blobUrl: null,
+      loading: true,
+      error: null
+    });
+
+    try {
+      const blob = await fetchSubmissionPdfBlob(sub.id);
+      const pdfBlob = blob.type && blob.type !== 'application/octet-stream'
+        ? blob
+        : new Blob([blob], { type: 'application/pdf' });
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      previewUrlRef.current = blobUrl;
+      setPreviewState(prev => (
+        prev && prev.submissionId === sub.id
+          ? { ...prev, blobUrl, loading: false, error: null }
+          : prev
+      ));
+    } catch (err) {
+      console.error('[StudentAssignments] Preview submission error:', err);
+      setPreviewState(prev => (
+        prev && prev.submissionId === sub.id
+          ? { ...prev, loading: false, error: err.message || 'Submitted file is temporarily unavailable.' }
+          : prev
+      ));
+    }
+  };
+
   const handleFileSelect = (assignmentId, e) => {
     if (e.target.files && e.target.files[0]) {
+      const picked = e.target.files[0];
+      e.target.value = '';
       setUploadFiles(prev => ({
         ...prev,
-        [assignmentId]: e.target.files[0]
+        [assignmentId]: picked
       }));
       setSubmissionErrors(prev => ({
         ...prev,
         [assignmentId]: null
       }));
+      setUploadStates(prev => ({
+        ...prev,
+        [assignmentId]: { phase: 'file_selected', fileName: picked.name, totalBytes: picked.size, confirmedBytes: 0, percent: 0, error: null, canRetry: false }
+      }));
+      delete uploadSessionsRef.current[assignmentId];
     }
   };
 
-  const handleSubmit = async (assignmentId, e) => {
+  const handleCancelUpload = (assignmentId, e) => {
+    if (e) e.stopPropagation();
+    const ctrl = uploadControllersRef.current[assignmentId];
+    if (!ctrl) return;
+    setUploadStates(prev => ({
+      ...prev,
+      [assignmentId]: prev[assignmentId]
+        ? { ...prev[assignmentId], phase: 'cancelling', isCancelling: true }
+        : prev[assignmentId]
+    }));
+    ctrl.cancel();
+  };
+
+  const handleCancelResubmit = (assignmentId, e) => {
     e.stopPropagation();
+    if (submittingIds[assignmentId]) {
+      handleCancelUpload(assignmentId, e);
+      return;
+    }
+    setResubmittingIds(prev => ({ ...prev, [assignmentId]: false }));
+    setUploadFiles(prev => ({ ...prev, [assignmentId]: null }));
+    setSubmissionErrors(prev => ({ ...prev, [assignmentId]: null }));
+    setUploadStates(prev => ({ ...prev, [assignmentId]: undefined }));
+    setIdempotencyKeys(prev => ({ ...prev, [assignmentId]: null }));
+    delete uploadSessionsRef.current[assignmentId];
+  };
+
+  const handleSubmit = async (assignmentId, e) => {
+    if (e) e.stopPropagation();
+    if (submittingIds[assignmentId]) return; // double-click guard
     const file = uploadFiles[assignmentId];
     if (!file) return;
 
-    // Reuse existing idempotency key if user is retrying after a failure
+    const runId = (uploadRunIdsRef.current[assignmentId] || 0) + 1;
+    uploadRunIdsRef.current[assignmentId] = runId;
+    const isCurrent = () => uploadRunIdsRef.current[assignmentId] === runId;
+
+    const controller = createChunkedUploadController();
+    uploadControllersRef.current[assignmentId] = controller;
+
     let key = idempotencyKeys[assignmentId];
     if (!key) {
       key = `sub_${assignmentId}_${studentId}_${Date.now()}`;
       setIdempotencyKeys(prev => ({ ...prev, [assignmentId]: key }));
     }
 
+    const fileKey = `${file.name}:${file.size}:${file.lastModified || 0}`;
+    const prevSess = uploadSessionsRef.current[assignmentId];
+    const existingSessionId = prevSess && prevSess.fileKey === fileKey ? prevSess.sessionId : null;
+
     setSubmittingIds(prev => ({ ...prev, [assignmentId]: true }));
     setSubmissionErrors(prev => ({ ...prev, [assignmentId]: null }));
+    setUploadStates(prev => ({
+      ...prev,
+      [assignmentId]: {
+        phase: 'initializing',
+        fileName: file.name,
+        totalBytes: file.size,
+        confirmedBytes: existingSessionId ? (prev[assignmentId]?.confirmedBytes || 0) : 0,
+        percent: existingSessionId ? Math.min(99, prev[assignmentId]?.percent || 0) : 0,
+        indeterminate: false,
+        retryAttempt: 0,
+        error: null,
+        canRetry: false,
+        isCancelling: false
+      }
+    }));
 
     try {
       const res = await submitStudentAssignment({
         file,
         assignmentId,
-        idempotencyKey: key
+        idempotencyKey: key,
+        signal: controller.signal,
+        existingSessionId,
+        onSessionCreated: (sid) => {
+          if (!isCurrent()) return;
+          controller.setSessionId(sid);
+          uploadSessionsRef.current[assignmentId] = { sessionId: sid, fileKey };
+        },
+        onStatusChange: (phase) => {
+          if (!isCurrent() || phase === 'completed') return;
+          setUploadStates(prev => {
+            const cur = prev[assignmentId] || {};
+            if (cur.isCancelling && phase !== 'cancelled') return prev;
+            return { ...prev, [assignmentId]: { ...cur, phase } };
+          });
+        },
+        onProgress: (evt) => {
+          if (!isCurrent()) return;
+          setUploadStates(prev => {
+            const cur = prev[assignmentId] || {};
+            if (cur.isCancelling && evt?.phase !== 'cancelled') return prev;
+            const tot = Number(evt?.totalBytes || file.size || 0);
+            const isInd = Boolean(evt?.indeterminate);
+            const nextBytes = isInd ? 0 : Math.max(cur.confirmedBytes || 0, Math.min(tot, Number(evt?.confirmedBytes || 0)));
+            const nextPct = isInd ? 0 : Math.min(99, Math.max(cur.percent || 0, tot > 0 ? Math.round((nextBytes / tot) * 100) : 0));
+            return {
+              ...prev,
+              [assignmentId]: {
+                ...cur,
+                totalBytes: tot,
+                confirmedBytes: nextBytes,
+                percent: nextPct,
+                indeterminate: isInd,
+                retryAttempt: Number(evt?.retryAttempt || cur.retryAttempt || 0),
+                phase: evt?.phase === 'completed' ? 'finalizing' : (evt?.phase || cur.phase)
+              }
+            };
+          });
+        }
       });
 
+      if (!isCurrent()) return;
+
       if (res.success && res.submission) {
+        const finishedBeforeCancel = Boolean(res.completedBeforeCancel);
         setPersistedSubmissions(prev => ({
           ...prev,
           [assignmentId]: res.submission
         }));
-
-        // Only clear upload file and key upon confirmed success!
+        setResubmittingIds(prev => ({ ...prev, [assignmentId]: false }));
+        setSubFileErrors(prev => ({ ...prev, [assignmentId]: null }));
         setUploadFiles(prev => ({ ...prev, [assignmentId]: null }));
         setIdempotencyKeys(prev => ({ ...prev, [assignmentId]: null }));
+        setUploadStates(prev => ({
+          ...prev,
+          [assignmentId]: {
+            phase: finishedBeforeCancel ? 'completed_before_cancel' : 'completed',
+            fileName: file.name,
+            totalBytes: file.size,
+            confirmedBytes: file.size,
+            percent: 100
+          }
+        }));
+        delete uploadSessionsRef.current[assignmentId];
       } else {
         throw new Error(res.error || 'Failed to submit assignment response.');
       }
     } catch (err) {
+      if (!isCurrent()) return;
       console.error('[StudentAssignments] Submit error:', err);
-      let message = err.message || 'Submission failed. Please check your connection and try again.';
-      if (err.code === 'TEACHER_DRIVE_DISCONNECTED') {
-        message = "Faculty Google Drive is disconnected. Your answer could not be uploaded because the faculty member has not connected their Google Drive account.";
-      } else if (err.code === 'SERVER_UNAVAILABLE') {
-        message = 'Unable to reach the Sangam backend server. Please verify your connection.';
-      } else if (err.code === 'PAST_DUE') {
-        message = 'The due date for this assignment has passed. Submissions are no longer accepted.';
-      } else if (err.code === 'FORBIDDEN_SCOPE') {
-        message = 'You are not eligible to submit this assignment (class or section mismatch).';
+      const info = classifyUploadError(err);
+      if (info.isCancelled || info.category === 'session_expired' || !info.isRetryable) {
+        delete uploadSessionsRef.current[assignmentId];
+      } else if (err?.sessionId) {
+        uploadSessionsRef.current[assignmentId] = { sessionId: err.sessionId, fileKey };
       }
-      setSubmissionErrors(prev => ({
+      setUploadStates(prev => ({
         ...prev,
-        [assignmentId]: message
+        [assignmentId]: {
+          ...(prev[assignmentId] || {}),
+          phase: info.isCancelled
+            ? 'cancelled'
+            : (info.category === 'status_uncertain' ? 'uncertain' : 'failed'),
+          isCancelling: false,
+          indeterminate: false,
+          error: info,
+          canRetry: info.isRetryable
+        }
       }));
-      // Note: uploadFiles[assignmentId] is preserved so the student does not have to re-select the file!
+      if (info.isCancelled) {
+        setUploadFiles(prev => ({ ...prev, [assignmentId]: null }));
+        setIdempotencyKeys(prev => ({ ...prev, [assignmentId]: null }));
+        setSubmissionErrors(prev => ({ ...prev, [assignmentId]: null }));
+      } else {
+        setSubmissionErrors(prev => ({
+          ...prev,
+          [assignmentId]: info.message
+        }));
+      }
+      // Preserve existing persistedSubmissions[assignmentId]!
     } finally {
-      setSubmittingIds(prev => ({ ...prev, [assignmentId]: false }));
+      if (isCurrent()) {
+        delete uploadControllersRef.current[assignmentId];
+        setSubmittingIds(prev => ({ ...prev, [assignmentId]: false }));
+      }
     }
   };
 
@@ -279,6 +538,14 @@ export default function StudentAssignments({ userProfile }) {
                     <div className="ml-2 border-l-2 border-slate-100 pl-8 space-y-4 relative">
                       {assignments.map(a => {
                         const isExpanded = expandedId === a.id;
+                        const sub = a.persistedSubmission;
+                        const isResubmitting = Boolean(resubmittingIds[a.id]);
+                        const subDisplayName = sub?.originalFileName || sub?.fileName || 'submission.pdf';
+                        const subSizeLabel = formatSubmissionSize(sub?.fileSizeBytes);
+                        const subDateLabel = sub?.submittedAt
+                          ? new Date(sub.submittedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                          : null;
+
                         return (
                           <div key={a.id} className="relative">
                              <div className="absolute -left-[34px] top-12 w-6 h-0.5 bg-slate-100"></div>
@@ -325,12 +592,12 @@ export default function StudentAssignments({ userProfile }) {
                                       {a.hasPdf ? (
                                         <div className="space-y-2">
                                           <div className="flex items-center justify-between bg-slate-50 p-4 rounded-lg border border-slate-100">
-                                            <div className="flex items-center gap-3">
-                                              <div className="p-2 bg-red-100 text-red-600 rounded-lg">
+                                            <div className="flex items-center gap-3 min-w-0">
+                                              <div className="p-2 bg-red-100 text-red-600 rounded-lg shrink-0">
                                                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
                                               </div>
-                                              <div>
-                                                <p className="text-sm font-bold text-slate-700 truncate max-w-[150px]">{a.fileName}</p>
+                                              <div className="min-w-0">
+                                                <p className="text-sm font-bold text-slate-700 truncate max-w-[150px]" title={a.fileName}>{a.fileName}</p>
                                                 {a.fileSize && (
                                                   <p className="text-xs text-slate-500">{(a.fileSize / 1024 / 1024).toFixed(2)} MB</p>
                                                 )}
@@ -340,7 +607,7 @@ export default function StudentAssignments({ userProfile }) {
                                               type="button"
                                               disabled={downloadingIds[a.id]}
                                               onClick={(e) => handleDownloadPdf(a, e)}
-                                              className={`px-3 py-1.5 bg-theme-primary text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 ${
+                                              className={`px-3 py-1.5 bg-theme-primary text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 shrink-0 ${
                                                 downloadingIds[a.id] ? 'opacity-70 cursor-wait' : 'hover:bg-theme-primary/90'
                                               }`}
                                             >
@@ -376,49 +643,95 @@ export default function StudentAssignments({ userProfile }) {
 
                                     <div className="bg-white p-5 rounded-xl border border-slate-100 shadow-sm">
                                       <h5 className="font-bold text-slate-900 mb-3 flex items-center gap-2">
-                                        <Icons.Assignments /> Submit Answer
+                                        <Icons.Assignments /> {a.isSubmitted && !isResubmitting ? 'Submitted Answer' : 'Submit Answer'}
                                       </h5>
-                                      {a.status === 'Not Pending' ? (
+                                      {a.isSubmitted && !isResubmitting ? (
                                         a.isCloudBacked ? (
-                                          <div className="p-4 bg-emerald-50 text-emerald-800 rounded-lg border border-emerald-100">
-                                            <div className="flex items-start gap-3">
-                                              <svg className="w-5 h-5 text-emerald-600 flex-shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-                                                <polyline points="22 4 12 14.01 9 11.01"></polyline>
-                                              </svg>
-                                              <div className="flex-1 min-w-0">
-                                                <div className="flex items-center gap-2 flex-wrap">
-                                                  <p className="text-sm font-bold text-emerald-900">Answer Submitted</p>
-                                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                                    <svg className="w-3 h-3 text-emerald-600" viewBox="0 0 24 24" fill="currentColor">
-                                                      <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
-                                                    </svg>
-                                                    Google Drive
-                                                  </span>
+                                          <div className="space-y-3">
+                                            <div className="bg-slate-50 p-4 rounded-lg border border-slate-100 space-y-3">
+                                              <div className="flex items-center gap-3 min-w-0">
+                                                <div className="p-2 bg-red-100 text-red-600 rounded-lg shrink-0">
+                                                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
                                                 </div>
-                                                <p className="text-xs text-emerald-700 font-medium mt-1 truncate">
-                                                  {a.persistedSubmission?.fileName || a.persistedSubmission?.originalFileName || 'Response uploaded to teacher coursework'}
-                                                </p>
-                                                {a.persistedSubmission?.submittedAt && (
-                                                  <p className="text-[11px] text-emerald-600 mt-1">
-                                                    Submitted on {new Date(a.persistedSubmission.submittedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                                <div className="min-w-0 flex-1">
+                                                  <p className="text-sm font-bold text-slate-700 truncate" title={subDisplayName}>
+                                                    {subDisplayName}
                                                   </p>
-                                                )}
+                                                  <p className="text-xs text-slate-500">
+                                                    {subSizeLabel ? `${subSizeLabel}` : 'PDF'}
+                                                    {subDateLabel ? ` • ${subDateLabel}` : ''}
+                                                  </p>
+                                                </div>
+                                              </div>
+                                              <div className="flex flex-wrap items-center gap-2">
                                                 <button
-                                                  onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    setPersistedSubmissions(prev => {
-                                                      const copy = { ...prev };
-                                                      delete copy[a.id];
-                                                      return copy;
-                                                    });
-                                                  }}
-                                                  className="mt-3 text-xs font-semibold text-emerald-800 underline hover:text-emerald-950 block"
+                                                  type="button"
+                                                  onClick={(e) => handlePreviewSubmission(a, e)}
+                                                  className="px-3 py-1.5 bg-white text-slate-700 border border-slate-200 text-xs font-bold rounded-lg transition-colors hover:bg-slate-100"
                                                 >
-                                                  Upload a revised response
+                                                  Preview
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  disabled={subDownloadingIds[a.id]}
+                                                  onClick={(e) => handleDownloadSubmission(a, e)}
+                                                  className={`px-3 py-1.5 bg-theme-primary text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 ${
+                                                    subDownloadingIds[a.id] ? 'opacity-70 cursor-wait' : 'hover:bg-theme-primary/90'
+                                                  }`}
+                                                >
+                                                  {subDownloadingIds[a.id] ? (
+                                                    <>
+                                                      <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                                                      Saving...
+                                                    </>
+                                                  ) : (
+                                                    'Download'
+                                                  )}
                                                 </button>
                                               </div>
                                             </div>
+
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                                Submitted • Google Drive
+                                              </span>
+                                              {a.canResubmit ? (
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    setResubmittingIds(prev => ({ ...prev, [a.id]: true }));
+                                                    setSubmissionErrors(prev => ({ ...prev, [a.id]: null }));
+                                                  }}
+                                                  className="text-xs font-semibold text-theme-primary hover:underline"
+                                                >
+                                                  Resubmit Answer
+                                                </button>
+                                              ) : a.isPastDue ? (
+                                                <span className="text-[11px] font-medium text-slate-400">Deadline passed</span>
+                                              ) : a.isGraded ? (
+                                                <span className="text-[11px] font-medium text-slate-500">Grade: {sub.grade}</span>
+                                              ) : null}
+                                            </div>
+
+                                            {sub?.feedback && (
+                                              <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-100">
+                                                <span className="font-semibold text-slate-700">Feedback:</span> {sub.feedback}
+                                              </p>
+                                            )}
+
+                                            {subFileErrors[a.id] && (
+                                              <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg border border-red-200 flex items-center justify-between gap-2">
+                                                <span>{subFileErrors[a.id]}</span>
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => handleDownloadSubmission(a, e)}
+                                                  className="font-bold underline shrink-0"
+                                                >
+                                                  Retry
+                                                </button>
+                                              </div>
+                                            )}
                                           </div>
                                         ) : (
                                           <div className="p-4 bg-slate-50 text-slate-700 rounded-lg border border-slate-200">
@@ -441,7 +754,7 @@ export default function StudentAssignments({ userProfile }) {
                                         )
                                       ) : (
                                         <div className="space-y-4">
-                                          {submissionErrors[a.id] && (
+                                          {submissionErrors[a.id] && uploadStates[a.id]?.phase !== 'failed' && (
                                             <div className="p-3 bg-red-50 text-red-700 rounded-lg border border-red-200 text-xs flex items-start gap-2">
                                               <svg className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
                                               <div>
@@ -450,6 +763,14 @@ export default function StudentAssignments({ userProfile }) {
                                               </div>
                                             </div>
                                           )}
+
+                                          <UploadProgressBar
+                                            state={uploadStates[a.id]}
+                                            onCancel={(e) => handleCancelUpload(a.id, e)}
+                                            onRetry={(e) => handleSubmit(a.id, e)}
+                                            variant="slate"
+                                            compact
+                                          />
 
                                           <div className="border-2 border-dashed border-slate-200 rounded-lg p-4 text-center hover:border-theme-primary/50 transition-colors bg-slate-50/50">
                                             <input
@@ -467,30 +788,42 @@ export default function StudentAssignments({ userProfile }) {
                                               <span className="text-sm font-bold text-theme-primary truncate max-w-[220px]">
                                                 {uploadFiles[a.id] ? uploadFiles[a.id].name : 'Select PDF Answer'}
                                               </span>
-                                              <span className="text-[11px] text-slate-400">PDF document up to 10MB</span>
+                                              <span className="text-[11px] text-slate-400">PDF document up to 50 MB</span>
                                             </label>
                                           </div>
 
-                                          <button
-                                            onClick={(e) => handleSubmit(a.id, e)}
-                                            disabled={!uploadFiles[a.id] || submittingIds[a.id]}
-                                            className={`w-full py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
-                                              submittingIds[a.id]
-                                                ? 'bg-theme-primary/70 text-white cursor-wait'
-                                                : uploadFiles[a.id]
-                                                ? 'bg-theme-primary text-white shadow-md hover:shadow-lg hover:bg-theme-primary/90'
-                                                : 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                                            }`}
-                                          >
-                                            {submittingIds[a.id] ? (
-                                              <>
-                                                <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                                                Uploading to Google Drive...
-                                              </>
-                                            ) : (
-                                              'Submit Answer'
+                                          <div className="flex items-center gap-2">
+                                            {isResubmitting && (
+                                              <button
+                                                type="button"
+                                                disabled={submittingIds[a.id]}
+                                                onClick={(e) => handleCancelResubmit(a.id, e)}
+                                                className="px-4 py-2.5 rounded-xl font-bold text-sm border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 transition-colors disabled:opacity-50"
+                                              >
+                                                Cancel
+                                              </button>
                                             )}
-                                          </button>
+                                            <button
+                                              onClick={(e) => handleSubmit(a.id, e)}
+                                              disabled={!uploadFiles[a.id] || submittingIds[a.id]}
+                                              className={`flex-1 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+                                                submittingIds[a.id]
+                                                  ? 'bg-theme-primary/70 text-white cursor-wait'
+                                                  : uploadFiles[a.id]
+                                                  ? 'bg-theme-primary text-white shadow-md hover:shadow-lg hover:bg-theme-primary/90'
+                                                  : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                              }`}
+                                            >
+                                              {submittingIds[a.id] ? (
+                                                <>
+                                                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                                                  Uploading to Google Drive...
+                                                </>
+                                              ) : (
+                                                isResubmitting ? 'Replace Answer' : 'Submit Answer'
+                                              )}
+                                            </button>
+                                          </div>
                                         </div>
                                       )}
                                     </div>
@@ -509,6 +842,54 @@ export default function StudentAssignments({ userProfile }) {
         </div>
         )}
       </div>
+
+      {previewState && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={closePreview}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-xl w-full max-w-4xl h-[85vh] max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200">
+              <p className="text-sm font-bold text-slate-900 truncate">{previewState.fileName}</p>
+              <button
+                type="button"
+                aria-label="Close preview"
+                onClick={closePreview}
+                className="px-3 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors shrink-0"
+              >
+                Close
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto bg-slate-50 p-4 h-[72vh] flex flex-col">
+              {previewState.loading ? (
+                <div className="h-full min-h-[320px] flex flex-col items-center justify-center text-slate-500 text-sm">
+                  <div className="w-7 h-7 border-2 border-slate-900 border-t-transparent rounded-full animate-spin mb-3"></div>
+                  Loading PDF preview...
+                </div>
+              ) : previewState.error ? (
+                <div className="h-full min-h-[320px] flex flex-col items-center justify-center text-center p-6">
+                  <p className="text-sm font-bold text-rose-700 mb-1">Preview Unavailable</p>
+                  <p className="text-xs text-slate-600 mb-4">{previewState.error}</p>
+                  <button
+                    type="button"
+                    onClick={closePreview}
+                    className="px-4 py-2 text-xs font-bold bg-theme-primary text-white rounded-lg"
+                  >
+                    Close
+                  </button>
+                </div>
+              ) : previewState.blobUrl ? (
+                <SubmissionPreviewBoundary>
+                  <PdfPreview url={previewState.blobUrl} name={previewState.fileName} />
+                </SubmissionPreviewBoundary>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

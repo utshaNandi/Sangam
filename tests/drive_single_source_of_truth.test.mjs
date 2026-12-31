@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -757,9 +758,13 @@ await runAsyncTest('2.2: Published material is immediately visible to students i
 
 console.log('\n--- REQUIREMENT 3 & 5: Deleting Original Drive File Reconciles & Removes Access ---');
 
-await runAsyncTest('3.1: Manually deleting PDF from Google Drive removes it from student available materials', async () => {
+await runAsyncTest('3.1: Manually deleting PDF from Google Drive removes it from student available materials after reconciliation (FD-012 Option B)', async () => {
   // Simulate faculty deleting original PDF directly in Google Drive
   mockDriveApi.files.delete(draftFileId);
+
+  // FD-012 Option B: ordinary listing reads Firestore metadata (0 Drive calls).
+  // Confirmed deletion is applied by reconciliation (or blocked on access).
+  await studyMaterialService.reconcileStaleDrivePublications(draftFileId, 'deleted', 'File confirmed deleted in test');
 
   // Student fetches study materials
   const res = await apiRequest({
@@ -769,9 +774,9 @@ await runAsyncTest('3.1: Manually deleting PDF from Google Drive removes it from
   });
 
   assert.strictEqual(res.status, 200);
-  assert.strictEqual(res.body.materials.length, 0, 'Deleted Drive file must be immediately excluded from student materials list');
+  assert.strictEqual(res.body.materials.length, 0, 'Deleted Drive file must be excluded from student materials list after reconciliation');
 
-  // Verify Firestore publication was automatically reconciled to unavailable
+  // Verify Firestore publication was reconciled to unavailable
   const doc = mockDb.store.study_materials[publishedMaterialId];
   assert.strictEqual(doc.isPublished, false, 'Stale publication document must be marked isPublished: false');
   assert.strictEqual(doc.status, 'unavailable', 'Document status must be unavailable');
@@ -851,12 +856,22 @@ await runAsyncTest('4.1: Upload and publish second file to test Google Drive tra
   trashedMaterialId = pubRes.body.material.id;
 });
 
-await runAsyncTest('4.2: Moving original file to Google Drive trash blocks student listing and download', async () => {
+await runAsyncTest('4.2: Moving original file to Google Drive trash blocks student listing and download (FD-012 Option B)', async () => {
   // Simulate faculty sending file to Google Drive trash
   const fileObj = mockDriveApi.files.get(trashedDriveFileId);
   fileObj.trashed = true;
 
-  // 1. Student listing must exclude trashed file
+  // 1. Direct download request detects confirmed trash on access with 410 FILE_TRASHED
+  // and reconciles Firestore metadata immediately (FD-012 Option B).
+  const dlRes = await apiRequest({
+    method: 'GET',
+    path: `/api/study-materials/${trashedMaterialId}/download`,
+    token: STUDENT_A_TOKEN
+  });
+  assert.strictEqual(dlRes.status === 410 || dlRes.status === 404, true, `Expected 410/404 for trashed file, got ${dlRes.status}`);
+  assert.strictEqual(dlRes.body.code, 'FILE_TRASHED');
+
+  // 2. Subsequent student listing excludes the reconciled trashed file (0 Drive calls)
   const listRes = await apiRequest({
     method: 'GET',
     path: `/api/study-materials?subjectId=${SUBJECT_ID}`,
@@ -865,15 +880,6 @@ await runAsyncTest('4.2: Moving original file to Google Drive trash blocks stude
   assert.strictEqual(listRes.status, 200);
   const foundInList = listRes.body.materials.some((m) => m.id === trashedMaterialId);
   assert.strictEqual(foundInList, false, 'Trashed Drive file must be excluded from student listing');
-
-  // 2. Direct download request must fail with 410 FILE_TRASHED (or 404)
-  const dlRes = await apiRequest({
-    method: 'GET',
-    path: `/api/study-materials/${trashedMaterialId}/download`,
-    token: STUDENT_A_TOKEN
-  });
-  assert.strictEqual(dlRes.status === 410 || dlRes.status === 404, true, `Expected 410/404 for trashed file, got ${dlRes.status}`);
-  assert.strictEqual(dlRes.body.code, 'FILE_TRASHED');
 
   // 3. Firestore document must be reconciled to trashed
   const doc = mockDb.store.study_materials[trashedMaterialId];
@@ -1016,7 +1022,8 @@ await runAsyncTest('10.1: Re-uploading PDF with identical filename gets new Driv
   // First, permanently delete the existing Memory_Management file
   mockDriveApi.files.delete(unpublishDriveFileId);
 
-  // Trigger reconciliation via list call
+  // FD-012 Option B: explicit reconciliation replaces synchronous list-time Drive calls
+  await studyMaterialService.reconcileStaleDrivePublications(unpublishDriveFileId, 'deleted', 'File confirmed deleted in test');
   await apiRequest({
     method: 'GET',
     path: `/api/study-materials?subjectId=${SUBJECT_ID}`,
@@ -1173,8 +1180,13 @@ await runAsyncTest('11.4: Deleting the original Drive file blocks all sections',
   });
   assert.strictEqual(dlB.status, 404);
   assert.strictEqual(dlB.body.code, 'FILE_NOT_FOUND');
+  // False-deletion protection: ambiguous 404 on download does not permanently delete record
+  assert.strictEqual(mockDb.store.study_materials[secBMatId].isPublished, true);
 
-  // Section B listing excludes the material
+  // Explicit confirmed reconciliation marks record unavailable & removes from listing (FD-012 Option B)
+  await studyMaterialService.reconcileStaleDrivePublications(multiSecDriveFileId, 'deleted', 'File confirmed deleted in test');
+
+  // Section B listing excludes the material after confirmed reconciliation
   const listB = await apiRequest({
     method: 'GET',
     path: `/api/study-materials?subjectId=${SUBJECT_ID}`,

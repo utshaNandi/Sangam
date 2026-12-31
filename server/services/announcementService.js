@@ -13,6 +13,7 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
+import { MAX_UPLOAD_SIZE_BYTES, LEGACY_MULTIPART_LIMITS, UPLOAD_PURPOSES, resolveUploadLimitBytes } from '../config/uploadLimits.js';
 import {
   ALLOWED_ANNOUNCEMENT_INLINE_MIMES,
   validateAnnouncementAttachmentUrl,
@@ -29,9 +30,10 @@ import {
   isAllocationAuthorizedForScope
 } from '../utils/accountAuthz.js';
 
-export const MAX_ANNOUNCEMENT_UPLOAD_FILE_BYTES = parseInt(
-  process.env.MAX_ANNOUNCEMENT_FILE_SIZE || `${15 * 1024 * 1024}`,
-  10
+export const MAX_ANNOUNCEMENT_UPLOAD_FILE_BYTES = resolveUploadLimitBytes(
+  'MAX_ANNOUNCEMENT_FILE_SIZE',
+  LEGACY_MULTIPART_LIMITS[UPLOAD_PURPOSES.ANNOUNCEMENT],
+  MAX_UPLOAD_SIZE_BYTES
 );
 export const MAX_ANNOUNCEMENT_ATTACHMENTS_COUNT = 10;
 const ANNOUNCEMENTS_DRIVE_SUBFOLDER = 'Sangam Announcements';

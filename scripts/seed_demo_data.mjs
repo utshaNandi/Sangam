@@ -167,8 +167,8 @@ export async function seedDemoDatasetIntoTargets({
       accountName: 'Prof. Ananya Demo (Mock Drive)'
     });
   }
-  drive.createFolder('demo-fac-001', 'CS201 - Data Structures & Algorithms', { folderId: 'mock_folder_cs201' });
-  drive.createFolder('demo-fac-001', 'CS202 - Database Management Systems', { folderId: 'mock_folder_cs202' });
+  drive.createFolder('demo-fac-001', '[CS201] Data Structures & Algorithms', { folderId: 'mock_folder_cs201' });
+  drive.createFolder('demo-fac-001', '[CS202] Database Management Systems', { folderId: 'mock_folder_cs202' });
 
   let driveFilesCreated = 0;
   let driveFilesSkipped = 0;
@@ -187,11 +187,45 @@ export async function seedDemoDatasetIntoTargets({
     else driveFilesSkipped++;
   }
 
+  // 4. Seed synthetic PDFs for connected-faculty submissions (idempotent; never overwrites existing uploads).
+  // Intentionally preserves demo-fac-002 as Drive OFF (disconnected) by design.
+  let submissionsCreated = 0;
+  let submissionsSkipped = 0;
+  const connectedSubmissions = (collections.submissions || []).filter(
+    (s) => s?.data?.teacherUid === 'demo-fac-001' && typeof s?.data?.driveFileId === 'string' && s.data.driveFileId.trim()
+  );
+  if (connectedSubmissions.length > 0) {
+    drive.createFolder('demo-fac-001', 'Student Submissions (Seeded)', {
+      folderId: 'mock_folder_demo_submissions',
+      appProperties: {
+        sangamRole: 'private_student_submissions',
+        sangamCategory: 'student_submission'
+      }
+    });
+    for (const sub of connectedSubmissions) {
+      const res = drive.seedSamplePdf('demo-fac-001', {
+        fileId: sub.data.driveFileId,
+        fileName: sub.data.originalFileName || sub.data.fileName || `${sub.id}.pdf`,
+        folderId: 'mock_folder_demo_submissions',
+        description: `Synthetic seeded student submission for ${sub.data.assignmentId}`
+      });
+      if (res.created) submissionsCreated++;
+      else submissionsSkipped++;
+    }
+  }
+
   return {
     projectId,
     auth: { created: authCreated, skipped: authSkipped, total: DEMO_ACCOUNTS.length },
     firestore: { created: docsCreated, skipped: docsSkipped, collections: collectionStats, datasetTotals },
-    mockDrive: { filesCreated: driveFilesCreated, filesSkipped: driveFilesSkipped, total: sampleFiles.length }
+    mockDrive: {
+      filesCreated: driveFilesCreated,
+      filesSkipped: driveFilesSkipped,
+      total: sampleFiles.length,
+      submissionsCreated,
+      submissionsSkipped,
+      submissionsTotal: connectedSubmissions.length
+    }
   };
 }
 
@@ -228,6 +262,7 @@ if (isDirectExecution) {
       console.log(`  Auth users:      ${result.auth.created} created, ${result.auth.skipped} preserved (total ${result.auth.total})`);
       console.log(`  Firestore docs:  ${result.firestore.created} created, ${result.firestore.skipped} preserved`);
       console.log(`  Mock Drive PDFs: ${result.mockDrive.filesCreated} created, ${result.mockDrive.filesSkipped} preserved`);
+      console.log(`  Seeded Sub PDFs: ${result.mockDrive.submissionsCreated} created, ${result.mockDrive.submissionsSkipped} preserved`);
     })
     .catch((err) => {
       console.error(`[DemoSeed] FAILED: ${err.message}`);

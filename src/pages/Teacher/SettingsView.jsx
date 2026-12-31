@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { getStorageStatus, getGoogleAuthUrl, disconnectStorage } from '../../services/storageService';
+import { mapDriveConnectionError, normalizeStorageConnectionState } from '../../utils/driveConnectionErrors';
 
 function GoogleDriveIcon({ className = 'w-6 h-6' }) {
   return (
@@ -14,10 +15,12 @@ function GoogleDriveIcon({ className = 'w-6 h-6' }) {
   );
 }
 
-export default function SettingsView({ userProfile }) {
+export default function SettingsView() {
   const [storageState, setStorageState] = useState({
     isLoading: true,
     isConnected: false,
+    connectionState: 'disconnected',
+    statusLabel: 'Checking...',
     provider: null,
     accountEmail: '',
     connectedAt: null,
@@ -25,7 +28,28 @@ export default function SettingsView({ userProfile }) {
   });
 
   const [actionLoading, setActionLoading] = useState(false);
-  const [notification, setNotification] = useState(null);
+  // FD-004 / FD-014b: Read OAuth return query parameters lazily to avoid cascading effect setState
+  const [notification, setNotification] = useState(() => {
+    if (typeof window === 'undefined') return null;
+    const url = new URL(window.location.href);
+    const statusParam = url.searchParams.get('storage_status');
+    if (!statusParam) return null;
+    if (statusParam === 'connected') {
+      return {
+        type: 'success',
+        message: 'Google Drive authorization succeeded. Verifying account connection...'
+      };
+    }
+    if (statusParam === 'error') {
+      const errorParam = url.searchParams.get('code') || url.searchParams.get('error') || '';
+      const mapped = mapDriveConnectionError(errorParam || 'OAUTH_CANCELLED');
+      return {
+        type: 'error',
+        message: mapped.message
+      };
+    }
+    return null;
+  });
 
   /**
    * Fetches verified storage connection status directly from the authenticated backend.
@@ -34,60 +58,83 @@ export default function SettingsView({ userProfile }) {
     setStorageState((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
       const data = await getStorageStatus();
+      const norm = normalizeStorageConnectionState(data);
       setStorageState({
         isLoading: false,
-        isConnected: Boolean(data?.connected),
+        isConnected: norm.isConnected,
+        connectionState: norm.state,
+        statusLabel: norm.label,
         provider: data?.provider || null,
         accountEmail: data?.accountEmail || '',
         connectedAt: data?.connectedAt || null,
-        error: null
+        error: norm.message
       });
     } catch (err) {
+      const norm = normalizeStorageConnectionState(null, err);
       setStorageState({
         isLoading: false,
         isConnected: false,
+        connectionState: norm.state,
+        statusLabel: norm.label,
         provider: null,
         accountEmail: '',
         connectedAt: null,
-        error: err.message || 'Unable to connect to storage service.'
+        error: norm.message
       });
     }
   }, []);
 
   /**
-   * Handle OAuth return query parameters, then immediately sanitize URL.
+   * Sanitize OAuth return query parameters immediately (prevent repeat processing on refresh)
+   * and verify authoritative backend connection status.
    */
   useEffect(() => {
-    const url = new URL(window.location.href);
-    const statusParam = url.searchParams.get('storage_status');
-    const errorParam = url.searchParams.get('error');
-
-    if (statusParam) {
-      if (statusParam === 'connected') {
-        setNotification({
-          type: 'success',
-          message: 'Google Drive authorization succeeded. Verifying account connection...'
-        });
-      } else if (statusParam === 'error') {
-        setNotification({
-          type: 'error',
-          message: errorParam
-            ? `Google authorization was not completed: ${errorParam}`
-            : 'Google authorization was cancelled or denied.'
-        });
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('storage_status') || url.searchParams.has('provider') || url.searchParams.has('error') || url.searchParams.has('code')) {
+        url.searchParams.delete('storage_status');
+        url.searchParams.delete('provider');
+        url.searchParams.delete('error');
+        url.searchParams.delete('code');
+        url.searchParams.delete('correlationId');
+        const cleanSearch = url.searchParams.toString();
+        const newUrl = url.pathname + (cleanSearch ? `?${cleanSearch}` : '') + url.hash;
+        window.history.replaceState({}, document.title, newUrl);
       }
-
-      // Clean up URL query parameters without triggering navigation or losing other params
-      url.searchParams.delete('storage_status');
-      url.searchParams.delete('provider');
-      url.searchParams.delete('error');
-      const cleanSearch = url.searchParams.toString();
-      const newUrl = url.pathname + (cleanSearch ? `?${cleanSearch}` : '') + url.hash;
-      window.history.replaceState({}, document.title, newUrl);
     }
 
-    loadStatus();
-  }, [loadStatus]);
+    let active = true;
+    getStorageStatus()
+      .then((data) => {
+        if (!active) return;
+        const norm = normalizeStorageConnectionState(data);
+        setStorageState({
+          isLoading: false,
+          isConnected: norm.isConnected,
+          connectionState: norm.state,
+          statusLabel: norm.label,
+          provider: data?.provider || null,
+          accountEmail: data?.accountEmail || '',
+          connectedAt: data?.connectedAt || null,
+          error: norm.message
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        const norm = normalizeStorageConnectionState(null, err);
+        setStorageState({
+          isLoading: false,
+          isConnected: false,
+          connectionState: norm.state,
+          statusLabel: norm.label,
+          provider: null,
+          accountEmail: '',
+          connectedAt: null,
+          error: norm.message
+        });
+      });
+    return () => { active = false; };
+  }, []);
 
   /**
    * Initiates Google Drive OAuth flow.
@@ -105,9 +152,10 @@ export default function SettingsView({ userProfile }) {
       }
     } catch (err) {
       setActionLoading(false);
+      const mapped = mapDriveConnectionError(err);
       setNotification({
         type: 'error',
-        message: err.message || 'Failed to initiate Google Drive connection.'
+        message: mapped.message
       });
     }
   };
@@ -247,10 +295,23 @@ export default function SettingsView({ userProfile }) {
                           <span className="w-1.5 h-1.5 rounded-full bg-[#858174] animate-pulse" />
                           Checking...
                         </span>
+                      ) : storageState.connectionState === 'connected_pending' ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#F3D75E]/25 text-[#5E4A00] border border-[#F3D75E]/50">
+                          <span className="w-2 h-2 rounded-full bg-[#B45309]" />
+                          Connected — Setup Pending
+                        </span>
                       ) : storageState.isConnected ? (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#A9BD78]/25 text-[#24461B] border border-[#A9BD78]/40">
                           <span className="w-2 h-2 rounded-full bg-[#24461B]" />
                           Connected
+                        </span>
+                      ) : storageState.connectionState === 'reauth_required' ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#EFA9D1]/30 text-[#5E193C] border border-[#EFA9D1]/70">
+                          Reauthorization Required
+                        </span>
+                      ) : storageState.connectionState === 'temporarily_unavailable' ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#B7C9EA]/30 text-[#1B2B48] border border-[#B7C9EA]/60">
+                          Temporarily Unavailable
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#F3D75E]/25 text-[#735A00] border border-[#F3D75E]/40">

@@ -29,6 +29,7 @@ import {
 } from '../src/firebase/demoConfig.js';
 import { verifyDemoBackendIdentity } from '../src/firebase/demoGuard.js';
 import { DEMO_DEFAULT_PASSWORD, DEMO_ACCOUNTS } from './fixtures/demoAcademicData.mjs';
+import { MockGoogleDriveAdapter, DEFAULT_MOCK_DRIVE_ROOT } from './demo_drive_adapter.mjs';
 
 const SEED_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'seed_demo_data.mjs');
 
@@ -103,7 +104,8 @@ export function checkPrerequisites() {
     javaVersionRaw = `${err?.stderr || ''}\n${err?.stdout || ''}`;
     if (!/version/i.test(javaVersionRaw)) {
       throw new Error(
-        'Java is required to run the local Cloud Firestore Emulator, but `java` was not found in PATH. Install Temurin OpenJDK 17 or 21+ and restart your terminal.'
+        'Java is required to run the local Cloud Firestore Emulator, but `java` was not found in PATH. Install Temurin OpenJDK 17 or 21+ and restart your terminal.',
+        { cause: err }
       );
     }
   }
@@ -216,43 +218,147 @@ function killProcessTree(child) {
   });
 }
 
-async function exportEmulatorStateCleanly() {
+let exportInFlightPromise = null;
+
+/**
+ * Validates that an emulator export directory contains a readable manifest
+ * and the expected Firestore / Auth export metadata files.
+ */
+export function verifyExportSnapshot(exportDir) {
   try {
-    console.log('[dev:frontend] Exporting demo emulator state to .emulator-data/firebase-export/...');
-    const res = await fetch('http://127.0.0.1:4400/_admin/export', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: EMULATOR_EXPORT_DIR, initiatedBy: 'sangam-dev-frontend' })
-    });
-    if (res.ok && fs.existsSync(path.join(EMULATOR_EXPORT_DIR, 'firebase-export-metadata.json'))) {
-      console.log('[dev:frontend] Export saved cleanly.');
-      return true;
+    const manifestPath = path.join(exportDir, 'firebase-export-metadata.json');
+    if (!fs.existsSync(manifestPath)) return { valid: false, reason: 'missing manifest' };
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!manifest || typeof manifest !== 'object') return { valid: false, reason: 'invalid manifest JSON' };
+    if (manifest.firestore?.metadata_file) {
+      const fsMeta = path.join(exportDir, manifest.firestore.metadata_file);
+      if (!fs.existsSync(fsMeta)) return { valid: false, reason: 'missing firestore metadata' };
+    } else if (manifest.firestore?.path) {
+      const fsMeta = path.join(exportDir, manifest.firestore.path, 'firestore_export.overall_export_metadata');
+      if (!fs.existsSync(fsMeta)) return { valid: false, reason: 'missing firestore overall metadata' };
     }
-    const errBody = await res.text();
-    // On Windows, Firebase Emulator Hub frequently throws EPERM on cross-folder fs.rename()
-    // after writing a complete snapshot to `<repoRoot>/firebase-export-*`.
-    const match = errBody.match(/rename '([^']*firebase-export-[^']+)'/i);
-    if (match && match[1]) {
-      const stagedDir = path.resolve(match[1]);
-      if (stagedDir.startsWith(REPO_ROOT + path.sep) && fs.existsSync(path.join(stagedDir, 'firebase-export-metadata.json'))) {
-        fs.rmSync(EMULATOR_EXPORT_DIR, { recursive: true, force: true });
-        fs.mkdirSync(EMULATOR_EXPORT_DIR, { recursive: true });
-        fs.cpSync(stagedDir, EMULATOR_EXPORT_DIR, { recursive: true, force: true });
-        fs.rmSync(stagedDir, { recursive: true, force: true });
-        console.log('[dev:frontend] Export saved cleanly (copied from Windows staging directory).');
-        return true;
-      }
+    if (manifest.auth?.path) {
+      const authAccounts = path.join(exportDir, manifest.auth.path, 'accounts.json');
+      if (!fs.existsSync(authAccounts)) return { valid: false, reason: 'missing auth accounts.json' };
     }
-    console.warn(`[dev:frontend] Warning: export returned HTTP ${res.status}: ${errBody}`);
-    return false;
-  } catch (expErr) {
-    console.warn(`[dev:frontend] Warning: could not export emulator state (${expErr?.message || expErr}).`);
-    return false;
+    return { valid: true, manifest };
+  } catch (err) {
+    return { valid: false, reason: err?.message || 'corrupt snapshot' };
   }
 }
 
+/**
+ * Safely swaps a validated staged snapshot directory into `targetDir` without
+ * destroying the previous valid snapshot if copying or renaming fails.
+ */
+export function atomicSwapExportDirectory(stagedDir, targetDir) {
+  const check = verifyExportSnapshot(stagedDir);
+  if (!check.valid) {
+    throw new Error(`Refusing to overwrite demo export with incomplete snapshot (${check.reason}).`);
+  }
+  const parent = path.dirname(targetDir);
+  const base = path.basename(targetDir);
+  const nextDir = path.join(parent, `${base}.next-${process.pid}-${Date.now()}`);
+  const prevDir = path.join(parent, `${base}.prev-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(parent, { recursive: true });
+  fs.cpSync(stagedDir, nextDir, { recursive: true, force: true });
+  const nextCheck = verifyExportSnapshot(nextDir);
+  if (!nextCheck.valid) {
+    fs.rmSync(nextDir, { recursive: true, force: true });
+    throw new Error(`Copied snapshot failed verification (${nextCheck.reason}).`);
+  }
+  const hadExisting = fs.existsSync(targetDir);
+  const renameWithTransientRetry = (fromPath, toPath) => {
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        fs.renameSync(fromPath, toPath);
+        return;
+      } catch (err) {
+        const isTransient = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES');
+        if (!isTransient || attempt === maxAttempts) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150 * attempt);
+      }
+    }
+  };
+  try {
+    if (hadExisting) {
+      renameWithTransientRetry(targetDir, prevDir);
+    }
+    renameWithTransientRetry(nextDir, targetDir);
+    if (hadExisting && fs.existsSync(prevDir)) {
+      fs.rmSync(prevDir, { recursive: true, force: true });
+    }
+    return true;
+  } catch (err) {
+    // Restore previous valid snapshot if swap failed midway
+    if (hadExisting && fs.existsSync(prevDir) && !fs.existsSync(targetDir)) {
+      try { renameWithTransientRetry(prevDir, targetDir); } catch { /* preserve prevDir for manual recovery */ }
+    }
+    if (fs.existsSync(nextDir)) {
+      try { fs.rmSync(nextDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    throw err;
+  }
+}
+
+export async function exportEmulatorStateCleanly({
+  exportUrl = 'http://127.0.0.1:4400/_admin/export',
+  exportDir = EMULATOR_EXPORT_DIR,
+  fetchImpl = globalThis.fetch,
+  quiet = false,
+  allowedStagingRoot = REPO_ROOT
+} = {}) {
+  if (exportInFlightPromise) {
+    return await exportInFlightPromise;
+  }
+  exportInFlightPromise = (async () => {
+    try {
+      if (!quiet) {
+        console.log('[dev:frontend] Exporting demo emulator state to .emulator-data/firebase-export/...');
+      }
+      const res = await fetchImpl(exportUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: exportDir, initiatedBy: 'sangam-dev-frontend' })
+      });
+      if (res.ok) {
+        const verified = verifyExportSnapshot(exportDir);
+        if (verified.valid) {
+          if (!quiet) console.log('[dev:frontend] Export saved and verified cleanly.');
+          return true;
+        }
+        console.warn(`[dev:frontend] Warning: export returned HTTP 200 but snapshot failed verification (${verified.reason}).`);
+        return false;
+      }
+      const errBody = await res.text();
+      // On Windows, Firebase Emulator Hub frequently throws EPERM on cross-folder fs.rename()
+      // after writing a complete snapshot to `<repoRoot>/firebase-export-*`.
+      const match = errBody.match(/rename '([^']*firebase-export-[^']+)'/i);
+      if (match && match[1]) {
+        const stagedDir = path.resolve(match[1]);
+        const safeBase = path.resolve(allowedStagingRoot) + path.sep;
+        if (stagedDir.startsWith(safeBase) && verifyExportSnapshot(stagedDir).valid) {
+          atomicSwapExportDirectory(stagedDir, exportDir);
+          fs.rmSync(stagedDir, { recursive: true, force: true });
+          if (!quiet) console.log('[dev:frontend] Export saved cleanly (atomic swap from Windows staging directory).');
+          return true;
+        }
+      }
+      console.warn(`[dev:frontend] Warning: export returned HTTP ${res.status}: ${errBody}`);
+      return false;
+    } catch (expErr) {
+      console.warn(`[dev:frontend] Warning: could not export emulator state (${expErr?.message || expErr}).`);
+      return false;
+    } finally {
+      exportInFlightPromise = null;
+    }
+  })();
+  return await exportInFlightPromise;
+}
+
 function hasValidEmulatorExport() {
-  return fs.existsSync(path.join(EMULATOR_EXPORT_DIR, 'firebase-export-metadata.json'));
+  return verifyExportSnapshot(EMULATOR_EXPORT_DIR).valid;
 }
 
 function printBanner() {
@@ -305,12 +411,24 @@ async function main() {
   let shuttingDown = false;
   let startupFailed = false;
   let emulatorsReady = false;
+  let periodicExportTimer = null;
+  let periodicPartCleanupTimer = null;
 
-  const shutdown = async (reason = 'signal', exitCode = 0) => {
+  const shutdown = async (reason = 'signal', exitCode = 0, { skipExport = false } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (periodicExportTimer) {
+      clearInterval(periodicExportTimer);
+      periodicExportTimer = null;
+    }
+    if (periodicPartCleanupTimer) {
+      clearInterval(periodicPartCleanupTimer);
+      periodicPartCleanupTimer = null;
+    }
     console.log(`\n[dev:frontend] Stopping demo services (${reason})...`);
-    if (exitCode === 0 && emulatorsReady) {
+    // Flush emulator state on graceful shutdown AND on non-emulator child exits
+    // (e.g., backend-only or Vite restart/crash) so Firestore writes never lag behind disk files.
+    if (emulatorsReady && !skipExport) {
       await exportEmulatorStateCleanly();
     }
     // Stop Vite first, then demo backend, then emulators
@@ -348,7 +466,8 @@ async function main() {
       if (!shuttingDown) {
         startupFailed = true;
         console.error(`[dev:frontend] ${name} exited unexpectedly (code=${code}, signal=${signal}).`);
-        void shutdown(`${name} exited`, 1);
+        const isEmulatorExit = name === 'Firebase Emulators';
+        void shutdown(`${name} exited`, 1, { skipExport: isEmulatorExit });
       }
     });
     children.push({ name, child });
@@ -399,6 +518,36 @@ async function main() {
     console.log('[dev:frontend] Starting Vite frontend (frontend-demo mode) on http://127.0.0.1:5174...');
     spawnTracked('Vite Frontend', [VITE_BIN, '--mode', 'frontend-demo'], { prefix: 'frontend' });
     await waitForHttpOk(`http://127.0.0.1:${DEMO_CONFIG.frontendPort}/`, 'Sangam Demo Frontend', 25000, () => startupFailed || shuttingDown);
+
+    // Periodic write-through snapshot (every 2 min) minimizes data loss on unexpected termination
+    periodicExportTimer = setInterval(() => {
+      if (!shuttingDown && emulatorsReady) {
+        void exportEmulatorStateCleanly({ quiet: true });
+      }
+    }, 120000);
+    if (typeof periodicExportTimer.unref === 'function') {
+      periodicExportTimer.unref();
+    }
+
+    // Safe startup + periodic (30 min) cleanup of >=24h abandoned demo .part files ONLY
+    const runDemoPartCleanup = () => {
+      try {
+        const adapter = new MockGoogleDriveAdapter({ rootDir: DEFAULT_MOCK_DRIVE_ROOT, env: cleanEnv });
+        const summary = adapter.cleanupExpiredPartFiles({ maxAgeMs: 24 * 60 * 60 * 1000, dryRun: false });
+        if (summary.removedCount > 0) {
+          console.log(`[dev:frontend] Cleaned ${summary.removedCount} expired (>24h) abandoned demo .part file(s).`);
+        }
+      } catch {
+        // Non-fatal demo housekeeping
+      }
+    };
+    runDemoPartCleanup();
+    periodicPartCleanupTimer = setInterval(() => {
+      if (!shuttingDown) runDemoPartCleanup();
+    }, 30 * 60 * 1000);
+    if (typeof periodicPartCleanupTimer.unref === 'function') {
+      periodicPartCleanupTimer.unref();
+    }
 
     printBanner();
   } catch (err) {

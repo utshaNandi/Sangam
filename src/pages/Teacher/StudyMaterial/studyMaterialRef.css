@@ -66,9 +66,12 @@
 .sm-ref form textarea{resize:vertical}
 .sm-ref dialog.viewer{width:min(1160px,96vw);padding:18px 22px}
 .sm-ref #stage{height:65dvh;display:grid;place-items:center;background:#f5f5f3;margin:15px 0;border-radius:15px;overflow:auto}
-.sm-ref #stage>*{width:100%;height:65dvh;object-fit:contain}
+.sm-ref #stage>.sm-spinner{width:20px;height:20px}
+.sm-ref #stage>.sm-stage-media{width:100%;height:65dvh;display:grid;place-items:center}
+.sm-ref #stage>.sm-stage-media>*{width:100%;height:65dvh;object-fit:contain}
 .sm-ref #stage.zoom{display:block}
-.sm-ref #stage.zoom>*{width:160%;height:auto}
+.sm-ref #stage.zoom>.sm-stage-media{width:160%;height:auto;display:block}
+.sm-ref #stage.zoom>.sm-stage-media>*{width:100%;height:auto;max-width:none}
 .sm-ref .nav{justify-content:center;gap:14px;font-size:14px}
 .sm-ref .nav button{background:#f4f4f2;border-radius:25px}
 .sm-ref #toast{position:fixed;bottom:25px;left:50%;transform:translateX(-50%);background:#222;color:white;border-radius:24px;padding:12px 20px;font-size:14px;z-index:9}
@@ -603,7 +606,7 @@
 .sm-ref dialog.composer{overflow:hidden;}
 .sm-ref #preview-media canvas,.sm-ref #preview-media img{max-width:100%;max-height:100%;object-fit:contain;}
 .sm-ref #stage img{object-fit:contain;}
-.sm-ref #stage.zoom img{width:160%;height:auto;max-width:none;}
+.sm-ref #stage.zoom img{width:100%;height:auto;max-width:none;}
 .sm-ref #rail:not(.list) .cover img{background:#efefed;}
 .sm-ref #rail:not(.list) .cover.img-cover img{object-fit:cover;object-position:center center;}
 .sm-ref #rail:not(.list) .cover:not(.img-cover) canvas:not(.inner-page),.sm-ref #rail:not(.list) .cover:not(.img-cover) img:not(.inner-page){object-fit:cover;object-position:center top;}

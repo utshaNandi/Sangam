@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 

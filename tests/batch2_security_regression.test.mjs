@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 /**
  * Project Sangam — Batch 2 (P0.2 & P0.4) Behavioral Security Regression Tests
  */

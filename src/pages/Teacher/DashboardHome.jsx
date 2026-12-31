@@ -1,11 +1,11 @@
 import { useState, useMemo, useEffect } from 'react';
-import { Icons } from './Icons';
 import { get20Students, getAssignmentsForSection } from './TeacherViews';
 import { teacherProfile } from './mockData';
 import InteractiveDotCanvas from './InteractiveDotCanvas';
 import AcademicSpacesView from './AcademicSpacesView';
 import AnnouncementsPanel from './AnnouncementsPanel';
 import { fetchClassTimetable } from '../../services/timetableService.js';
+import { useTimeGreeting } from '../../utils/greeting';
 
 // Maintainable Institute Holidays configuration
 export const INSTITUTE_HOLIDAYS = {
@@ -98,38 +98,22 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     return list;
   }, [allocations]);
 
-  const activeClassesCount = allSections.length;
-
-  // Calculate Total Students and Attendance
-  const totalStudents = activeClassesCount * 20;
-  let totalAttendance = 0;
-  let needsAttention = 0;
-  allSections.forEach(sec => {
-    const sectionStudents = get20Students(sec.branch, sec.year, sec.section);
-    sectionStudents.forEach(st => {
-      const seedStr = st.id;
-      let seed = 0;
-      for (let i = 0; i < seedStr.length; i++) seed += seedStr.charCodeAt(i);
-      const att = 60 + (seed % 41);
-      totalAttendance += att;
-      if (att < 75) needsAttention++;
-    });
-  });
-  const avgAttendance = totalStudents > 0 ? (totalAttendance / totalStudents).toFixed(1) + '%' : '0%';
-  const presentCount = Math.round((parseFloat(avgAttendance) / 100) * totalStudents);
-
   // Calculate Assignments
   let pendingAssignmentsCount = 0;
-  let totalSubmitted = 0;
-  const allAssignments = [];
-  allSections.forEach(sec => {
-    const sectionAssignments = getAssignmentsForSection(sec.branch, sec.year, sec.section);
-    sectionAssignments.forEach(a => {
-      allAssignments.push(a);
-      if (a.status === 'Active') {
-        pendingAssignmentsCount++;
-      }
+  const allAssignments = useMemo(() => {
+    const collected = [];
+    allSections.forEach(sec => {
+      const sectionAssignments = getAssignmentsForSection(sec.branch, sec.year, sec.section);
+      sectionAssignments.forEach(a => {
+        collected.push(a);
+      });
     });
+    return collected;
+  }, [allSections]);
+  allAssignments.forEach(a => {
+    if (a.status === 'Active') {
+      pendingAssignmentsCount++;
+    }
   });
   const recentAssignments = allAssignments.slice(0, 3);
   recentAssignments.forEach(a => {
@@ -147,10 +131,8 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
         if (seed % 2 !== 0) sub++;
       });
       a.submitted = sub;
-      totalSubmitted += sub;
     } else {
       a.submitted = 14;
-      totalSubmitted += 14;
     }
   });
 
@@ -240,9 +222,8 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     return () => { isMounted = false; };
   }, [allocations, userProfile?.institution, userProfile?.uid]);
 
-  // Dynamic greeting based on time of day
-  const currentHour = new Date().getHours();
-  const timeOfDayGreeting = currentHour < 12 ? 'Good morning' : currentHour < 17 ? 'Good afternoon' : 'Good evening';
+  // Dynamic greeting based on time of day (updates on boundary & tab visibility)
+  const timeOfDayGreeting = useTimeGreeting();
   const facultyName = userProfile?.name || teacherProfile.name;
 
   // Calendar & In-Place Day Schedule State
@@ -315,10 +296,6 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
 
   const isSelectedDateToday =
     selectedCalendarDay === today.getDate() &&
-    calendarDate.getMonth() === today.getMonth() &&
-    calendarDate.getFullYear() === today.getFullYear();
-
-  const isCalendarMonthCurrent =
     calendarDate.getMonth() === today.getMonth() &&
     calendarDate.getFullYear() === today.getFullYear();
 
@@ -469,7 +446,6 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
   const todayTimelineActivities = useMemo(() => {
     const now = currentTime;
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
-    const todayDayName = dayNamesFull[now.getDay()];
     const todayDateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
     const rawList = [];
@@ -595,12 +571,6 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     return `${h}:${m}`;
   }, [currentTime, todayTimelineActivities]);
 
-  const activeIndicatorPercent = useMemo(() => {
-    const activeItem = todayTimelineActivities.find(a => a.isCurrent);
-    if (!activeItem) return 50;
-    return Math.max(15, Math.min(85, activeItem.progress || 50));
-  }, [todayTimelineActivities]);
-
   // Live countdown to class end time & dynamic progress calculation
   const activeCountdownInfo = useMemo(() => {
     const activeItem = todayTimelineActivities.find(a => a.isCurrent);
@@ -613,8 +583,8 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     const durationMins = Math.max(1, activeItem.endMin - activeItem.startMin);
     const totalDurationSecs = durationMins * 60;
 
-    let remainingSecs = 0;
-    let elapsedSecs = 0;
+    let remainingSecs;
+    let elapsedSecs;
 
     if (activeItem.isSimulated) {
       // For simulated ongoing session, baseline is 58% of scheduled slot

@@ -160,8 +160,9 @@ runTest('3.2: FacultyDriveView uses existing subject and storage service contrac
     'Must use fetchMyAssignedSubjects from subjectService'
   );
   assert.ok(
-    fileContent.includes("fetchDriveSubjectFiles") && fileContent.includes("uploadToDriveFolder"),
-    'Must use fetchDriveSubjectFiles, uploadToDriveFolder from studyMaterialService'
+    (fileContent.includes("browseDriveTree") || fileContent.includes("fetchDriveSubjectFiles")) &&
+    (fileContent.includes("uploadDriveFile") || fileContent.includes("uploadToDriveFolder")),
+    'Must use unified Drive browse/upload contracts from studyMaterialService'
   );
   assert.ok(
     fileContent.includes("import { getStorageStatus } from '../../services/storageService'"),
@@ -169,13 +170,15 @@ runTest('3.2: FacultyDriveView uses existing subject and storage service contrac
   );
 });
 
-runTest('3.3: PDF upload restrictions enforce PDF-only and 25 MB limit', () => {
+runTest('3.3: PDF upload restrictions enforce PDF-only and 50 MiB limit', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
+  const containerPath = path.resolve(process.cwd(), 'src/components/FacultyCourseworkContainer.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
+  const containerContent = fs.readFileSync(containerPath, 'utf-8');
 
   // Accepts only PDF
   assert.ok(
-    fileContent.includes('accept=".pdf,application/pdf"'),
+    (fileContent + containerContent).includes('accept=".pdf,application/pdf"'),
     'File input must restrict to .pdf and application/pdf'
   );
 
@@ -185,22 +188,26 @@ runTest('3.3: PDF upload restrictions enforce PDF-only and 25 MB limit', () => {
     'Upload handler must validate .pdf extension'
   );
 
-  // Enforces 25MB max size
+  // Enforces approved 50 MiB (52,428,800 bytes) max size
   assert.ok(
     fileContent.includes('file.size > MAX_STUDY_MATERIAL_FILE_SIZE'),
     'Upload handler must reject files exceeding MAX_STUDY_MATERIAL_FILE_SIZE'
   );
-  assert.strictEqual(MAX_STUDY_MATERIAL_FILE_SIZE, 25 * 1024 * 1024);
+  assert.strictEqual(MAX_STUDY_MATERIAL_FILE_SIZE, 50 * 1024 * 1024);
 });
 
 runTest('3.4: Draft upload does not publish and provides clear privacy guarantees', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
 
-  // Confirms upload call is uploadToDriveFolder (which does NOT create a study_materials doc)
+  // Confirms upload call uses draft Drive upload without creating or publishing a study_materials document
   assert.ok(
-    fileContent.includes('uploadToDriveFolder(selectedSubjectId, file)'),
-    'Must call uploadToDriveFolder without creating study_materials document'
+    /(uploadToDriveFolder|uploadDriveFile)\(/.test(fileContent),
+    'Must call draft Drive upload helper without creating study_materials document'
+  );
+  assert.ok(
+    !fileContent.includes('uploadStudyMaterial(') && !fileContent.includes('publishFromDriveFile('),
+    'Draft upload view must not publish study_materials directly during draft upload'
   );
 
   // Feedback mentions unpublished status
@@ -212,11 +219,14 @@ runTest('3.4: Draft upload does not publish and provides clear privacy guarantee
 
 runTest('3.5: Publishing handoff provides Manage publication or Publish as Study Material actions', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
+  const containerPath = path.resolve(process.cwd(), 'src/components/FacultyCourseworkContainer.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
+  const combined = fileContent + '\n' + fs.readFileSync(containerPath, 'utf-8');
 
   // File action labels
   assert.ok(
-    fileContent.includes("isPublished ? 'Manage publication' : 'Publish as Study Material'"),
+    combined.includes("isPub ? 'Manage publication' : 'Publish as Study Material'") ||
+    combined.includes("isPublished ? 'Manage publication' : 'Publish as Study Material'"),
     "Actions must toggle between 'Manage publication' and 'Publish as Study Material'"
   );
 
@@ -248,7 +258,6 @@ runTest('3.6: Disconnected Drive handling provides Settings navigation', () => {
 console.log('\n--- SECTION 4: Service Integration & Mock Flow ---');
 
 await runAsyncTest('4.1: Subject file listing returns enriched publication metadata for UI rendering', async () => {
-  const mockSubjectId = 'sub_cs301_cn';
   const mockDriveResponse = {
     success: true,
     folderId: 'drive_folder_123',

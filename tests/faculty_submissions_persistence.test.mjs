@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 /**
  * Sangam Test Suite: Faculty Submissions, Assignment Persistence & Hardcoded Data Removal
  *
@@ -288,6 +289,10 @@ mockDb.store.teacher_allocations = {
   };
   googleDriveService.verifyFolder = (folderId, token) => mockDrive.verifyFolder(folderId, token);
   googleDriveService.createDriveFolder = (name, token) => mockDrive.createFolder(name, token);
+  googleDriveService.createSubfolder = (parentId, name) => Promise.resolve({ id: `mock_priv_${Math.random().toString(36).slice(2, 8)}`, name, parents: [parentId] });
+  googleDriveService.findFolderByName = async () => null;
+  googleDriveService.getFileMetadata = async (id) => ({ id, name: 'Mock', trashed: false, exists: true });
+  googleDriveService.checkFolderSharingExposure = async (id) => ({ id, checked: true, privacyState: 'VERIFIED_PRIVATE', verifiedPrivate: true, exposed: false, status: 'private', limitedAccessEnabled: false, shared: false, reasons: [] });
   googleDriveService.uploadFileToFolder = (folderId, fileName, mimeType, buffer, token, opts) =>
     mockDrive.uploadFile(folderId, fileName, mimeType, buffer, token, opts);
   googleDriveService.getFileStream = (fileId, token) => mockDrive.getFileStream(fileId, token);

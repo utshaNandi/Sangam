@@ -10,8 +10,10 @@ import {
   calculateAttendanceMetrics 
 } from '../../services/attendanceService';
 import { subscribeClassTimetable } from '../../services/timetableService.js';
+import { useTimeGreeting } from '../../utils/greeting';
 
 function HeroBox({ onNavigate, studentName, assignmentCount, announcementCount, section }) {
+  const greeting = useTimeGreeting();
   const boxRef = useRef(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [isHovered, setIsHovered] = useState(false);
@@ -57,7 +59,7 @@ function HeroBox({ onNavigate, studentName, assignmentCount, announcementCount, 
 
         <div className="max-w-2xl flex-1 pointer-events-auto">
            <h2 className="text-[44px] md:text-[56px] font-bold text-slate-900 tracking-tight mb-6 leading-[1.1]">
-             Good morning,<br/>
+             {greeting},<br/>
              <span className="text-theme-primary">{studentName}</span>
            </h2>
            <p className="text-lg md:text-xl text-slate-600 leading-relaxed max-w-xl mb-12">
@@ -130,8 +132,6 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
 
   // 1. Live Announcements: fetched from authenticated API
   const [liveAnnouncements, setLiveAnnouncements] = useState([]);
-  const [isLoadingAnnouncements, setIsLoadingAnnouncements] = useState(true);
-  const [announcementError, setAnnouncementError] = useState(null);
   const [showAnnouncementPopup, setShowAnnouncementPopup] = useState(false);
 
   useEffect(() => {
@@ -140,13 +140,10 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       if (!userProfile?.uid) {
         if (isMounted) {
           setLiveAnnouncements([]);
-          setIsLoadingAnnouncements(false);
         }
         return;
       }
 
-      setIsLoadingAnnouncements(true);
-      setAnnouncementError(null);
       try {
         const data = await fetchAnnouncements({ page: 1, limit: 10 });
         if (isMounted) {
@@ -159,12 +156,7 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       } catch (err) {
         if (isMounted) {
           console.warn('[StudentDashboard] Failed to fetch announcements:', err.message);
-          setAnnouncementError(err.message || 'Failed to load announcements');
           setLiveAnnouncements([]);
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoadingAnnouncements(false);
         }
       }
     };

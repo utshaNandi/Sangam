@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { Icons } from '../Teacher/Icons'; // Reuse same icons
-import SharedAcademicSpace from '../../components/SharedAcademicSpace';
-import OfficialGroupView from '../../components/OfficialGroupView';
+import { useTimeGreeting } from '../../utils/greeting';
 import { PeopleView, AcademicManagementView } from './DirectorViews';
 import DirectorAcademicSpacesView from './DirectorAcademicSpacesView';
 import DirectorDashboard from './DirectorDashboard';
@@ -15,6 +14,7 @@ export default function DirectorApp({ userProfile, onLogout }) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [fullscreenStudentGroup, setFullscreenStudentGroup] = useState(null);
+  const greeting = useTimeGreeting();
 
   const navItems = [
     { id: 'Dashboard', label: 'Dashboard', icon: <Icons.Dashboard /> },
@@ -119,7 +119,7 @@ export default function DirectorApp({ userProfile, onLogout }) {
             </button>
           </div>
 
-          <nav className="flex-1 overflow-y-auto py-4 px-3 space-y-1.5 scrollbar-hide">
+          <nav className="flex-1 min-h-0 overflow-y-auto py-4 px-3 pb-5 space-y-1.5 scrollbar-hide scroll-py-2">
             {navItems.map(item => (
               <button
                 key={item.id}
@@ -146,7 +146,7 @@ export default function DirectorApp({ userProfile, onLogout }) {
             ))}
           </nav>
 
-          <div className="p-3 border-t border-slate-100 space-y-1.5">
+          <div className="p-3 border-t border-slate-100 space-y-1.5 shrink-0 bg-white">
             {bottomNavItems.map(item => (
               <button
                 key={item.id}
@@ -170,7 +170,7 @@ export default function DirectorApp({ userProfile, onLogout }) {
         </aside>
 
         {/* Main Content Area */}
-        <main className="flex-1 flex flex-col h-screen overflow-hidden bg-slate-50 relative">
+        <main className="flex-1 min-w-0 flex flex-col h-screen h-[100dvh] overflow-hidden bg-slate-50 relative">
 
           <header className="px-6 lg:px-10 py-4 bg-white/80 backdrop-blur-md border-b border-slate-200/60 flex justify-between items-center z-10 sticky top-0">
             <div className="flex items-center gap-4">
@@ -189,7 +189,7 @@ export default function DirectorApp({ userProfile, onLogout }) {
                 </div>
               </button>
               <div>
-                <h1 className="text-xl font-bold text-slate-900 tracking-tight">Good morning, Director</h1>
+                <h1 className="text-xl font-bold text-slate-900 tracking-tight">{greeting}, Director</h1>
                 <p className="text-sm text-slate-500 hidden sm:block font-medium">Overview of the Sangam ecosystem.</p>
               </div>
             </div>

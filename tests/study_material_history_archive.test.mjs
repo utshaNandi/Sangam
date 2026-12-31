@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -702,7 +703,10 @@ try {
     // Simulate deleting the file from Google Drive externally
     mockDriveApi.files.delete(driveFile2.id);
 
-    // Call active materials endpoint (triggers reconcileStaleDrivePublications)
+    // FD-012 Option B: explicit reconciliation replaces synchronous list-time Drive calls
+    await studyMaterialService.reconcileStaleDrivePublications(driveFile2.id, 'deleted', 'File confirmed deleted in test');
+
+    // Call active materials endpoint (metadata-only, 0 Drive calls)
     const listRes = await apiRequest({
       method: 'GET',
       path: `/api/study-materials?department=Computer+Science&year=3rd+Year&section=A`,
@@ -765,8 +769,9 @@ try {
     // Simulate deleting in Drive
     mockDriveApi.files.delete(driveFile3.id);
 
-    // Call history/listing 5 times in succession
+    // FD-012 Option B: repeat explicit reconciliation + listing/history 5 times (idempotent)
     for (let i = 0; i < 5; i++) {
+      await studyMaterialService.reconcileStaleDrivePublications(driveFile3.id, 'deleted', 'File confirmed deleted in test');
       await apiRequest({
         method: 'GET',
         path: `/api/study-materials?department=Computer+Science&year=3rd+Year&section=A`,
@@ -828,7 +833,8 @@ try {
     const driveRecord = mockDriveApi.files.get(driveFile4.id);
     driveRecord.trashed = true;
 
-    // Trigger reconciliation
+    // FD-012 Option B: explicit reconciliation marks confirmed trashed record
+    await studyMaterialService.reconcileStaleDrivePublications(driveFile4.id, 'trashed', 'File confirmed trashed in test');
     await apiRequest({
       method: 'GET',
       path: `/api/study-materials?department=Computer+Science&year=3rd+Year`,
@@ -1008,7 +1014,8 @@ try {
     // 2. Delete file 1 from Google Drive
     mockDriveApi.files.delete(file1.id);
 
-    // Reconcile to mark file 1 as unavailable
+    // FD-012 Option B: explicit reconciliation marks file 1 unavailable
+    await studyMaterialService.reconcileStaleDrivePublications(file1.id, 'deleted', 'File confirmed deleted in test');
     await apiRequest({
       method: 'GET',
       path: `/api/study-materials?department=Computer+Science&year=3rd+Year`,

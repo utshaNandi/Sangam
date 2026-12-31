@@ -101,11 +101,11 @@ await runAsyncTest('1.3: uploadAssignmentPdf rejects empty (0-byte) file with EM
   }
 });
 
-await runAsyncTest('1.4: uploadAssignmentPdf rejects oversized file (>10MB) with LIMIT_FILE_SIZE', async () => {
+await runAsyncTest('1.4: uploadAssignmentPdf rejects oversized file (>50 MiB) with LIMIT_FILE_SIZE', async () => {
   const oversizedPdf = {
     name: 'huge.pdf',
     type: 'application/pdf',
-    size: 15 * 1024 * 1024 // 15MB
+    size: 50 * 1024 * 1024 + 1 // 52,428,801 bytes (50 MiB + 1 byte)
   };
   try {
     await uploadAssignmentPdf({
@@ -119,7 +119,7 @@ await runAsyncTest('1.4: uploadAssignmentPdf rejects oversized file (>10MB) with
     assert.fail('Should have thrown LIMIT_FILE_SIZE');
   } catch (err) {
     assert.strictEqual(err.code, 'LIMIT_FILE_SIZE');
-    assert.ok(err.message.includes('10MB'));
+    assert.ok(/50\s*Mi?B/i.test(err.message), `Expected 50 MiB limit message, got: ${err.message}`);
   }
 });
 
@@ -181,7 +181,7 @@ await runAsyncTest('1.7: uploadAssignmentPdf sends Authorization Bearer, X-Idemp
   const origFetch = global.fetch;
 
   auth.currentUser = {
-    getIdToken: async (force) => 'mock_fresh_token_12345'
+    getIdToken: async () => 'mock_fresh_token_12345'
   };
 
   let capturedUrl = null;

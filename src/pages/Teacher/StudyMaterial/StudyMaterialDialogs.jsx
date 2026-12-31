@@ -176,6 +176,7 @@ export function ViewerDialog({ file, post, startPage = 1, sectionLabel, repo, on
   const [numPages, setNumPages] = useState(0);
   const [zoomed, setZoomed] = useState(false);
   const [dlError, setDlError] = useState('');
+  const stageRef = useRef(null);
   const kind = getPreviewKind(file);
   const canPreview = kind === 'pdf' || kind === 'image';
   const { ref, handleBackdropClick } = useModalDialog(onClose);
@@ -200,8 +201,8 @@ export function ViewerDialog({ file, post, startPage = 1, sectionLabel, repo, on
   }, [kind, numPages, pageNum]);
 
   useEffect(() => {
-    if (containerRef.current) containerRef.current.scrollTo(0, 0);
-  }, [pageNum, containerRef]);
+    if (stageRef.current) stageRef.current.scrollTo(0, 0);
+  }, [pageNum]);
 
   const handleDownload = async () => {
     setDlError('');
@@ -235,8 +236,14 @@ export function ViewerDialog({ file, post, startPage = 1, sectionLabel, repo, on
       {dlError && <p className="sm-edit-error" role="alert">{dlError}</p>}
       {canPreview ? (
         <>
-          <div id="stage" className={zoomed ? 'zoom' : ''} ref={containerRef}>
+          <div id="stage" className={zoomed ? 'zoom' : ''} ref={stageRef}>
             {busy && <span className="sm-spinner" role="status" aria-label="Loading preview" />}
+            {/* Dedicated empty DOM node for imperative canvas/img mounts so React never hits NotFoundError on removeChild */}
+            <div
+              ref={containerRef}
+              className="sm-stage-media"
+              style={{ display: busy || errorMsg ? 'none' : undefined }}
+            />
           </div>
           {errorMsg && <p className="sm-edit-error" style={{ textAlign: 'center', marginBottom: 8 }}>{errorMsg}</p>}
           <div className="row nav">

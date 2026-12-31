@@ -21,6 +21,8 @@ import {
   ViewerDialog,
 } from './StudyMaterialDialogs.jsx';
 import './studyMaterialRef.css';
+import { useUploadTracker } from '../../../hooks/useUploadTracker.js';
+import { UploadProgressBar } from '../../../components/UploadProgressBar.jsx';
 
 const DATE_FMT = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
@@ -228,6 +230,8 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
   const [resetAttr, setResetAttr] = useState(false);
 
   const toastTimerRef = useRef(null);
+  const driveUploadTracker = useUploadTracker();
+  const lastDriveUploadRef = useRef(null);
   const headingRef = useRef(null);
   const headingTitleRef = useRef(null);
   const uploadBtnRef = useRef(null);
@@ -618,21 +622,79 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
   const handleUploadSelection = async (fileList, asDirectory = false) => {
     const selected = Array.from(fileList || []);
     if (!selected.length) return [];
+    if (driveUploadTracker.isActive) {
+      toast('An upload is already in progress. Cancel or wait for it to finish.');
+      return [];
+    }
+    const targetFolderId = here || null;
     const targetName = here ? folderMap.get(here)?.name || 'folder' : 'My Drive';
+    lastDriveUploadRef.current = { selected, targetFolderId, targetName, asDirectory };
     toast(`Saving ${selected.length} ${selected.length === 1 ? 'file' : 'files'} to ${targetName}…`);
-    const { added, failed } = await repo.uploadFiles(selected, here || null, asDirectory);
+
+    let added = [];
+    let failed = [];
+
+    const outcome = await driveUploadTracker.run({
+      file: selected[0],
+      resume: false,
+      executor: async (transferOptions) => {
+        const res = await repo.uploadFiles(selected, targetFolderId, asDirectory, transferOptions);
+        added = res.added || [];
+        failed = res.failed || [];
+        if (failed.length && !added.length && failed[0]?.rawError) {
+          throw failed[0].rawError;
+        }
+        return res;
+      },
+    });
+
     await refresh();
-    if (failed.length) {
-      toast(`Added ${added.length} files. Could not upload ${failed.length}: ${failed[0].error}`);
-    } else if (added.length) {
-      toast(`Added to ${targetName}`);
+
+    if (outcome?.ok) {
+      lastDriveUploadRef.current = null;
+      if (outcome.completedBeforeCancel) {
+        toast('Upload already completed.');
+      } else if (failed.length) {
+        toast(`Added ${added.length} files. Could not upload ${failed.length}: ${failed[0].error}`);
+      } else if (added.length) {
+        toast(`Added to ${targetName}`);
+      }
+    } else if (outcome?.info?.isCancelled) {
+      toast('Upload cancelled.');
+    } else if (outcome?.info) {
+      toast(outcome.info.message);
     }
     return added;
   };
 
+  const handleRetryDriveUpload = async () => {
+    const last = lastDriveUploadRef.current;
+    if (!last?.selected?.length || driveUploadTracker.isActive) return;
+    const outcome = await driveUploadTracker.run({
+      file: last.selected[0],
+      resume: true,
+      executor: async (transferOptions) => {
+        const res = await repo.uploadFiles(last.selected, last.targetFolderId, last.asDirectory, transferOptions);
+        if (res.failed?.length && !res.added?.length && res.failed[0]?.rawError) {
+          throw res.failed[0].rawError;
+        }
+        return res;
+      },
+    });
+    await refresh();
+    if (outcome?.ok) {
+      lastDriveUploadRef.current = null;
+      toast(`Added to ${last.targetName}`);
+    } else if (outcome?.info?.isCancelled) {
+      toast('Upload cancelled.');
+    } else if (outcome?.info) {
+      toast(outcome.info.message);
+    }
+  };
+
   const handleUploadSingleForModal = async (file) => {
     const { added, failed } = await repo.uploadFiles([file], here || null, false);
-    if (failed.length) throw new Error(failed[0].error || 'Upload failed.');
+    if (failed.length) throw (failed[0].rawError || new Error(failed[0].error || 'Upload failed.'));
     await refresh();
     return added[0] || null;
   };
@@ -802,6 +864,21 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
             <RefIcon name="x" size={18} />
           </button>
         </div>
+
+        {/* Inline Upload Progress / Cancel / Retry (hidden when idle) */}
+        {driveUploadTracker.state.phase !== 'idle' &&
+          driveUploadTracker.state.phase !== 'file_selected' &&
+          driveUploadTracker.state.phase !== 'completed' && (
+            <div style={{ padding: '0 14px 10px' }}>
+              <UploadProgressBar
+                state={driveUploadTracker.state}
+                onCancel={driveUploadTracker.cancel}
+                onRetry={handleRetryDriveUpload}
+                variant="warm"
+                compact
+              />
+            </div>
+          )}
 
         <div className="drive-list">
           <nav

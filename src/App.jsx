@@ -32,7 +32,6 @@ function App() {
   const [publicRoute, setPublicRoute] = useState(getPublicRoute);
   const [appState, setAppState] = useState('login'); // 'login', 'transition', 'app'
   const [transitionConfig, setTransitionConfig] = useState(null);
-  const [currentUser, setCurrentUser] = useState(null);
   const [userProfile, setUserProfile] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [pendingApprovalNotice, setPendingApprovalNotice] = useState(null);
@@ -58,7 +57,6 @@ function App() {
     let isInitialAuthCheck = true;
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
-        setCurrentUser(firebaseUser);
         try {
           const userDocSnap = await runWithTimeout(
             getDoc(doc(db, 'users', firebaseUser.uid)),
@@ -79,7 +77,6 @@ function App() {
               } catch (soErr) {
                 console.warn('Sign-out on pending approval failed:', soErr.message);
               }
-              setCurrentUser(null);
               setUserProfile(null);
               setTransitionConfig(null);
               setAppState('login');
@@ -99,7 +96,6 @@ function App() {
               } catch (soErr) {
                 console.warn('Sign-out on inactive status failed:', soErr.message);
               }
-              setCurrentUser(null);
               setUserProfile(null);
               setTransitionConfig(null);
               setAppState('login');
@@ -131,7 +127,6 @@ function App() {
             } catch (soErr) {
               console.warn('Sign-out on missing profile failed:', soErr.message);
             }
-            setCurrentUser(null);
             setUserProfile(null);
             setTransitionConfig(null);
             setAppState('login');
@@ -151,7 +146,6 @@ function App() {
           } catch (soErr) {
             console.warn('Sign-out error on catch:', soErr.message);
           }
-          setCurrentUser(null);
           setUserProfile(null);
           setTransitionConfig(null);
           setAppState('login');
@@ -163,7 +157,6 @@ function App() {
           setAppState('app');
         }
       } else {
-        setCurrentUser(null);
         setUserProfile(null);
         setTransitionConfig(null);
         setAppState('login');
@@ -181,13 +174,28 @@ function App() {
     } catch (err) {
       console.error('Logout error:', err);
     }
-    setCurrentUser(null);
     setUserProfile(null);
     setTransitionConfig(null);
     setAppState('login');
   };
 
   const activeRole = transitionConfig?.role || userProfile?.role || 'student';
+
+  // Keep browser tab title synchronized with authenticated role and route
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (publicRoute === 'privacy') {
+      document.title = 'Sangam - Privacy Policy';
+    } else if (publicRoute === 'terms') {
+      document.title = 'Sangam - Terms of Service';
+    } else if (appState === 'app' || appState === 'transition') {
+      if (activeRole === 'director') document.title = 'Sangam - Director Dashboard';
+      else if (activeRole === 'student') document.title = 'Sangam - Student Dashboard';
+      else document.title = 'Sangam - Faculty Dashboard';
+    } else {
+      document.title = 'Sangam';
+    }
+  }, [publicRoute, appState, activeRole]);
 
   // Public unauthenticated routes for Google OAuth compliance and legal review
   if (publicRoute === 'privacy') {
