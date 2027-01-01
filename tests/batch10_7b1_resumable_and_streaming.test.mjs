@@ -660,7 +660,10 @@ describe('Batch 10.7B.1 — 50 MiB Chunked Resumable Uploads & Streaming Downloa
       const draftDone = await svc.completeSession({ callerUid: 'fac_a', sessionId: draftInit.sessionId });
       assert.equal(draftDone.completedResource.id, draftDone.completedResource.driveFileId);
       assert.equal(draftDone.completedResource.name, 'draft.pdf');
-      assert.equal(draftDone.completedResource.parent, 'sub_folder_cs201');
+      const subMapSnap = await db.collection('faculty_subject_folders').doc('fac_a_sub_dsa').get();
+      const managedSmFolderId = subMapSnap.data()?.studyMaterialsFolderId;
+      assert.ok(managedSmFolderId && managedSmFolderId !== 'sub_folder_cs201', 'Must provision managed Study Materials subfolder');
+      assert.equal(draftDone.completedResource.parent, managedSmFolderId);
       assert.equal(draftDone.completedResource.type, 'application/pdf');
       assert.equal(draftDone.completedResource.size, 1024);
 
@@ -674,7 +677,7 @@ describe('Batch 10.7B.1 — 50 MiB Chunked Resumable Uploads & Streaming Downloa
       assert.equal(smDone.completedResource.teacherEmail, 'fa@i1.edu');
       assert.ok(smDone.completedResource.uploadedAt);
       assert.ok(smDone.completedResource.publishedAt);
-      assert.equal(smDone.completedResource.driveFolderId, 'sub_folder_cs201');
+      assert.equal(smDone.completedResource.driveFolderId, managedSmFolderId);
 
       // Assignment sets hasFile: true AND driveFileName (regression for gggg showing assignment.pdf)
       const asgInit = await svc.initSession({

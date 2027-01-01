@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Icons } from './Icons';
 import { teacherProfile } from './mockData';
 import DashboardHome from './DashboardHome';
@@ -22,6 +22,7 @@ import { auth } from '../../firebase/config';
 import { subscribeTeacherAllocations } from '../../services/attendanceService';
 import { postAnnouncement } from '../../services/announcementService';
 import { buildFullscreenStudyMaterialGroupFromHandoff } from '../../utils/studyMaterialHandoff';
+import { createDriveDirtyTracker } from '../../utils/driveRefreshCoordinator';
 
 export default function TeacherApp({ userProfile, onLogout }) {
   // FD-004: Return faculty directly to Settings when redirected back from Google OAuth
@@ -43,6 +44,13 @@ export default function TeacherApp({ userProfile, onLogout }) {
   const [fullscreenAnnouncementGroup, setFullscreenAnnouncementGroup] = useState(null);
   const [fullscreenAssignmentGroup, setFullscreenAssignmentGroup] = useState(null);
   const [fullscreenStudyMaterialGroup, setFullscreenStudyMaterialGroup] = useState(null);
+  const [driveRefreshVersion, setDriveRefreshVersion] = useState(0);
+  const driveDirtyTrackerRef = useRef(createDriveDirtyTracker());
+
+  const openStudyMaterialGroup = (group) => {
+    driveDirtyTrackerRef.current.beginSession();
+    setFullscreenStudyMaterialGroup(group);
+  };
 
   const setActiveTab = (tabId, handoffData = null) => {
     if (handoffData) {
@@ -50,7 +58,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
       const targetGroup = buildFullscreenStudyMaterialGroupFromHandoff(handoffData, inst);
       if (targetGroup) {
         setStudyMaterialHandoff(handoffData);
-        setFullscreenStudyMaterialGroup(targetGroup);
+        openStudyMaterialGroup(targetGroup);
         return; // Preserve active tab underneath (e.g. Drive) so Back returns directly there
       }
       setStudyMaterialHandoff(handoffData);
@@ -157,7 +165,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
             onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
-            onOpenStudyMaterial={(group) => setFullscreenStudyMaterialGroup(group)}
+            onOpenStudyMaterial={(group) => openStudyMaterialGroup(group)}
           />
         );
       case 'Academic Spaces':
@@ -170,7 +178,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
             onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
-            onOpenStudyMaterial={(group) => setFullscreenStudyMaterialGroup(group)}
+            onOpenStudyMaterial={(group) => openStudyMaterialGroup(group)}
             studyMaterialHandoff={studyMaterialHandoff}
             onClearHandoff={() => setStudyMaterialHandoff(null)}
           />
@@ -222,6 +230,8 @@ export default function TeacherApp({ userProfile, onLogout }) {
             allocations={effectiveAllocations}
             isLoadingAllocations={effectiveLoadingAllocations}
             onNavigate={setActiveTab}
+            refreshVersion={driveRefreshVersion}
+            isActive={activeTab === 'Drive' && !fullscreenStudyMaterialGroup}
           />
         );
       case 'Schedule':
@@ -294,7 +304,11 @@ export default function TeacherApp({ userProfile, onLogout }) {
             group={fullscreenStudyMaterialGroup}
             userProfile={userProfile}
             onConsumeHandoff={() => setStudyMaterialHandoff(null)}
+            onDriveMutated={() => driveDirtyTrackerRef.current.markMutated()}
             onExit={() => {
+              if (driveDirtyTrackerRef.current.consumeDirtyOnExit()) {
+                setDriveRefreshVersion((v) => v + 1);
+              }
               setFullscreenStudyMaterialGroup(null);
               setStudyMaterialHandoff(null);
             }}

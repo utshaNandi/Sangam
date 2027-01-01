@@ -253,7 +253,9 @@ runTest('3.5: Publishing handoff provides Manage publication or Publish as Study
   );
   assert.ok(
     teacherAppContent.includes('buildFullscreenStudyMaterialGroupFromHandoff(handoffData, inst)') &&
-    teacherAppContent.includes('setFullscreenStudyMaterialGroup(targetGroup)') &&
+    (teacherAppContent.includes('setFullscreenStudyMaterialGroup(targetGroup)') ||
+      (teacherAppContent.includes('openStudyMaterialGroup(targetGroup)') &&
+        teacherAppContent.includes('setFullscreenStudyMaterialGroup(group)'))) &&
     teacherAppContent.includes('<StudyMaterialHost') &&
     teacherAppContent.includes('return; // Preserve active tab underneath'),
     'TeacherApp must intercept handoffData, route to root StudyMaterialHost, and return early to preserve active Drive tab'

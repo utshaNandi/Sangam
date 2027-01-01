@@ -1596,7 +1596,7 @@ export class GoogleDriveService {
     const escapedName = String(targetName).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const q = `'${escapedParent}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = '${escapedName}' and trashed = false`;
 
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,trashed)&pageSize=10`;
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,trashed,parents,appProperties)&pageSize=10`;
 
     const res = await driveFetch(
       url,
@@ -1620,7 +1620,10 @@ export class GoogleDriveService {
     return {
       id: match.id,
       name: match.name,
-      exists: true
+      exists: true,
+      ...(match.mimeType ? { mimeType: match.mimeType } : {}),
+      ...(match.parents ? { parents: match.parents } : {}),
+      ...(match.appProperties ? { appProperties: match.appProperties } : {})
     };
   }
 
@@ -3308,7 +3311,17 @@ export class GoogleDriveService {
 
       const folder = await this.getOrCreateCourseworkFolder(teacherUid, encryptionKey);
       let targetFolderId = folder.id;
-      const requestedSubjectId = assignmentData?.subjectId ? String(assignmentData.subjectId).trim() : '';
+      const hasExplicitSubjectId =
+        Object.prototype.hasOwnProperty.call(assignmentData, 'subjectId') &&
+        assignmentData.subjectId !== undefined &&
+        assignmentData.subjectId !== null;
+      const requestedSubjectId = hasExplicitSubjectId ? String(assignmentData.subjectId).trim() : '';
+      if (hasExplicitSubjectId && !requestedSubjectId) {
+        const err = new Error('A valid canonical subjectId is required for subject-based assignment uploads.');
+        err.statusCode = 400;
+        err.code = 'MISSING_SUBJECT';
+        throw err;
+      }
       if (requestedSubjectId) {
         const { subjectService } = await import('./subjectService.js');
         const isAuthorizedSub = await subjectService.verifyTeacherSubjectAuthorization(teacherUid, requestedSubjectId);
@@ -3318,18 +3331,25 @@ export class GoogleDriveService {
           err.code = 'FORBIDDEN_SUBJECT';
           throw err;
         }
-        const subFolderRes = await subjectService.getOrCreateSubjectFolder({
+        const asgFolderRes = await subjectService.getOrCreateAssignmentFolder({
           teacherUid,
           subjectId: requestedSubjectId,
           encryptionKey
         });
-        if (subFolderRes?.status === 'deferred') {
+        if (asgFolderRes?.status === 'deferred') {
           const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings before uploading coursework.');
           err.statusCode = 424;
           err.code = 'DRIVE_NOT_CONNECTED';
           throw err;
         }
-        targetFolderId = subFolderRes?.folderId || subFolderRes?.driveFolderId || subFolderRes?.id || folder.id;
+        const resolvedAsgFolderId = asgFolderRes?.driveFolderId || asgFolderRes?.folderId || asgFolderRes?.id || '';
+        if (!resolvedAsgFolderId) {
+          const err = new Error('Managed Assignment folder could not be provisioned in Google Drive.');
+          err.statusCode = 500;
+          err.code = 'FOLDER_UNAVAILABLE';
+          throw err;
+        }
+        targetFolderId = resolvedAsgFolderId;
       }
       const validAccessToken = await this.getValidAccessToken(teacherUid, encryptionKey);
 
@@ -3380,6 +3400,7 @@ export class GoogleDriveService {
         year,
         section,
         subject: subject || (allocCheck.allocation && allocCheck.allocation.subject) || '',
+        ...(requestedSubjectId ? { subjectId: requestedSubjectId } : {}),
         title,
         description,
         dueDate,

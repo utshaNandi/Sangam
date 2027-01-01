@@ -380,12 +380,19 @@ export async function openOfficialGooglePicker(config, options = {}) {
           .setSelectFolderEnabled(false)
           .setMimeTypes('application/pdf');
 
-        picker = new gp.PickerBuilder()
+        const builder = new gp.PickerBuilder()
           .setAppId(config.appId) // Numeric Cloud project number (required for drive.file)
           .setDeveloperKey(config.apiKey)
           .setOAuthToken(memoryAccessToken)
           .enableFeature(gp.Feature.MULTISELECT_ENABLED)
-          .addView(view)
+          .addView(view);
+
+        // Bind exact page origin when supported (standard Google Picker iframe requirement; never wildcard)
+        if (typeof window !== 'undefined' && window.location?.origin && typeof builder.setOrigin === 'function') {
+          builder.setOrigin(window.location.origin);
+        }
+
+        picker = builder
           .setCallback((data) => {
             if (settled) return;
             const action = data?.[gp.Response.ACTION];
@@ -412,7 +419,12 @@ export async function openOfficialGooglePicker(config, options = {}) {
         }
         picker.setVisible(true);
       } catch (err) {
-        settleReject(createPickerError('PICKER_OPEN_FAILED', err?.message || 'Could not display Google Drive Picker.'));
+        const rawMsg = String(err?.message || '');
+        const isKeyOrOriginIssue = /developer key|api key|origin|invalid/i.test(rawMsg);
+        const safeMsg = isKeyOrOriginIssue
+          ? 'Google Drive Picker could not verify this browser origin. If you are using Brave with Shields enabled or strict privacy blocking, allow Shields/third-party cookies for this site and Google Drive, or upload the PDF directly from your computer.'
+          : (rawMsg || 'Could not display Google Drive Picker.');
+        settleReject(createPickerError('PICKER_OPEN_FAILED', safeMsg));
       }
     });
   } finally {

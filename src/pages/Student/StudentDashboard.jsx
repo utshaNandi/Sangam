@@ -11,6 +11,7 @@ import {
 } from '../../services/attendanceService';
 import { subscribeClassTimetable } from '../../services/timetableService.js';
 import { useTimeGreeting } from '../../utils/greeting';
+import { summarizeStudentAssignments } from '../../utils/studentAssignmentStats.js';
 
 function HeroBox({ onNavigate, studentName, assignmentCount, announcementCount, section }) {
   const greeting = useTimeGreeting();
@@ -199,17 +200,11 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
     };
   }, [userProfile?.uid, section]);
 
-  const studentAssignments = liveAssignments;
-  const pendingAssignmentsCount = studentAssignments.length;
-
-  const pendingAssignments = studentAssignments.map(a => ({
-    id: a.id,
-    title: a.title,
-    subject: a.subject || a.section || section || '',
-    dueDate: a.dueDate,
-    status: a.status || 'Active',
-    progress: 0
-  }));
+  const {
+    pendingCount: pendingAssignmentsCount,
+    upcomingCount: upcomingAssignmentsCount,
+    pendingAssignments
+  } = summarizeStudentAssignments(liveAssignments, { fallbackSection: section });
 
   // 3. Live Schedule for today
   const dayIndex = new Date().getDay(); // 0 = Sun, 1 = Mon...
@@ -300,7 +295,7 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       <HeroBox
         onNavigate={onNavigate}
         studentName={firstName}
-        assignmentCount={pendingAssignmentsCount}
+        assignmentCount={upcomingAssignmentsCount}
         announcementCount={announcementCount}
         section={section}
       />

@@ -362,7 +362,14 @@ export class DriveUploadSessionService {
     const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
 
     let destinationFolderId = rootFolder.id;
-    let subjectId = metadata.subjectId ? String(metadata.subjectId).trim() : null;
+    const hasExplicitSubjectId =
+      Object.prototype.hasOwnProperty.call(metadata, 'subjectId') &&
+      metadata.subjectId !== undefined &&
+      metadata.subjectId !== null;
+    let subjectId = hasExplicitSubjectId ? String(metadata.subjectId).trim() : null;
+    if (purpose === UPLOAD_PURPOSES.ASSIGNMENT && hasExplicitSubjectId && !subjectId) {
+      throw createHttpError(400, 'MISSING_SUBJECT', 'A valid canonical subjectId is required for subject-based assignment uploads.');
+    }
 
     if (purpose === UPLOAD_PURPOSES.STUDY_MATERIAL || purpose === UPLOAD_PURPOSES.DRIVE_DRAFT) {
       if (!subjectId) {
@@ -372,7 +379,7 @@ export class DriveUploadSessionService {
       if (!isAuthorized) {
         throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
       }
-      const folderRes = await subjectService.getOrCreateSubjectFolder({
+      const folderRes = await subjectService.getOrCreateStudyMaterialsFolder({
         teacherUid: callerUid,
         subjectId,
         encryptionKey
@@ -380,16 +387,20 @@ export class DriveUploadSessionService {
       if (folderRes?.status === 'deferred') {
         throw createHttpError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected. Please connect your account in Settings.');
       }
-      destinationFolderId = folderRes?.folderId || folderRes?.driveFolderId || folderRes?.id || rootFolder.id;
+      const resolvedSmFolderId = folderRes?.driveFolderId || folderRes?.folderId || folderRes?.id || '';
+      if (!resolvedSmFolderId) {
+        throw createHttpError(500, 'FOLDER_UNAVAILABLE', 'Managed Study Materials folder could not be provisioned in Google Drive.');
+      }
+      destinationFolderId = resolvedSmFolderId;
     } else if (purpose === UPLOAD_PURPOSES.ASSIGNMENT && subjectId) {
-      // OBS-003: Route newly uploaded assignment question PDFs into the teacher's
-      // authorized subject folder when subjectId is provided. Preserves root fallback
-      // when subjectId is omitted and keeps PRIVATE_SUBMISSION folders separate.
+      // Route newly uploaded assignment question PDFs into the managed `Assignment`
+      // subfolder under the teacher's authorized subject folder. Never fall back silently
+      // to root or subject folder when provisioning fails.
       const isAuthorized = await subjectService.verifyTeacherSubjectAuthorization(callerUid, subjectId);
       if (!isAuthorized) {
         throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
       }
-      const folderRes = await subjectService.getOrCreateSubjectFolder({
+      const folderRes = await subjectService.getOrCreateAssignmentFolder({
         teacherUid: callerUid,
         subjectId,
         encryptionKey
@@ -397,7 +408,11 @@ export class DriveUploadSessionService {
       if (folderRes?.status === 'deferred') {
         throw createHttpError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected. Please connect your account in Settings.');
       }
-      destinationFolderId = folderRes?.folderId || folderRes?.driveFolderId || folderRes?.id || rootFolder.id;
+      const resolvedAsgFolderId = folderRes?.driveFolderId || folderRes?.folderId || folderRes?.id || '';
+      if (!resolvedAsgFolderId) {
+        throw createHttpError(500, 'FOLDER_UNAVAILABLE', 'Managed Assignment folder could not be provisioned in Google Drive.');
+      }
+      destinationFolderId = resolvedAsgFolderId;
     } else if (purpose === UPLOAD_PURPOSES.DRIVE_GENERAL) {
       if (metadata.parentId) {
         const requestedParent = String(metadata.parentId).trim();
@@ -409,7 +424,35 @@ export class DriveUploadSessionService {
         if (destCat === FOLDER_CATEGORIES.PRIVATE_SUBMISSION) {
           throw createHttpError(403, 'INVALID_DESTINATION', 'Forbidden: Cannot upload general files into a private student submission folder.');
         }
-        destinationFolderId = requestedParent;
+        if (destCat === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
+          throw createHttpError(403, 'PROTECTED_ASSIGNMENT_FOLDER', 'Forbidden: Cannot upload study material drafts into the managed Assignment folder.');
+        }
+        const hasNestedRelPath = String(metadata.relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
+        if (destCat === FOLDER_CATEGORIES.SYSTEM_SUBJECT && !hasNestedRelPath) {
+          const subSnap = await this.getDb().collection('faculty_subject_folders')
+            .where('teacherUid', '==', callerUid)
+            .where('driveFolderId', '==', requestedParent)
+            .get();
+          const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : null;
+          if (!resolvedSubId) {
+            throw createHttpError(403, 'UNAUTHORIZED_DESTINATION', 'Could not resolve authorized subject for this destination folder.');
+          }
+          const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
+            teacherUid: callerUid,
+            subjectId: resolvedSubId,
+            encryptionKey
+          });
+          if (smRes?.status === 'deferred') {
+            throw createHttpError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected. Please connect your account in Settings.');
+          }
+          const smFolderId = smRes?.driveFolderId || smRes?.folderId || smRes?.id || '';
+          if (!smFolderId) {
+            throw createHttpError(500, 'FOLDER_UNAVAILABLE', 'Managed Study Materials folder could not be provisioned.');
+          }
+          destinationFolderId = smFolderId;
+        } else {
+          destinationFolderId = requestedParent;
+        }
       }
       const rawRel = String(metadata.relativePath || '').replace(/\\/g, '/').trim();
       if (rawRel) {

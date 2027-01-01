@@ -9,6 +9,8 @@
 export const FOLDER_CATEGORIES = Object.freeze({
   MASTER: 'MASTER',
   SYSTEM_SUBJECT: 'SYSTEM_SUBJECT',
+  SYSTEM_ASSIGNMENT: 'SYSTEM_ASSIGNMENT',
+  SYSTEM_STUDY_MATERIALS: 'SYSTEM_STUDY_MATERIALS',
   USER_CREATED: 'USER_CREATED',
   PRIVATE_SUBMISSION: 'PRIVATE_SUBMISSION',
   LEGACY_UNCLASSIFIED: 'LEGACY_UNCLASSIFIED'
@@ -49,13 +51,29 @@ export async function classifyFolder({ db, teacherUid, rootFolderId, folderId })
   }
 
   try {
-    // 2. System-generated subject folders (protection persists even after status='revoked')
+    // 2. System-generated subject & managed subfolder checks (protection persists even after status='revoked')
     const subSnap = await db.collection('faculty_subject_folders')
       .where('teacherUid', '==', teacherUid)
       .where('driveFolderId', '==', folderId)
       .get();
     if (subSnap && !subSnap.empty) {
       return FOLDER_CATEGORIES.SYSTEM_SUBJECT;
+    }
+
+    const asgSubSnap = await db.collection('faculty_subject_folders')
+      .where('teacherUid', '==', teacherUid)
+      .where('assignmentFolderId', '==', folderId)
+      .get();
+    if (asgSubSnap && !asgSubSnap.empty) {
+      return FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT;
+    }
+
+    const smSubSnap = await db.collection('faculty_subject_folders')
+      .where('teacherUid', '==', teacherUid)
+      .where('studyMaterialsFolderId', '==', folderId)
+      .get();
+    if (smSubSnap && !smSubSnap.empty) {
+      return FOLDER_CATEGORIES.SYSTEM_STUDY_MATERIALS;
     }
 
     // 3-4. Explicit server-only drive_folders registry
@@ -73,6 +91,12 @@ export async function classifyFolder({ db, teacherUid, rootFolderId, folderId })
       }
       if (reg.folderCategory === FOLDER_CATEGORIES.SYSTEM_SUBJECT) {
         return FOLDER_CATEGORIES.SYSTEM_SUBJECT;
+      }
+      if (reg.folderCategory === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
+        return FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT;
+      }
+      if (reg.folderCategory === FOLDER_CATEGORIES.SYSTEM_STUDY_MATERIALS) {
+        return FOLDER_CATEGORIES.SYSTEM_STUDY_MATERIALS;
       }
       if (reg.folderCategory === FOLDER_CATEGORIES.USER_CREATED && reg.ownerTeacherUid === teacherUid) {
         return FOLDER_CATEGORIES.USER_CREATED;
@@ -98,6 +122,12 @@ export function assertFolderMutable(category, actionLabel = 'modify') {
   }
   if (category === FOLDER_CATEGORIES.SYSTEM_SUBJECT) {
     throw createDrivePermError(403, 'PROTECTED_SUBJECT_FOLDER', `Forbidden: Cannot ${actionLabel} an automatically generated subject folder.`);
+  }
+  if (category === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
+    throw createDrivePermError(403, 'PROTECTED_ASSIGNMENT_FOLDER', `Forbidden: Cannot ${actionLabel} the managed Assignment folder.`);
+  }
+  if (category === FOLDER_CATEGORIES.SYSTEM_STUDY_MATERIALS) {
+    throw createDrivePermError(403, 'PROTECTED_STUDY_MATERIALS_FOLDER', `Forbidden: Cannot ${actionLabel} the managed Study Materials folder.`);
   }
   if (category === FOLDER_CATEGORIES.PRIVATE_SUBMISSION) {
     throw createDrivePermError(403, 'PROTECTED_PRIVATE_SUBMISSION', `Forbidden: Cannot ${actionLabel} a private student submission folder.`);

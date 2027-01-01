@@ -224,6 +224,7 @@ export default function StudyMaterialRef({
   subjectId = null,
   handoff = null,
   onConsumeHandoff = null,
+  onDriveMutated = null,
   onExit
 }) {
   const [catalog, setCatalog] = useState(null);
@@ -549,6 +550,7 @@ export default function StudyMaterialRef({
       if (!material) {
         throw new Error('Publication unconfirmed. Refresh before retrying.');
       }
+      onDriveMutated?.();
       return material;
     },
     after: async (file, material, current) => {
@@ -689,8 +691,10 @@ export default function StudyMaterialRef({
       if (outcome.completedBeforeCancel) {
         toast('Upload already completed.');
       } else if (failed.length) {
+        if (added.length) onDriveMutated?.();
         toast(`Added ${added.length} files. Could not upload ${failed.length}: ${failed[0].error}`);
       } else if (added.length) {
+        onDriveMutated?.();
         toast(`Added to ${targetName}`);
       }
     } else if (outcome?.info?.isCancelled) {
@@ -718,6 +722,7 @@ export default function StudyMaterialRef({
     await refresh();
     if (outcome?.ok) {
       lastDriveUploadRef.current = null;
+      if (outcome.result?.added?.length) onDriveMutated?.();
       toast(`Added to ${last.targetName}`);
     } else if (outcome?.info?.isCancelled) {
       toast('Upload cancelled.');
@@ -729,6 +734,7 @@ export default function StudyMaterialRef({
   const handleUploadSingleForModal = async (file) => {
     const { added, failed } = await repo.uploadFiles([file], here || null, false);
     if (failed.length) throw (failed[0].rawError || new Error(failed[0].error || 'Upload failed.'));
+    if (added.length) onDriveMutated?.();
     await refresh();
     return added[0] || null;
   };
@@ -1203,6 +1209,7 @@ export default function StudyMaterialRef({
           existingNames={currentFolders.map((f) => f.name)}
           onCreate={async (name) => {
             await repo.createFolder(name, here || null);
+            onDriveMutated?.();
             await refresh();
             toast('Folder created');
           }}
@@ -1236,6 +1243,7 @@ export default function StudyMaterialRef({
           initialFile={modal.initialFile}
           onUploadSingle={handleUploadSingleForModal}
           onPublished={async (sectionName) => {
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);
@@ -1253,6 +1261,7 @@ export default function StudyMaterialRef({
           onUploadSingle={handleUploadSingleForModal}
           onSave={async (payload) => {
             await repo.update(payload);
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);
@@ -1260,6 +1269,7 @@ export default function StudyMaterialRef({
           }}
           onRemove={async (materialId) => {
             await repo.remove(materialId);
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);

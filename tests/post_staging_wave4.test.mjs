@@ -83,7 +83,7 @@ class MemoryFirestore {
 // ---------------------------------------------------------------------------
 // Task 2: OBS-003 — Assignment Question PDF Routing to Subject Folder
 // ---------------------------------------------------------------------------
-test('W4-1: New assignment question PDFs route to authorized subject folder when subjectId is provided, with root fallback when omitted', async () => {
+test('W4-1: New assignment question PDFs route to managed Assignment subfolder when subjectId is provided, with legacy root fallback when omitted', async () => {
   const db = new MemoryFirestore({
     users: {
       t1: { uid: 't1', name: 'Prof T1', email: 't1@uem.edu', role: 'faculty', status: 'active', authorized: true, institution: 'UEMK', department: 'Computer Science' }
@@ -104,9 +104,14 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
 
   const uploadedFolders = [];
   const origVerify = subjectService.verifyTeacherSubjectAuthorization;
-  const origGetFolder = subjectService.getOrCreateSubjectFolder;
+  const origGetAsgFolder = subjectService.getOrCreateAssignmentFolder;
   subjectService.verifyTeacherSubjectAuthorization = async (_uid, sid) => sid === 'sub_cs302';
-  subjectService.getOrCreateSubjectFolder = async () => ({ status: 'ready', driveFolderId: 'fld_sub_cs302', folderId: 'fld_sub_cs302' });
+  subjectService.getOrCreateAssignmentFolder = async () => ({
+    status: 'active',
+    driveFolderId: 'fld_asg_cs302',
+    driveFolderName: 'Assignment',
+    subjectFolderId: 'fld_sub_cs302'
+  });
 
   const driveService = {
     getIntegration: async () => (await db.collection('faculty_storage_integrations').doc('t1').get()).data(),
@@ -136,7 +141,7 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
   };
 
   try {
-    // Chunked assignment WITH subjectId -> subject folder
+    // Chunked assignment WITH subjectId -> managed Assignment subfolder
     await uploadSvc.initSession({
       callerUid: 't1',
       callerEmail: 't1@uem.edu',
@@ -146,7 +151,7 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
       fileSize: 100,
       metadata: { title: 'Q1', department: 'Computer Science', year: '3rd Year', section: 'Section A', dueDate: '2027-06-15', subjectId: 'sub_cs302' }
     });
-    assert.equal(uploadedFolders[0], 'fld_sub_cs302', 'Chunked assignment with subjectId must land in subject folder');
+    assert.equal(uploadedFolders[0], 'fld_asg_cs302', 'Chunked assignment with subjectId must land in managed Assignment subfolder');
 
     // Legacy chunked assignment WITHOUT subjectId -> root fallback preserved
     await uploadSvc.initSession({
@@ -160,7 +165,7 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
     });
     assert.equal(uploadedFolders[1], 'root_t1', 'Assignment without subjectId must preserve root folder fallback');
 
-    // Normal multipart assignment WITH subjectId -> subject folder
+    // Normal multipart assignment WITH subjectId -> managed Assignment subfolder
     await gds.uploadAssignmentPdf({
       teacherUid: 't1',
       teacherEmail: 't1@uem.edu',
@@ -177,7 +182,7 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
         subjectId: 'sub_cs302'
       }
     });
-    assert.equal(uploadedFolders[2], 'fld_sub_cs302', 'Multipart assignment with subjectId must land in subject folder');
+    assert.equal(uploadedFolders[2], 'fld_asg_cs302', 'Multipart assignment with subjectId must land in managed Assignment subfolder');
 
     // Unauthorized subjectId rejected cleanly
     await assert.rejects(
@@ -194,7 +199,7 @@ test('W4-1: New assignment question PDFs route to authorized subject folder when
     );
   } finally {
     subjectService.verifyTeacherSubjectAuthorization = origVerify;
-    subjectService.getOrCreateSubjectFolder = origGetFolder;
+    subjectService.getOrCreateAssignmentFolder = origGetAsgFolder;
   }
 });
 

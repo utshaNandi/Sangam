@@ -440,9 +440,54 @@ export class DriveImportService {
     if (destCategory === FOLDER_CATEGORIES.PRIVATE_SUBMISSION) {
       throw makeError(403, 'PRIVATE_DESTINATION_FORBIDDEN', 'Files cannot be imported directly into private submission folders.');
     }
+    if (destCategory === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
+      throw makeError(403, 'PROTECTED_ASSIGNMENT_FOLDER', 'Imported study material drafts cannot be placed inside the managed Assignment folder.');
+    }
+    // Imports initiated at a subject folder root route automatically into its managed `Study Materials` subfolder.
+    // Explicit custom folders (USER_CREATED), explicit Study Materials folders, and root remain preserved.
+    let effectiveDestId = destinationFolderId;
+    if (destCategory === FOLDER_CATEGORIES.SYSTEM_SUBJECT) {
+      const subSnap = await db.collection('faculty_subject_folders')
+        .where('teacherUid', '==', callerUid)
+        .where('driveFolderId', '==', destinationFolderId)
+        .get();
+      let subjectId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : null;
+      let ownedLegacySubjectDoc = false;
+      if (!subjectId) {
+        const regDoc = await db.collection('drive_folders').doc(destinationFolderId).get();
+        if (regDoc?.exists) {
+          const rData = regDoc.data() || {};
+          if (rData.subjectId) {
+            subjectId = String(rData.subjectId).trim();
+          } else if (
+            (rData.ownerTeacherUid === callerUid || (!rData.ownerTeacherUid && rData.teacherUid === callerUid)) &&
+            rData.folderCategory === FOLDER_CATEGORIES.SYSTEM_SUBJECT
+          ) {
+            ownedLegacySubjectDoc = true;
+          }
+        }
+      }
+      if (subjectId) {
+        const { subjectService } = await import('./subjectService.js');
+        const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
+          teacherUid: callerUid,
+          subjectId
+        });
+        if (smRes?.status === 'deferred') {
+          throw makeError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected.');
+        }
+        const smFolderId = smRes?.driveFolderId || smRes?.folderId || smRes?.id || '';
+        if (!smFolderId) {
+          throw makeError(500, 'FOLDER_UNAVAILABLE', 'Managed Study Materials folder could not be provisioned.');
+        }
+        effectiveDestId = smFolderId;
+      } else if (!ownedLegacySubjectDoc) {
+        throw makeError(403, 'UNAUTHORIZED_DESTINATION', 'Could not resolve authorized subject for this destination folder.');
+      }
+    }
     // Defense-in-depth fallback for legacy drive_folders docs keyed by teacherUid instead of ownerTeacherUid
     try {
-      const folderDoc = await db.collection('drive_folders').doc(destinationFolderId).get();
+      const folderDoc = await db.collection('drive_folders').doc(effectiveDestId).get();
       if (folderDoc?.exists) {
         const fData = folderDoc.data() || {};
         if (!fData.ownerTeacherUid && fData.teacherUid && fData.teacherUid !== callerUid) {
@@ -453,16 +498,16 @@ export class DriveImportService {
       if (err?.statusCode) throw err;
       throw makeError(503, 'CLASSIFICATION_UNAVAILABLE', 'Unable to verify destination folder ownership safely.');
     }
-    const inSubtree = await driveService.isEntryInFolderSubtree(destinationFolderId, rootFolderId, accessToken);
+    const inSubtree = await driveService.isEntryInFolderSubtree(effectiveDestId, rootFolderId, accessToken);
     if (!inSubtree) {
       throw makeError(403, 'UNAUTHORIZED_DESTINATION', 'Destination folder must be inside your authorized Sangam coursework folder.');
     }
-    const destMeta = await driveService.getFileMetadata(destinationFolderId, accessToken);
+    const destMeta = await driveService.getFileMetadata(effectiveDestId, accessToken);
     if (!destMeta || destMeta.trashed) {
       throw makeError(404, 'DESTINATION_NOT_FOUND', 'Destination folder does not exist or has been trashed.');
     }
     if (typeof driveService.checkFolderSharingExposure === 'function') {
-      const exposure = await driveService.checkFolderSharingExposure(destinationFolderId, accessToken);
+      const exposure = await driveService.checkFolderSharingExposure(effectiveDestId, accessToken);
       if (exposure?.exposed || exposure?.privacyState === 'EXPOSED') {
         throw makeError(403, 'DESTINATION_SHARING_EXPOSED', 'Destination folder has shared exposure permissions; cannot guarantee imported file privacy.');
       }
@@ -470,7 +515,7 @@ export class DriveImportService {
         throw makeError(503, 'DESTINATION_PRIVACY_UNVERIFIED', 'Destination folder privacy could not be verified safely.');
       }
     }
-    return { id: destinationFolderId, name: destMeta.name || 'Folder', isRoot: false };
+    return { id: effectiveDestId, name: destMeta.name || 'Folder', isRoot: false };
   }
 
   async _validateSource({ callerUid, sourceFileId, rootFolderId, accessToken, driveService, checkSignature = true }) {

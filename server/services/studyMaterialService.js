@@ -698,16 +698,33 @@ export class StudyMaterialService {
       throw err;
     }
 
-    const folder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
+    const smFolderRes = await subjectService.getOrCreateStudyMaterialsFolder({
+      teacherUid: callerUid,
+      subjectId,
+      encryptionKey
+    });
+    if (smFolderRes?.status === 'deferred') {
+      const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings before uploading study materials.');
+      err.statusCode = 424;
+      err.code = 'DRIVE_NOT_CONNECTED';
+      throw err;
+    }
+    const targetSmFolderId = smFolderRes?.driveFolderId || smFolderRes?.folderId || smFolderRes?.id || '';
+    if (!targetSmFolderId) {
+      const err = new Error('Managed Study Materials folder could not be provisioned in Google Drive.');
+      err.statusCode = 500;
+      err.code = 'FOLDER_UNAVAILABLE';
+      throw err;
+    }
     const validAccessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
 
-    // 7. Perform Private Upload to Teacher's Google Drive
+    // 7. Perform Private Upload to Teacher's Google Drive managed Study Materials folder
     const cleanExt = (originalFileName || '').split('.').pop() || 'pdf';
     const sanitizedTitle = title.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 35);
     const safeUploadName = `StudyMaterial_${sanitizedTitle}_${Date.now()}.${cleanExt}`;
 
     const uploadResult = await driveService.uploadFileToFolder(
-      folder.id,
+      targetSmFolderId,
       safeUploadName,
       mimeType,
       fileBuffer,
@@ -1997,8 +2014,25 @@ export class StudyMaterialService {
     // Fetch private submission IDs BEFORE enumerating (fail closed on privacy error)
     const privateSubmissionIds = await this.getPrivateSubmissionDriveFileIds(callerUid);
 
-    // List active, non-trashed files in the subject folder (paginated; errors propagate explicitly)
-    const rawDriveFiles = await driveService.listFilesInFolder(driveFolderId, accessToken);
+    // List active, non-trashed files from the managed Study Materials subfolder (if provisioned)
+    // AND preserve visibility of legacy files stored directly inside the subject folder.
+    const rawSubjectFiles = await driveService.listFilesInFolder(driveFolderId, accessToken);
+    let rawManagedFiles = [];
+    const subMappingSnap = await this.getDb().collection('faculty_subject_folders').doc(`${callerUid}_${cleanSubjectId}`).get();
+    const smFolderId = subMappingSnap?.exists ? (subMappingSnap.data()?.studyMaterialsFolderId || null) : null;
+    if (smFolderId && smFolderId !== driveFolderId) {
+      try {
+        rawManagedFiles = await driveService.listFilesInFolder(smFolderId, accessToken);
+      } catch {
+        rawManagedFiles = [];
+      }
+    }
+    const seenDriveIds = new Set();
+    const rawDriveFiles = [...rawManagedFiles, ...rawSubjectFiles].filter((f) => {
+      if (!f || !f.id || seenDriveIds.has(f.id)) return false;
+      seenDriveIds.add(f.id);
+      return true;
+    });
     const driveFiles = rawDriveFiles.filter(
       (f) => f && f.id && !privateSubmissionIds.has(f.id) && f.mimeType !== 'application/vnd.google-apps.shortcut'
     );
@@ -2135,8 +2169,8 @@ export class StudyMaterialService {
       throw err;
     }
 
-    // Resolve teacher's subject folder
-    const folderRes = await subjectService.getOrCreateSubjectFolder({
+    // Resolve teacher's managed Study Materials subfolder (no silent root or subject-folder fallback)
+    const folderRes = await subjectService.getOrCreateStudyMaterialsFolder({
       teacherUid: callerUid,
       subjectId: cleanSubjectId,
       encryptionKey
@@ -2149,9 +2183,9 @@ export class StudyMaterialService {
       throw err;
     }
 
-    const driveFolderId = folderRes.driveFolderId;
+    const driveFolderId = folderRes.driveFolderId || folderRes.folderId || folderRes.id || '';
     if (!driveFolderId) {
-      const err = new Error('Subject Drive folder is not available.');
+      const err = new Error('Managed Study Materials folder is not available.');
       err.statusCode = 500;
       err.code = 'FOLDER_UNAVAILABLE';
       throw err;
@@ -2302,9 +2336,17 @@ export class StudyMaterialService {
       throw err;
     }
 
-    // Check ownership/containment: parents must include expectedFolderId
+    // Check ownership/containment: allow EITHER legacy files directly inside expectedFolderId
+    // OR new files inside the managed Study Materials subfolder (without moving/duplicating).
     const parents = fileMeta.parents || [];
     let isAuthorizedFile = parents.includes(expectedFolderId);
+    if (!isAuthorizedFile) {
+      const subMapSnap = await db.collection('faculty_subject_folders').doc(`${callerUid}_${cleanSubjectId}`).get();
+      const managedSmFolderId = subMapSnap?.exists ? (subMapSnap.data()?.studyMaterialsFolderId || null) : null;
+      if (managedSmFolderId && parents.includes(managedSmFolderId)) {
+        isAuthorizedFile = true;
+      }
+    }
     if (!isAuthorizedFile && allowCourseworkSubtree) {
       const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
       isAuthorizedFile = await driveService.isEntryInFolderSubtree(cleanDriveFileId, rootFolder.id, accessToken);
@@ -2623,16 +2665,30 @@ export class StudyMaterialService {
     ]);
 
     const subjectMetaByFolderId = new Map();
+    const managedCategoryByFolderId = new Map();
     for (const d of (subFoldersSnap.docs || [])) {
       const s = d.data() || {};
+      const metaObj = {
+        subjectId: s.subjectId || null,
+        subjectCode: s.subjectCode || '',
+        subjectName: s.subjectName || '',
+        department: s.department || '',
+        year: s.year || '',
+        status: s.status || 'active'
+      };
       if (s.driveFolderId) {
-        subjectMetaByFolderId.set(s.driveFolderId, {
-          subjectId: s.subjectId || null,
-          subjectCode: s.subjectCode || '',
-          subjectName: s.subjectName || '',
-          department: s.department || '',
-          year: s.year || '',
-          status: s.status || 'active'
+        subjectMetaByFolderId.set(s.driveFolderId, metaObj);
+      }
+      if (s.assignmentFolderId) {
+        managedCategoryByFolderId.set(s.assignmentFolderId, {
+          category: FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT,
+          subjectMeta: metaObj
+        });
+      }
+      if (s.studyMaterialsFolderId) {
+        managedCategoryByFolderId.set(s.studyMaterialsFolderId, {
+          category: FOLDER_CATEGORIES.SYSTEM_STUDY_MATERIALS,
+          subjectMeta: metaObj
         });
       }
     }
@@ -2656,14 +2712,18 @@ export class StudyMaterialService {
       .filter((f) => f && f.id && !hiddenFolderIds.has(f.id))
       .map((f, idx) => {
         const subMeta = subjectMetaByFolderId.get(f.id) || null;
+        const managedMeta = managedCategoryByFolderId.get(f.id) || null;
         let folderCategory = FOLDER_CATEGORIES.LEGACY_UNCLASSIFIED;
         if (f.id === rootFolder.id) {
           folderCategory = FOLDER_CATEGORIES.MASTER;
         } else if (subMeta) {
           folderCategory = FOLDER_CATEGORIES.SYSTEM_SUBJECT;
+        } else if (managedMeta) {
+          folderCategory = managedMeta.category;
         } else if (folderCategoryById.has(f.id)) {
           folderCategory = folderCategoryById.get(f.id);
         }
+        const effectiveSubMeta = subMeta || managedMeta?.subjectMeta || null;
         return {
           id: f.id,
           parent: f.parent || null,
@@ -2672,11 +2732,11 @@ export class StudyMaterialService {
           color: idx % 5,
           folderCategory,
           isProtected: folderCategory !== FOLDER_CATEGORIES.USER_CREATED,
-          subjectId: subMeta?.subjectId || null,
-          subjectCode: subMeta?.subjectCode || '',
-          subjectName: subMeta?.subjectName || '',
-          department: subMeta?.department || '',
-          year: subMeta?.year || ''
+          subjectId: effectiveSubMeta?.subjectId || null,
+          subjectCode: effectiveSubMeta?.subjectCode || '',
+          subjectName: effectiveSubMeta?.subjectName || '',
+          department: effectiveSubMeta?.department || '',
+          year: effectiveSubMeta?.year || ''
         };
       })
       .sort((a, b) => a.created - b.created || a.name.localeCompare(b.name));
@@ -3202,8 +3262,49 @@ export class StudyMaterialService {
         err.code = 'INVALID_DESTINATION';
         throw err;
       }
-      targetFolderId = requestedParent;
-      publicParentId = requestedParent;
+      if (targetCat === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
+        const err = new Error('Forbidden: Cannot upload study material drafts into the managed Assignment folder.');
+        err.statusCode = 403;
+        err.code = 'PROTECTED_ASSIGNMENT_FOLDER';
+        throw err;
+      }
+      const hasNestedRelPath = String(relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
+      if (targetCat === FOLDER_CATEGORIES.SYSTEM_SUBJECT && !hasNestedRelPath) {
+        const subSnap = await this.getDb().collection('faculty_subject_folders')
+          .where('teacherUid', '==', callerUid)
+          .where('driveFolderId', '==', requestedParent)
+          .get();
+        const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : null;
+        if (!resolvedSubId) {
+          const err = new Error('Could not resolve authorized subject for this destination folder.');
+          err.statusCode = 403;
+          err.code = 'UNAUTHORIZED_FOLDER_ACCESS';
+          throw err;
+        }
+        const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
+          teacherUid: callerUid,
+          subjectId: resolvedSubId,
+          encryptionKey
+        });
+        if (smRes?.status === 'deferred') {
+          const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings.');
+          err.statusCode = 424;
+          err.code = 'DRIVE_NOT_CONNECTED';
+          throw err;
+        }
+        const smFolderId = smRes?.driveFolderId || smRes?.folderId || smRes?.id || '';
+        if (!smFolderId) {
+          const err = new Error('Managed Study Materials folder could not be provisioned in Google Drive.');
+          err.statusCode = 500;
+          err.code = 'FOLDER_UNAVAILABLE';
+          throw err;
+        }
+        targetFolderId = smFolderId;
+        publicParentId = smFolderId;
+      } else {
+        targetFolderId = requestedParent;
+        publicParentId = requestedParent;
+      }
     }
 
     const rawRel = String(relativePath || '').replace(/\\/g, '/').trim();

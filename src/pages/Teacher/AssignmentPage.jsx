@@ -676,6 +676,8 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
 
   const effectiveSelectedSubject =
     selectedSubject || (assignedSubjectOptions.length === 1 ? assignedSubjectOptions[0].value : '');
+  const effectiveSelectedSubjectId =
+    assignedSubjectOptions.find((opt) => opt.value === effectiveSelectedSubject)?.subjectId || '';
   const effectiveTargetSection = isYearWideView
     ? selectedTargetSection || availableSectionOptions[0]?.value || ''
     : cleanSectionFromScope;
@@ -1109,6 +1111,11 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
       setUploadErrorCode('VALIDATION_FAILED');
       return;
     }
+    if (effectiveSelectedSubject && !effectiveSelectedSubjectId) {
+      setUploadError('Selected subject is missing a canonical subject ID. Please reselect an assigned subject.');
+      setUploadErrorCode('MISSING_SUBJECT');
+      return;
+    }
     if (!targetSection) {
       setUploadError('Please choose a target section for this assignment.');
       setUploadErrorCode('VALIDATION_FAILED');
@@ -1148,6 +1155,7 @@ export function AssignmentPage({ onBack, group, userProfile, allocations = [] })
           dueDate: composeDueDate,
           description: composeDescription.trim(),
           subject: effectiveSelectedSubject,
+          subjectId: effectiveSelectedSubjectId,
           checkSimilarity: composeCheckSimilarity,
           idempotencyKey: currentKey,
           signal,

@@ -178,6 +178,7 @@ export async function uploadAssignmentPdf({
   dueDate,
   description = '',
   subject = '',
+  subjectId = '',
   checkSimilarity = false,
   idempotencyKey = '',
   onProgress = null,
@@ -257,6 +258,7 @@ export async function uploadAssignmentPdf({
         dueDate: dueDate.trim(),
         ...(description ? { description: description.trim() } : {}),
         ...(subject && typeof subject === 'string' && subject.trim() ? { subject: subject.trim() } : {}),
+        ...(subjectId && typeof subjectId === 'string' && subjectId.trim() ? { subjectId: subjectId.trim() } : {}),
         ...(checkSimilarity ? { checkSimilarity: true } : {})
       },
       idempotencyKey,
@@ -298,6 +300,9 @@ export async function uploadAssignmentPdf({
   }
   if (subject && typeof subject === 'string' && subject.trim()) {
     formData.append('subject', subject.trim());
+  }
+  if (subjectId && typeof subjectId === 'string' && subjectId.trim()) {
+    formData.append('subjectId', subjectId.trim());
   }
   if (checkSimilarity) {
     formData.append('checkSimilarity', 'true');

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchMyAssignedSubjects } from '../../services/subjectService';
 import {
   browseDriveTree,
@@ -33,11 +33,14 @@ import {
   getFilePublicationsList,
   buildStudyMaterialHandoffPayload
 } from '../../utils/studyMaterialHandoff';
+import { createDriveAutoSyncScheduler, createLatestRequestGuard } from '../../utils/driveRefreshCoordinator';
 
 export default function FacultyDriveView({
   userProfile,
   allocations = [],
-  onNavigate
+  onNavigate,
+  refreshVersion = 0,
+  isActive = true
 }) {
   const [assignedSubjects, setAssignedSubjects] = useState([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState('');
@@ -58,6 +61,21 @@ export default function FacultyDriveView({
   // Upload progress / cancel / retry state
   const uploadTracker = useUploadTracker();
   const lastUploadRef = useRef(null);
+  const driveRequestGuardRef = useRef(createLatestRequestGuard());
+  const autoSyncRef = useRef(null);
+  const isActiveRef = useRef(isActive);
+  const prevIsActiveRef = useRef(isActive);
+  const isConnectedRef = useRef(false);
+  const activeUidRef = useRef(userProfile?.uid || null);
+  const currentUid = userProfile?.uid || null;
+
+  useEffect(() => {
+    isActiveRef.current = isActive;
+  }, [isActive]);
+
+  useEffect(() => {
+    isConnectedRef.current = Boolean(driveStatus?.connected !== false);
+  }, [driveStatus?.connected]);
 
   // Handoff modal state
   const [selectedFileForHandoff, setSelectedFileForHandoff] = useState(null);
@@ -391,14 +409,28 @@ export default function FacultyDriveView({
   }, [userProfile?.uid]);
 
   // 2. Load unified shared Google Drive coursework tree (same IDs as Study Material -> My Drive)
-  const loadDriveTree = async () => {
-    setIsLoadingFiles(true);
-    setViewError(null);
+  const loadDriveTree = useCallback(async ({ silent = false } = {}) => {
+    const requestUid = currentUid;
+    if (!requestUid) {
+      setDriveTree({ rootFolderId: null, folders: [], files: [] });
+      setCurrentFolderId(null);
+      return;
+    }
+    const requestId = driveRequestGuardRef.current.nextId();
+    const isLatestDriveRequest = () =>
+      driveRequestGuardRef.current.isLatest(requestId) &&
+      activeUidRef.current === requestUid;
+    if (!silent) {
+      setIsLoadingFiles(true);
+      setViewError(null);
+    }
     try {
       const data = await browseDriveTree();
+      if (!isLatestDriveRequest()) return;
       if (data?.connected === false) {
         setDriveStatus((prev) => ({ ...(prev || {}), connected: false }));
         setDriveTree({ rootFolderId: null, folders: [], files: [] });
+        setCurrentFolderId(null);
         setViewError('Google Drive is not connected. Please connect your Google account in Settings to access your coursework folders.');
       } else {
         const nextFolders = Array.isArray(data?.folders) ? data.folders : [];
@@ -409,30 +441,115 @@ export default function FacultyDriveView({
           if (prevId && nextFolders.some((f) => f.id === prevId)) return prevId;
           return null;
         });
+        if (silent) {
+          setViewError(null);
+        }
+        autoSyncRef.current?.markManualSyncCompleted();
       }
     } catch (err) {
+      if (!isLatestDriveRequest()) return;
       console.warn('[FacultyDriveView] Error loading Drive tree:', err.message);
       if (err.statusCode === 424 || err.code === 'DRIVE_NOT_CONNECTED') {
         setDriveStatus((prev) => ({ ...(prev || {}), connected: false }));
+        setDriveTree({ rootFolderId: null, folders: [], files: [] });
+        setCurrentFolderId(null);
         setViewError('Google Drive is not connected. Please connect your Google account in Settings to access your coursework folders.');
-      } else {
+      } else if (!silent) {
         setViewError(err.message || 'Failed to load files from Google Drive.');
+        setDriveTree({ rootFolderId: null, folders: [], files: [] });
       }
-      setDriveTree({ rootFolderId: null, folders: [], files: [] });
+      // On silent background refresh errors, preserve existing displayed Drive data
     } finally {
-      setIsLoadingFiles(false);
+      if (!silent && isLatestDriveRequest()) {
+        setIsLoadingFiles(false);
+      }
     }
-  };
+  }, [currentUid]);
 
+  // Account isolation + initial & mutation-aware refresh (routed through scheduler to prevent dup requests)
   useEffect(() => {
+    const uid = currentUid;
+    if (activeUidRef.current !== uid) {
+      activeUidRef.current = uid;
+      driveRequestGuardRef.current.reset();
+      autoSyncRef.current?.dispose();
+      setDriveTree({ rootFolderId: null, folders: [], files: [] });
+      setCurrentFolderId(null);
+      setViewError(null);
+    }
     let cancelled = false;
     Promise.resolve().then(() => {
-      if (!cancelled) loadDriveTree();
+      if (cancelled || !uid) return;
+      if (autoSyncRef.current) {
+        void autoSyncRef.current.requestSync({
+          reason: refreshVersion > 0 ? 'mutation_return' : 'initial',
+          immediate: true,
+          silent: false
+        });
+      } else {
+        void loadDriveTree({ silent: false });
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [userProfile?.uid]);
+  }, [currentUid, refreshVersion, loadDriveTree]);
+
+  // Event-driven external Drive sync (visibilitychange, focus, online recovery)
+  // Bounded cooldown + debounce + trailing refresh; zero polling; full cleanup on unmount/logout.
+  useEffect(() => {
+    if (!currentUid || typeof window === 'undefined' || typeof document === 'undefined') {
+      return undefined;
+    }
+    const scheduler = createDriveAutoSyncScheduler({
+      debounceMs: 300,
+      cooldownMs: 15000,
+      canSync: () =>
+        Boolean(activeUidRef.current) &&
+        isActiveRef.current &&
+        isConnectedRef.current &&
+        document.visibilityState === 'visible',
+      runRefresh: async ({ silent }) => {
+        await loadDriveTree({ silent });
+      }
+    });
+    autoSyncRef.current = scheduler;
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        scheduler.requestSync({ reason: 'visibility' });
+      }
+    };
+    const onWindowFocus = () => {
+      scheduler.requestSync({ reason: 'focus' });
+    };
+    const onOnline = () => {
+      scheduler.requestSync({ reason: 'online' });
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('online', onOnline);
+      scheduler.dispose();
+      if (autoSyncRef.current === scheduler) {
+        autoSyncRef.current = null;
+      }
+    };
+  }, [currentUid, loadDriveTree]);
+
+  // Trigger cooldown-gated silent sync only on inactive -> active tab transitions
+  useEffect(() => {
+    const wasActive = prevIsActiveRef.current;
+    prevIsActiveRef.current = isActive;
+    if (!wasActive && isActive && isConnectedRef.current) {
+      autoSyncRef.current?.requestSync({ reason: 'tab_return' });
+    }
+  }, [isActive]);
 
   const resolveSubjectFolderId = (sub) => {
     if (!sub) return null;
@@ -837,6 +954,7 @@ export default function FacultyDriveView({
           setCurrentFolderId(fid || null);
           const ancSub = resolveAncestorSubject(fid);
           setSelectedSubjectId(ancSub ? ancSub.id : '');
+          autoSyncRef.current?.requestSync({ reason: 'navigate' });
         }}
         isLoading={isLoadingFiles}
         isUploading={isUploading}
@@ -844,7 +962,13 @@ export default function FacultyDriveView({
         uploadTrackerState={uploadTracker.state}
         onCancelUpload={uploadTracker.cancel}
         onRetryUpload={handleRetryUpload}
-        onRefresh={loadDriveTree}
+        onRefresh={() => {
+          if (autoSyncRef.current) {
+            void autoSyncRef.current.requestSync({ reason: 'manual', immediate: true, silent: false });
+          } else {
+            void loadDriveTree({ silent: false });
+          }
+        }}
         onImportFromDrive={handleOpenImportFromDrive}
         onCreateFolder={handleCreateFolder}
         onUploadPdf={handleUploadPdf}

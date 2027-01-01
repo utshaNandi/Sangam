@@ -633,7 +633,7 @@ export async function handleUploadAssignment(req, res) {
         dueDate,
         description,
         subject,
-        subjectId: subjectId ? String(subjectId).trim() : '',
+        ...(subjectId !== undefined && subjectId !== null ? { subjectId: String(subjectId).trim() } : {}),
         checkSimilarity: checkSimilarity === true || checkSimilarity === 'true'
       },
       idempotencyKey
