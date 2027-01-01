@@ -16,6 +16,7 @@ import {
   cleanupTempFiles,
   sanitizeHeaderFilename
 } from '../utils/fileValidation.js';
+import { getSafeErrorMessage } from '../utils/safeErrorResponse.js';
 
 export const studyMaterialRouter = express.Router();
 const router = studyMaterialRouter;
@@ -143,7 +144,7 @@ export async function handleUploadStudyMaterial(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     // Guaranteed cleanup of temporary upload file
@@ -202,7 +203,7 @@ router.get('/drive/files', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'DRIVE_LIST_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -255,7 +256,7 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     cleanupTempFiles(file);
@@ -280,7 +281,7 @@ router.get('/drive/browse', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_BROWSE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -308,7 +309,7 @@ router.post('/drive/folders', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FOLDER_CREATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -329,7 +330,7 @@ router.patch('/drive/folders/:folderId/rename', verifyFirebaseToken, async (req,
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FOLDER_RENAME_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -350,7 +351,7 @@ router.patch('/drive/folders/:folderId/move', verifyFirebaseToken, async (req, r
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FOLDER_MOVE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -370,7 +371,7 @@ router.delete('/drive/folders/:folderId', verifyFirebaseToken, async (req, res) 
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FOLDER_TRASH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -391,7 +392,7 @@ router.patch('/drive/files/:fileId/rename', verifyFirebaseToken, async (req, res
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FILE_RENAME_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -412,7 +413,7 @@ router.patch('/drive/files/:fileId/move', verifyFirebaseToken, async (req, res) 
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FILE_MOVE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -432,7 +433,7 @@ router.delete('/drive/files/:fileId', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FILE_TRASH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -471,7 +472,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FILE_UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     cleanupTempFiles(file);
@@ -583,7 +584,7 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'PUBLISH_FROM_DRIVE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -625,7 +626,7 @@ router.get('/', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIALS_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -665,7 +666,7 @@ router.get('/history', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'HISTORY_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -705,7 +706,7 @@ router.get('/student-history', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'STUDENT_HISTORY_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -738,7 +739,7 @@ router.get('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIAL_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -847,7 +848,7 @@ const handlePublishToggle = async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'PUBLISH_UPDATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 };
@@ -888,7 +889,7 @@ router.post('/:materialId/unpublish', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UNPUBLISH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -927,7 +928,7 @@ router.patch('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'MATERIAL_UPDATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -957,7 +958,7 @@ router.delete('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIAL_DELETE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -971,10 +972,8 @@ router.delete('/:materialId', verifyFirebaseToken, async (req, res) => {
  */
 router.post('/reconcile', async (req, res, next) => {
   res.setHeader('Cache-Control', 'private, no-store');
-  const cronSecret = process.env.RECONCILE_CRON_SECRET || '';
-  const provided = String(req.headers['x-reconcile-secret'] || '');
-  if (cronSecret && provided && provided.length === cronSecret.length &&
-      crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(cronSecret))) {
+  const cronCheck = verifyCronSecretHeader(req);
+  if (cronCheck.authorized) {
     req._isCronReconcile = true;
     return next();
   }
@@ -990,26 +989,23 @@ router.post('/reconcile', async (req, res, next) => {
       const snap = await db.collection('study_materials').limit(100).get();
       materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
     } else {
-      const userSnap = await db.collection('users').doc(req.userId).get();
-      if (!userSnap.exists) {
-        return res.status(403).json({ success: false, error: 'Forbidden: User profile not found.' });
-      }
-      const userData = userSnap.data() || {};
+      // Enforce full active-account, institution, and staff pre-authorization checks (SEC-002)
+      const userData = await studyMaterialService.getValidatedUserProfile(req.userId);
       const role = String(userData.role || '').toLowerCase();
       if (role === 'director' || role === 'admin') {
         const inst = String(userData.institution || '').trim();
         if (!inst) {
-          return res.status(403).json({ success: false, error: 'Forbidden: Missing institution.' });
+          return res.status(403).json({ success: false, code: 'MISSING_INSTITUTION', error: 'Forbidden: Missing institution.' });
         }
         scopeKey = `inst_${inst}`;
         const snap = await db.collection('study_materials').where('institution', '==', inst).get();
         materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
-      } else if (role === 'faculty') {
+      } else if (role === 'faculty' || role === 'teacher') {
         scopeKey = `teacher_${req.userId}`;
         const snap = await db.collection('study_materials').where('teacherUid', '==', req.userId).get();
         materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
       } else {
-        return res.status(403).json({ success: false, error: 'Forbidden: Students cannot trigger reconciliation.' });
+        return res.status(403).json({ success: false, code: 'FORBIDDEN_ROLE', error: 'Forbidden: Students cannot trigger reconciliation.' });
       }
     }
 

@@ -48,7 +48,7 @@ class StudyMaterialErrorBoundary extends Component {
   }
 }
 
-export default function StudyMaterialHost({ group, userProfile, onExit }) {
+export default function StudyMaterialHost({ group, userProfile, onExit, onConsumeHandoff = null }) {
   const teacher = useMemo(
     () => buildStudyTeacherProfile(userProfile),
     [userProfile]
@@ -78,6 +78,8 @@ export default function StudyMaterialHost({ group, userProfile, onExit }) {
         teacher={teacher}
         group={classroom}
         subjectId={group?.subjectId || null}
+        handoff={group?.handoff || null}
+        onConsumeHandoff={onConsumeHandoff}
         repo={repo}
         onExit={onExit}
       />

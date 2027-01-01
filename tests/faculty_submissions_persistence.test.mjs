@@ -311,7 +311,7 @@ mockDb.store.teacher_allocations = {
     subject: 'Data Structures',
     title: 'Data Structures Lab Assignment 1',
     description: 'Implement binary search trees in C/C++',
-    dueDate: '2026-12-31',
+    dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
     storageProvider: 'google',
     driveFileId: 'drive_file_teacher_asg_1',
     driveFileName: 'Assignment_Data_Structures_Lab_1.pdf',

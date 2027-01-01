@@ -7,6 +7,7 @@ import { announcements as sharedAnnouncements, addAnnouncement } from './mockDat
 import StudyMaterialView from './StudyMaterialView';
 import StudyMaterialHost from './StudyMaterial/StudyMaterialHost';
 import AnnouncementPage from './AnnouncementPage';
+import { buildFullscreenStudyMaterialGroupFromHandoff } from '../../utils/studyMaterialHandoff';
 
 export const buildTree = buildAcademicHierarchyTree;
 
@@ -32,14 +33,20 @@ export default function AcademicSpacesView({
     if (studyMaterialHandoff?.department && studyMaterialHandoff?.year) {
       const inst = (userProfile?.institution || '').trim();
       if (!inst) return;
-      setSelectedGroup({
+      const targetGroup = buildFullscreenStudyMaterialGroupFromHandoff(studyMaterialHandoff, inst) || {
         name: "Study Material",
         isStudyMaterial: true,
         path: [inst, studyMaterialHandoff.department, studyMaterialHandoff.year],
         scope: "Common to all sections"
-      });
+      };
+      if (onOpenStudyMaterial) {
+        onOpenStudyMaterial(targetGroup);
+        onClearHandoff?.();
+      } else {
+        setSelectedGroup(targetGroup);
+      }
     }
-  }, [studyMaterialHandoff, userProfile?.institution]);
+  }, [studyMaterialHandoff, userProfile?.institution, onOpenStudyMaterial, onClearHandoff]);
 
   const handleSelectGroup = (group) => {
     if (group?.isStudents && onOpenStudentList) {

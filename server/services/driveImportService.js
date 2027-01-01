@@ -21,6 +21,13 @@ import { driveFetch, readResponseWithTimeout, TIMEOUT_CATEGORIES } from '../util
 import { isAccountActive } from '../utils/accountAuthz.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
 import { driveSyncCache } from './driveSyncCache.js';
+import {
+  FILE_CATEGORIES,
+  FOLDER_CATEGORIES,
+  classifyFile,
+  classifyFolder
+} from './drivePermissionService.js';
+import { getPrivateSubmissionFolderIdsForTeacher } from './privateSubmissionService.js';
 import { getDemoDriveAdapter, isDemoDriveActive } from './googleDriveService.js';
 
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -36,6 +43,26 @@ function makeError(statusCode, code, message, extra = {}) {
   err.code = code;
   Object.assign(err, extra);
   return err;
+}
+
+function sanitizeClientErrorMessage(err, fallback = 'File cannot be imported.') {
+  const msg = String(err?.message || '').trim();
+  if (!msg) return fallback;
+  if (err instanceof SyntaxError || /%PDF-|Unexpected token|Bearer\s+[A-Za-z0-9._-]+/i.test(msg)) {
+    return fallback;
+  }
+  return msg;
+}
+
+async function readJsonSafely(res, timeoutMs, errorCode, errorMessage) {
+  try {
+    return await readResponseWithTimeout(res, 'json', timeoutMs);
+  } catch (err) {
+    if (err?.code === 'DRIVE_TIMEOUT' || err?.statusCode === 504) {
+      throw err;
+    }
+    throw makeError(502, errorCode, errorMessage);
+  }
 }
 
 function isSafeDriveId(raw) {
@@ -267,17 +294,27 @@ export class DriveImportService {
     }
 
     const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sourceFileId)}?fields=id,name,mimeType,size,trashed,capabilities(canCopy),shortcutDetails,parents,appProperties&supportsAllDrives=true`;
-    const res = await driveFetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      timeoutMs: TIMEOUT_CATEGORIES.METADATA,
-      idempotent: true
-    });
+    const res = await driveFetch(
+      url,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` }
+      },
+      {
+        timeoutMs: TIMEOUT_CATEGORIES.METADATA,
+        retries: 1
+      }
+    );
     if (res.status === 404) return null;
     if (!res.ok) {
       throw makeError(res.status === 403 ? 403 : 502, 'SOURCE_METADATA_FAILED', 'Could not verify source file metadata from Google Drive.');
     }
-    const raw = await readResponseWithTimeout(res, TIMEOUT_CATEGORIES.METADATA, 'json');
+    const raw = await readJsonSafely(
+      res,
+      TIMEOUT_CATEGORIES.METADATA,
+      'INVALID_DRIVE_RESPONSE',
+      'Invalid metadata response received from Google Drive.'
+    );
     return {
       id: raw.id,
       name: raw.name,
@@ -300,58 +337,83 @@ export class DriveImportService {
       return await driveService.customDriveApi.readFilePrefixBytes(sourceFileId, accessToken, 16);
     }
     const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sourceFileId)}?alt=media&supportsAllDrives=true`;
-    const res = await driveFetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Range: 'bytes=0-15'
+    const res = await driveFetch(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Range: 'bytes=0-15'
+        }
       },
-      timeoutMs: TIMEOUT_CATEGORIES.DOWNLOAD,
-      idempotent: true
-    });
+      {
+        timeoutMs: TIMEOUT_CATEGORIES.DOWNLOAD,
+        retries: 1
+      }
+    );
     if (!res.ok && res.status !== 206) {
       throw makeError(502, 'SOURCE_READ_FAILED', 'Could not verify PDF signature from Google Drive.');
     }
-    const ab = await readResponseWithTimeout(res, TIMEOUT_CATEGORIES.DOWNLOAD, 'arrayBuffer');
+    const ab = await readResponseWithTimeout(res, 'arrayBuffer', TIMEOUT_CATEGORIES.DOWNLOAD);
     return Buffer.from(ab).subarray(0, 16);
   }
 
   async _assertSourceNotProtectedAcademicFile({ callerUid, sourceFileId, meta, rootFolderId, accessToken, driveService }) {
     const db = this.getDb();
-    // 1. Check private_submission_file_refs (O(1) document lookup)
-    const refSnap = await db.collection('private_submission_file_refs').doc(sourceFileId).get();
-    if (refSnap.exists) {
+    // 1. Authoritative classification covering private_submission_file_refs,
+    //    submissions.driveFileId, submissions.historicalDriveFileIds, assignments, and study_materials.
+    //    Fails closed (503 PRIVACY_CLASSIFICATION_UNAVAILABLE) on lookup errors.
+    const fileCategory = await classifyFile({ db, driveFileId: sourceFileId });
+    if (fileCategory === FILE_CATEGORIES.PRIVATE_SUBMISSION) {
       throw makeError(403, 'PRIVATE_SUBMISSION_FORBIDDEN', 'Private student submission files cannot be imported.');
     }
     // 2. Check appProperties marker
     if (meta?.appProperties?.sangamRole === 'private_submission') {
       throw makeError(403, 'PRIVATE_SUBMISSION_FORBIDDEN', 'Private student submission files cannot be imported.');
     }
-    // 3. Check if source lives inside a known private submissions folder
-    const privFoldersSnap = await db.collection('drive_folders')
-      .where('teacherUid', '==', callerUid)
-      .where('folderCategory', '==', 'PRIVATE_SUBMISSION')
-      .get();
-    const privIds = new Set(privFoldersSnap.docs.map((d) => d.id));
-    if (Array.isArray(meta?.parents) && meta.parents.some((p) => privIds.has(p))) {
+    // 3. Check if source is or lives inside a known PRIVATE_SUBMISSION folder
+    //    (authoritative ownerTeacherUid schema via privateSubmissionService + legacy teacherUid fallback).
+    const privIds = await getPrivateSubmissionFolderIdsForTeacher(db, callerUid);
+    try {
+      const legacyPrivSnap = await db.collection('drive_folders')
+        .where('teacherUid', '==', callerUid)
+        .where('folderCategory', '==', FOLDER_CATEGORIES.PRIVATE_SUBMISSION)
+        .get();
+      for (const d of (legacyPrivSnap?.docs || [])) {
+        const data = typeof d.data === 'function' ? d.data() : d;
+        if (data?.driveFolderId) privIds.add(String(data.driveFolderId));
+        else if (d.id) privIds.add(String(d.id));
+      }
+    } catch {
+      throw makeError(503, 'PRIVACY_CLASSIFICATION_UNAVAILABLE', 'Unable to verify private submission folders. Operation blocked safely.');
+    }
+    if (privIds.has(sourceFileId) || (Array.isArray(meta?.parents) && meta.parents.some((p) => privIds.has(p)))) {
       throw makeError(403, 'PRIVATE_SUBMISSION_FORBIDDEN', 'Private student submission files cannot be imported.');
     }
     // 4. Check cross-account ownership in demo fixture metadata
     if (meta?.teacherUid && meta.teacherUid !== callerUid) {
       throw makeError(403, 'CROSS_ACCOUNT_FORBIDDEN', 'Source file belongs to another account.');
     }
-    // 5. Block importing an existing assignment/published study material owned by someone else
-    const asgSnap = await db.collection('assignments').where('driveFileId', '==', sourceFileId).get();
-    if (!asgSnap.empty) {
-      const foreign = asgSnap.docs.some((d) => d.data()?.teacherUid !== callerUid);
-      if (foreign) {
-        throw makeError(403, 'RESTRICTED_ACADEMIC_FILE', 'This academic file cannot be imported across accounts.');
+    // 5. Block importing an existing assignment owned by someone else
+    if (fileCategory === FILE_CATEGORIES.ASSIGNMENT_FILE) {
+      const asgSnap = await db.collection('assignments').where('driveFileId', '==', sourceFileId).get();
+      if (!asgSnap.empty) {
+        const foreign = asgSnap.docs.some((d) => d.data()?.teacherUid !== callerUid);
+        if (foreign) {
+          throw makeError(403, 'RESTRICTED_ACADEMIC_FILE', 'This academic file cannot be imported across accounts.');
+        }
       }
     }
-    // 6. If the file lives inside Sangam's own private submission subtree (live Drive check)
+    // 6. If the file lives inside Sangam's own private submission subtree (live Drive check).
+    //    Fail closed on uncertainty instead of silently treating errors as non-private.
     if (rootFolderId && driveService && typeof driveService.isEntryInFolderSubtree === 'function' && !meta?.isPersonalFixture) {
       for (const privId of privIds) {
-        const insidePriv = await driveService.isEntryInFolderSubtree(sourceFileId, privId, accessToken).catch(() => false);
+        let insidePriv = false;
+        try {
+          insidePriv = await driveService.isEntryInFolderSubtree(sourceFileId, privId, accessToken);
+        } catch {
+          throw makeError(503, 'PRIVACY_CLASSIFICATION_UNAVAILABLE', 'Unable to verify whether source file belongs to a protected submission folder.');
+        }
         if (insidePriv) {
           throw makeError(403, 'PRIVATE_SUBMISSION_FORBIDDEN', 'Private student submission files cannot be imported.');
         }
@@ -367,15 +429,29 @@ export class DriveImportService {
       throw makeError(400, 'INVALID_DESTINATION', 'Destination folder ID is invalid.');
     }
     const db = this.getDb();
-    const folderDoc = await db.collection('drive_folders').doc(destinationFolderId).get();
-    if (folderDoc.exists) {
-      const fData = folderDoc.data() || {};
-      if (fData.teacherUid && fData.teacherUid !== callerUid) {
-        throw makeError(403, 'UNAUTHORIZED_DESTINATION', 'You do not own this destination folder.');
+    // Authoritative classification checks ownerTeacherUid (throws 403 CROSS_FACULTY_ACCESS_DENIED)
+    // and fails closed (503 CLASSIFICATION_UNAVAILABLE) on Firestore errors.
+    const destCategory = await classifyFolder({
+      db,
+      teacherUid: callerUid,
+      rootFolderId,
+      folderId: destinationFolderId
+    });
+    if (destCategory === FOLDER_CATEGORIES.PRIVATE_SUBMISSION) {
+      throw makeError(403, 'PRIVATE_DESTINATION_FORBIDDEN', 'Files cannot be imported directly into private submission folders.');
+    }
+    // Defense-in-depth fallback for legacy drive_folders docs keyed by teacherUid instead of ownerTeacherUid
+    try {
+      const folderDoc = await db.collection('drive_folders').doc(destinationFolderId).get();
+      if (folderDoc?.exists) {
+        const fData = folderDoc.data() || {};
+        if (!fData.ownerTeacherUid && fData.teacherUid && fData.teacherUid !== callerUid) {
+          throw makeError(403, 'UNAUTHORIZED_DESTINATION', 'You do not own this destination folder.');
+        }
       }
-      if (fData.folderCategory === 'PRIVATE_SUBMISSION') {
-        throw makeError(403, 'PRIVATE_DESTINATION_FORBIDDEN', 'Files cannot be imported directly into private submission folders.');
-      }
+    } catch (err) {
+      if (err?.statusCode) throw err;
+      throw makeError(503, 'CLASSIFICATION_UNAVAILABLE', 'Unable to verify destination folder ownership safely.');
     }
     const inSubtree = await driveService.isEntryInFolderSubtree(destinationFolderId, rootFolderId, accessToken);
     if (!inSubtree) {
@@ -387,8 +463,11 @@ export class DriveImportService {
     }
     if (typeof driveService.checkFolderSharingExposure === 'function') {
       const exposure = await driveService.checkFolderSharingExposure(destinationFolderId, accessToken);
-      if (exposure?.exposed) {
+      if (exposure?.exposed || exposure?.privacyState === 'EXPOSED') {
         throw makeError(403, 'DESTINATION_SHARING_EXPOSED', 'Destination folder has shared exposure permissions; cannot guarantee imported file privacy.');
+      }
+      if (exposure?.verifiedPrivate === false || exposure?.privacyState === 'UNVERIFIED') {
+        throw makeError(503, 'DESTINATION_PRIVACY_UNVERIFIED', 'Destination folder privacy could not be verified safely.');
       }
     }
     return { id: destinationFolderId, name: destMeta.name || 'Folder', isRoot: false };
@@ -467,10 +546,13 @@ export class DriveImportService {
           mimeType: meta.mimeType
         });
       } catch (err) {
+        const isJsonParseErr = err instanceof SyntaxError || /%PDF-|Unexpected token/i.test(String(err?.message || ''));
         rejected.push({
           sourceFileId: String(rawId || ''),
-          code: err?.code || 'VALIDATION_FAILED',
-          error: err?.message || 'File cannot be imported.'
+          code: isJsonParseErr ? 'INVALID_DRIVE_RESPONSE' : (err?.code || 'VALIDATION_FAILED'),
+          error: isJsonParseErr
+            ? 'Invalid response received from Google Drive while validating file.'
+            : sanitizeClientErrorMessage(err, 'File cannot be imported.')
         });
       }
     }
@@ -491,14 +573,24 @@ export class DriveImportService {
     }
     const q = `'${destinationFolderId.replace(/'/g, "\\'")}' in parents and trashed = false`;
     const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(name)&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-    const res = await driveFetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      timeoutMs: TIMEOUT_CATEGORIES.LIST,
-      idempotent: true
-    });
+    const res = await driveFetch(
+      url,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` }
+      },
+      {
+        timeoutMs: TIMEOUT_CATEGORIES.LIST,
+        retries: 1
+      }
+    );
     if (!res.ok) return [];
-    const data = await readResponseWithTimeout(res, TIMEOUT_CATEGORIES.LIST, 'json');
+    const data = await readJsonSafely(
+      res,
+      TIMEOUT_CATEGORIES.LIST,
+      'INVALID_DRIVE_RESPONSE',
+      'Invalid folder listing response received from Google Drive.'
+    );
     return (data.files || []).map((f) => f.name);
   }
 
@@ -511,14 +603,24 @@ export class DriveImportService {
     }
     const q = `appProperties has { key='sangamImportJobId' and value='${jobId}' } and trashed = false`;
     const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,size,parents,modifiedTime)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-    const res = await driveFetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      timeoutMs: TIMEOUT_CATEGORIES.METADATA,
-      idempotent: true
-    });
+    const res = await driveFetch(
+      url,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` }
+      },
+      {
+        timeoutMs: TIMEOUT_CATEGORIES.METADATA,
+        retries: 1
+      }
+    );
     if (!res.ok) return null;
-    const data = await readResponseWithTimeout(res, TIMEOUT_CATEGORIES.METADATA, 'json');
+    const data = await readJsonSafely(
+      res,
+      TIMEOUT_CATEGORIES.METADATA,
+      'INVALID_DRIVE_RESPONSE',
+      'Invalid reconciliation response received from Google Drive.'
+    );
     const hit = (data.files || [])[0];
     return hit ? {
       id: hit.id,
@@ -550,23 +652,28 @@ export class DriveImportService {
       });
     }
     const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sourceFileId)}/copy?fields=id,name,mimeType,size,parents,createdTime,modifiedTime&supportsAllDrives=true`;
-    const res = await driveFetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
+    const res = await driveFetch(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          name: targetName,
+          parents: [destinationFolderId],
+          appProperties: {
+            sangamRole: 'imported_copy',
+            sangamImportJobId: jobId
+          }
+        })
       },
-      body: JSON.stringify({
-        name: targetName,
-        parents: [destinationFolderId],
-        appProperties: {
-          sangamRole: 'imported_copy',
-          sangamImportJobId: jobId
-        }
-      }),
-      timeoutMs: TIMEOUT_CATEGORIES.FILE_MUTATION,
-      idempotent: false
-    });
+      {
+        timeoutMs: TIMEOUT_CATEGORIES.FILE_MUTATION,
+        retries: 0
+      }
+    );
     if (!res.ok) {
       if (res.status === 403) {
         throw makeError(403, 'COPY_FORBIDDEN_OR_QUOTA', 'Google Drive denied copying this file (check permissions or storage quota).');
@@ -576,7 +683,12 @@ export class DriveImportService {
       }
       throw makeError(res.status >= 500 ? 502 : res.status, 'COPY_FAILED', 'Google Drive failed to create an independent copy.');
     }
-    const raw = await readResponseWithTimeout(res, TIMEOUT_CATEGORIES.FILE_MUTATION, 'json');
+    const raw = await readJsonSafely(
+      res,
+      TIMEOUT_CATEGORIES.FILE_MUTATION,
+      'INVALID_DRIVE_RESPONSE',
+      'Invalid copy response received from Google Drive.'
+    );
     return {
       id: raw.id,
       name: raw.name,

@@ -31,7 +31,7 @@ import {
   isValidResumableChunkSize
 } from '../config/uploadLimits.js';
 import { encrypt, decrypt, serializeCipher } from './encryptionService.js';
-import { driveFetch, TIMEOUT_CATEGORIES } from '../utils/driveFetch.js';
+import { driveFetch, readResponseWithTimeout, TIMEOUT_CATEGORIES } from '../utils/driveFetch.js';
 import {
   ALLOWED_PDF_MIME_TYPES,
   ALLOWED_STUDY_MATERIAL_TYPES,
@@ -45,7 +45,7 @@ import { resolvePrivateSubmissionFolder } from './privateSubmissionService.js';
 import { FOLDER_CATEGORIES, classifyFolder } from './drivePermissionService.js';
 import { driveSyncCache } from './driveSyncCache.js';
 import { subjectService } from './subjectService.js';
-import { isDemoDriveActive, getDemoDriveAdapter } from './googleDriveService.js';
+import { isDemoDriveActive, getDemoDriveAdapter, isAssignmentPastDue } from './googleDriveService.js';
 
 let _demoEphemeralSessionKey = null;
 
@@ -294,7 +294,10 @@ export class DriveUploadSessionService {
       if (!driveService.isStudentAuthorizedForAssignment(userData, assignment)) {
         throw createHttpError(403, 'NOT_ELIGIBLE', 'Forbidden: You are not enrolled in this assignment section.');
       }
-      if (typeof driveService.isAssignmentDeadlinePassed === 'function' && driveService.isAssignmentDeadlinePassed(assignment.dueDate)) {
+      if (String(assignment.status || '').toLowerCase() === 'closed') {
+        throw createHttpError(403, 'ASSIGNMENT_CLOSED', 'This assignment is closed and no longer accepts submissions.');
+      }
+      if (isAssignmentPastDue(assignment.dueDate)) {
         throw createHttpError(403, 'DEADLINE_PASSED', 'Submission deadline has passed for this assignment.');
       }
       const teacherUid = assignment.teacherUid;
@@ -365,6 +368,23 @@ export class DriveUploadSessionService {
       if (!subjectId) {
         throw createHttpError(400, 'MISSING_SUBJECT', 'subjectId is required for study material uploads.');
       }
+      const isAuthorized = await subjectService.verifyTeacherSubjectAuthorization(callerUid, subjectId);
+      if (!isAuthorized) {
+        throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
+      }
+      const folderRes = await subjectService.getOrCreateSubjectFolder({
+        teacherUid: callerUid,
+        subjectId,
+        encryptionKey
+      });
+      if (folderRes?.status === 'deferred') {
+        throw createHttpError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected. Please connect your account in Settings.');
+      }
+      destinationFolderId = folderRes?.folderId || folderRes?.driveFolderId || folderRes?.id || rootFolder.id;
+    } else if (purpose === UPLOAD_PURPOSES.ASSIGNMENT && subjectId) {
+      // OBS-003: Route newly uploaded assignment question PDFs into the teacher's
+      // authorized subject folder when subjectId is provided. Preserves root fallback
+      // when subjectId is omitted and keeps PRIVATE_SUBMISSION folders separate.
       const isAuthorized = await subjectService.verifyTeacherSubjectAuthorization(callerUid, subjectId);
       if (!isAuthorized) {
         throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
@@ -575,7 +595,13 @@ export class DriveUploadSessionService {
       return { status: 'incomplete', confirmedOffset: parseGoogleRangeHeader(rangeHeader) };
     }
     if (res.status === 200 || res.status === 201) {
-      const data = await res.json();
+      let data;
+      try {
+        data = await readResponseWithTimeout(res, 'json', TIMEOUT_CATEGORIES.METADATA);
+      } catch (readErr) {
+        if (readErr?.code === 'DRIVE_TIMEOUT' || readErr?.statusCode === 504) throw readErr;
+        throw createHttpError(502, 'DRIVE_INVALID_RESPONSE', 'Storage provider returned an invalid upload completion response.');
+      }
       if (!data?.id) {
         throw createHttpError(502, 'DRIVE_UPLOAD_MISSING_ID', 'Google Drive completed upload without returning a file ID.');
       }
@@ -628,7 +654,16 @@ export class DriveUploadSessionService {
       return { status: 'incomplete', confirmedOffset: parseGoogleRangeHeader(rangeHeader) };
     }
     if (res.status === 200 || res.status === 201) {
-      const data = await res.json();
+      let data;
+      try {
+        data = await readResponseWithTimeout(res, 'json', TIMEOUT_CATEGORIES.METADATA);
+      } catch (readErr) {
+        if (readErr?.code === 'DRIVE_TIMEOUT' || readErr?.statusCode === 504) throw readErr;
+        throw createHttpError(502, 'DRIVE_INVALID_RESPONSE', 'Storage provider returned an invalid upload status response.');
+      }
+      if (!data?.id) {
+        throw createHttpError(502, 'DRIVE_UPLOAD_MISSING_ID', 'Google Drive reported upload completion without a file ID.');
+      }
       return {
         status: 'complete',
         confirmedOffset: totalSize,
@@ -1279,7 +1314,16 @@ export class DriveUploadSessionService {
         }
         const assignment = { ...(asgSnap.data() || {}), id: asgSnap.id };
         if (!driveService.isStudentAuthorizedForAssignment({ ...userData, uid: callerUid }, assignment)) {
+          await releaseFinalizingOnError('failed_validation');
           throw createHttpError(403, 'NOT_ELIGIBLE', 'Forbidden: Student is no longer eligible for this assignment.');
+        }
+        if (String(assignment.status || '').toLowerCase() === 'closed') {
+          await releaseFinalizingOnError('failed_validation');
+          throw createHttpError(403, 'ASSIGNMENT_CLOSED', 'This assignment is closed and no longer accepts submissions.');
+        }
+        if (isAssignmentPastDue(assignment.dueDate)) {
+          await releaseFinalizingOnError('failed_validation');
+          throw createHttpError(403, 'DEADLINE_PASSED', 'Submission deadline has passed for this assignment.');
         }
 
         const submissionId = `${session.assignmentId}_${callerUid}`;
@@ -1744,9 +1788,9 @@ export class DriveUploadSessionService {
    * Retries durable `cleanup_failed` / `pending` provider cleanup records on cancelled
    * sessions ONLY after passing all 12 fail-closed guards in `evaluateOrphanCleanupSafety()`.
    */
-  async retryPendingCleanupBatch({ maxItems = 15, nowMs = Date.now(), encryptionKey = null } = {}) {
-    const db = this.getDb();
-    const driveService = await this.getDriveService();
+  async retryPendingCleanupBatch({ db: injectedDb = null, driveService: injectedDriveService = null, maxItems = 15, nowMs = Date.now(), encryptionKey = null } = {}) {
+    const db = injectedDb || this.getDb();
+    const driveService = injectedDriveService || await this.getDriveService();
     const limit = Math.max(1, Math.min(Number(maxItems) || 15, 50));
     const snap = await db.collection(SESSIONS_COLLECTION)
       .where('cleanupStatus', '==', 'cleanup_failed')

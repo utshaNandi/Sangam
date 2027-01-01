@@ -1053,12 +1053,30 @@ export class GoogleDriveService {
       const oauth2Client = this.getOAuth2Client();
       oauth2Client.setCredentials({ refresh_token: rawRefreshToken });
 
+      // Bound refresh call strictly under the 15s Firestore lease TTL so hung calls cannot outlive the lock
+      const refreshTimeoutMs = Math.min(Number(TIMEOUT_CATEGORIES.OAUTH) || 10_000, 12_000);
+      let refreshTimer = null;
       let refreshedCredentials;
       try {
-        const res = await oauth2Client.refreshAccessToken();
+        const res = await Promise.race([
+          oauth2Client.refreshAccessToken(),
+          new Promise((_, reject) => {
+            refreshTimer = setTimeout(() => {
+              const tErr = new Error('Google token refresh timed out.');
+              tErr.statusCode = 504;
+              tErr.code = 'DRIVE_TIMEOUT';
+              tErr.isTemporary = true;
+              reject(tErr);
+            }, refreshTimeoutMs);
+          })
+        ]);
         refreshedCredentials = res.credentials;
       } catch (providerErr) {
-        const errStr = (providerErr.message || '').toLowerCase();
+        const errStr = [
+          providerErr?.message || '',
+          providerErr?.response?.data?.error || '',
+          providerErr?.response?.data?.error_description || ''
+        ].join(' ').toLowerCase();
         const isRevoked = errStr.includes('invalid_grant') || errStr.includes('revoked');
 
         if (!isRevoked) {
@@ -1067,7 +1085,11 @@ export class GoogleDriveService {
             lastError: 'Google token refresh request failed.',
             updatedAt: new Date().toISOString()
           });
-          throw new Error('Failed to refresh Google credentials from provider.');
+          const tempErr = new Error('Google Drive is temporarily unavailable while refreshing authorization. Please try again.');
+          tempErr.statusCode = 503;
+          tempErr.code = 'DRIVE_TEMPORARY_ERROR';
+          tempErr.isTemporary = true;
+          throw tempErr;
         }
 
         // P9-002: Atomic generation/identity guard before marking current integration 'error'
@@ -1133,6 +1155,11 @@ export class GoogleDriveService {
         err.statusCode = 401;
         err.code = 'GOOGLE_AUTH_REVOKED';
         throw err;
+      } finally {
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
       }
 
       if (!refreshedCredentials || !refreshedCredentials.access_token) {
@@ -1651,7 +1678,7 @@ export class GoogleDriveService {
         res = await driveFetch(
           url,
           { headers: { Authorization: `Bearer ${accessToken}` } },
-          { timeoutMs, retries: 0 }
+          { timeoutMs, retries: 1, baseBackoffMs: 200, maxRetryWaitMs: 1500, deadlineAt: Date.now() + timeoutMs }
         );
       } catch (netErr) {
         if (netErr?.code === 'DRIVE_TIMEOUT' || netErr?.name === 'AbortError' || netErr?.name === 'TimeoutError') {
@@ -3280,6 +3307,30 @@ export class GoogleDriveService {
       }
 
       const folder = await this.getOrCreateCourseworkFolder(teacherUid, encryptionKey);
+      let targetFolderId = folder.id;
+      const requestedSubjectId = assignmentData?.subjectId ? String(assignmentData.subjectId).trim() : '';
+      if (requestedSubjectId) {
+        const { subjectService } = await import('./subjectService.js');
+        const isAuthorizedSub = await subjectService.verifyTeacherSubjectAuthorization(teacherUid, requestedSubjectId);
+        if (!isAuthorizedSub) {
+          const err = new Error('Forbidden: You are not actively assigned to teach this subject.');
+          err.statusCode = 403;
+          err.code = 'FORBIDDEN_SUBJECT';
+          throw err;
+        }
+        const subFolderRes = await subjectService.getOrCreateSubjectFolder({
+          teacherUid,
+          subjectId: requestedSubjectId,
+          encryptionKey
+        });
+        if (subFolderRes?.status === 'deferred') {
+          const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings before uploading coursework.');
+          err.statusCode = 424;
+          err.code = 'DRIVE_NOT_CONNECTED';
+          throw err;
+        }
+        targetFolderId = subFolderRes?.folderId || subFolderRes?.driveFolderId || subFolderRes?.id || folder.id;
+      }
       const validAccessToken = await this.getValidAccessToken(teacherUid, encryptionKey);
 
       // 6. Perform Private Upload to Google Drive (if not already uploaded in prior attempt)
@@ -3290,7 +3341,7 @@ export class GoogleDriveService {
         const safeUploadName = `Assignment_${sanitizedBase.slice(0, 40)}_${Date.now()}.pdf`;
 
         const uploadResult = await this.uploadFileToFolder(
-          folder.id,
+          targetFolderId,
           safeUploadName,
           'application/pdf',
           fileBuffer,
@@ -3497,7 +3548,13 @@ export class GoogleDriveService {
       throw err;
     }
 
-    // 4. Server-Side Due Date Check
+    // 4. Server-Side Closed & Due Date Check
+    if (String(assignment.status || '').toLowerCase() === 'closed') {
+      const err = new Error('Submission rejected: This assignment is closed and no longer accepts submissions.');
+      err.statusCode = 400;
+      err.code = 'ASSIGNMENT_CLOSED';
+      throw err;
+    }
     if (isAssignmentPastDue(assignment.dueDate)) {
       const err = new Error(`Submission rejected: The due date for this assignment (${assignment.dueDate}) has passed.`);
       err.statusCode = 400;
@@ -5741,7 +5798,7 @@ export class GoogleDriveService {
           id: doc.id,
           uid: uid,
           name: d.name || 'Student',
-          roll: d.roll || d.enrollmentNo || d.studentId || '',
+          roll: resolveCanonicalRollNumber(d),
           email: d.email || '',
           department: d.department || department || '',
           year: d.year || year || '',

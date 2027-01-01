@@ -28,9 +28,15 @@ import { getStorageStatus } from '../../services/storageService';
 import { useUploadTracker } from '../../hooks/useUploadTracker';
 import { classifyUploadError } from '../../services/uploadErrorMapper';
 import { mapDriveConnectionError, normalizeStorageConnectionState } from '../../utils/driveConnectionErrors';
+import {
+  getAuthorizedSectionsForSubject,
+  getFilePublicationsList,
+  buildStudyMaterialHandoffPayload
+} from '../../utils/studyMaterialHandoff';
 
 export default function FacultyDriveView({
   userProfile,
+  allocations = [],
   onNavigate
 }) {
   const [assignedSubjects, setAssignedSubjects] = useState([]);
@@ -55,11 +61,24 @@ export default function FacultyDriveView({
 
   // Handoff modal state
   const [selectedFileForHandoff, setSelectedFileForHandoff] = useState(null);
+  const [handoffSubjectId, setHandoffSubjectId] = useState('');
+  const [handoffSection, setHandoffSection] = useState('');
+  const [handoffPubId, setHandoffPubId] = useState('');
+  const [handoffError, setHandoffError] = useState('');
 
   // Phase 11D Google Picker import modal state
   const [importState, setImportState] = useState({ open: false });
   const importCancelRef = useRef(false);
   const importOpIdRef = useRef('');
+  const pickerActiveRef = useRef(false);
+  const importAttemptIdRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      importAttemptIdRef.current += 1;
+      pickerActiveRef.current = false;
+    };
+  }, []);
 
   const activeFolderObj = currentFolderId
     ? (driveTree.folders || []).find((f) => f.id === currentFolderId)
@@ -67,17 +86,22 @@ export default function FacultyDriveView({
   const activeDestName = activeFolderObj ? activeFolderObj.name : 'Sangam coursework';
 
   const closeImportModal = () => {
+    importAttemptIdRef.current += 1;
     importCancelRef.current = true;
+    pickerActiveRef.current = false;
     setImportState({ open: false });
   };
 
   const handleOpenImportFromDrive = async () => {
+    if (pickerActiveRef.current) return;
+    const attemptId = ++importAttemptIdRef.current;
     importCancelRef.current = false;
     setUploadError(null);
     setUploadSuccess(null);
     setImportState({ open: true, step: 'loading', isMockDemo: false });
     try {
       const config = await fetchDriveImportConfig();
+      if (importAttemptIdRef.current !== attemptId) return;
       if (!config?.driveConnected) {
         setImportState({
           open: true,
@@ -90,6 +114,7 @@ export default function FacultyDriveView({
 
       if (config.isMockDemo) {
         const mockData = await fetchMockPersonalDriveFiles();
+        if (importAttemptIdRef.current !== attemptId) return;
         setImportState({
           open: true,
           step: 'mock_picker',
@@ -113,15 +138,28 @@ export default function FacultyDriveView({
         return;
       }
 
-      const picked = await openOfficialGooglePicker(config);
+      pickerActiveRef.current = true;
+      const picked = await openOfficialGooglePicker(config, {
+        onPickerShown: () => {
+          // Automatically dismiss the loading overlay before Google Picker appears,
+          // without flipping importCancelRef or invalidating this active attempt.
+          if (importAttemptIdRef.current === attemptId) {
+            setImportState({ open: false });
+          }
+        }
+      });
+      pickerActiveRef.current = false;
+      if (importAttemptIdRef.current !== attemptId) return;
       if (picked.cancelled || !picked.files?.length) {
         setImportState({ open: false });
         return;
       }
+      setImportState({ open: true, step: 'loading', isMockDemo: false });
       const validation = await validateDriveImportSelection({
         sourceFileIds: picked.files.map((f) => f.id),
         destinationFolderId: currentFolderId || driveTree.rootFolderId || null
       });
+      if (importAttemptIdRef.current !== attemptId) return;
       importOpIdRef.current = generateImportOperationId();
       setImportState({
         open: true,
@@ -132,6 +170,8 @@ export default function FacultyDriveView({
         rejectedFiles: validation.rejected || []
       });
     } catch (err) {
+      pickerActiveRef.current = false;
+      if (importAttemptIdRef.current !== attemptId) return;
       setImportState({
         open: true,
         step: 'error',
@@ -581,7 +621,37 @@ export default function FacultyDriveView({
   };
 
   const activeSubjectForFolder = resolveAncestorSubject(currentFolderId) || assignedSubjects.find((s) => s.id === selectedSubjectId) || null;
-  const selectedSubject = activeSubjectForFolder;
+
+  const resolveHandoffSubject = (file) => {
+    if (!file) return null;
+    if (file.subjectId) {
+      const byPub = assignedSubjects.find((s) => s.id === file.subjectId);
+      if (byPub) return byPub;
+    }
+    const byFileParent = resolveAncestorSubject(file.parent);
+    if (byFileParent) return byFileParent;
+    return activeSubjectForFolder || null;
+  };
+
+  const openHandoffModal = (file) => {
+    const resolvedSub = resolveHandoffSubject(file);
+    const secs = getAuthorizedSectionsForSubject(allocations, resolvedSub);
+    const pubs = getFilePublicationsList(file);
+    setHandoffError('');
+    setHandoffSubjectId(resolvedSub?.id || '');
+    setHandoffSection(secs.length === 1 ? secs[0] : '');
+    setHandoffPubId(pubs[0]?.id || '');
+    setSelectedFileForHandoff(file);
+  };
+
+  const closeHandoffModal = () => {
+    setHandoffError('');
+    setSelectedFileForHandoff(null);
+  };
+
+  const activeHandoffSubject = assignedSubjects.find((s) => s.id === handoffSubjectId) || resolveHandoffSubject(selectedFileForHandoff);
+  const activeHandoffSections = getAuthorizedSectionsForSubject(allocations, activeHandoffSubject);
+  const activeHandoffPublications = getFilePublicationsList(selectedFileForHandoff);
 
   return (
     <div className="space-y-6 animate-fade-in text-[#171717] pb-12">
@@ -785,7 +855,7 @@ export default function FacultyDriveView({
         onRenameFile={handleRenameFile}
         onMoveFile={handleMoveFile}
         onTrashFile={handleTrashFile}
-        onHandoffFile={(file) => setSelectedFileForHandoff(file)}
+        onHandoffFile={(file) => openHandoffModal(file)}
         canPublishInFolder={Boolean(activeSubjectForFolder && currentFolderId)}
       />
 
@@ -814,7 +884,7 @@ export default function FacultyDriveView({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedFileForHandoff(null)}
+                onClick={() => closeHandoffModal()}
                 className="text-[#858174] hover:text-[#171717] text-sm font-bold cursor-pointer"
               >
                 ✕
@@ -830,9 +900,33 @@ export default function FacultyDriveView({
 
               <div>
                 <span className="text-[11px] text-[#858174] font-medium block">Coursework Subject:</span>
-                <p className="font-semibold text-[#171717]">
-                  {selectedSubject?.code ? `[${selectedSubject.code}] ` : ''}{selectedSubject?.name}
-                </p>
+                {activeHandoffSubject ? (
+                  <p className="font-semibold text-[#171717]">
+                    {activeHandoffSubject?.code ? `[${activeHandoffSubject.code}] ` : ''}{activeHandoffSubject?.name}
+                  </p>
+                ) : assignedSubjects.length > 0 ? (
+                  <select
+                    value={handoffSubjectId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      const nextSub = assignedSubjects.find((s) => s.id === nextId) || null;
+                      const nextSecs = getAuthorizedSectionsForSubject(allocations, nextSub);
+                      setHandoffSubjectId(nextId);
+                      setHandoffSection(nextSecs.length === 1 ? nextSecs[0] : '');
+                      setHandoffError('');
+                    }}
+                    className="mt-1 w-full px-3 py-2 bg-white border border-[#D8D1C3] rounded-xl text-xs font-semibold text-[#171717]"
+                  >
+                    <option value="">Select subject…</option>
+                    {assignedSubjects.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.code ? `[${sub.code}] ` : ''}{sub.name} ({sub.year})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="text-[11px] text-rose-700 font-semibold">No assigned subject available.</p>
+                )}
               </div>
 
               <div>
@@ -842,12 +936,24 @@ export default function FacultyDriveView({
                     <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
                       Published to Students
                     </span>
-                    {selectedFileForHandoff.publications?.length > 0 && (
+                    {activeHandoffPublications.length > 1 ? (
+                      <select
+                        value={handoffPubId}
+                        onChange={(e) => { setHandoffPubId(e.target.value); setHandoffError(''); }}
+                        className="mt-1.5 w-full px-3 py-2 bg-white border border-[#D8D1C3] rounded-xl text-xs font-semibold text-[#171717]"
+                      >
+                        {activeHandoffPublications.map((p) => (
+                          <option key={p.id || p.title} value={p.id || ''}>
+                            {p.title} ({p.isYearWide || p.scope === 'year' ? 'Year-Wide' : `Section ${p.section}`})
+                          </option>
+                        ))}
+                      </select>
+                    ) : activeHandoffPublications.length > 0 && (
                       <ul className="mt-1.5 space-y-1 text-[11px] text-[#858174]">
-                        {selectedFileForHandoff.publications.map(p => (
-                          <li key={p.id} className="flex items-center gap-1.5">
+                        {activeHandoffPublications.map((p, idx) => (
+                          <li key={p.id || idx} className="flex items-center gap-1.5">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                            <span>{p.title} ({p.isYearWide || p.scope === 'year' ? 'Year-Wide' : `Section ${p.section}`})</span>
+                            <span>{p.title} ({p.isYearWide || p.scope === 'year' ? 'Year-Wide' : (p.section ? `Section ${p.section}` : 'Published')})</span>
                           </li>
                         ))}
                       </ul>
@@ -860,16 +966,47 @@ export default function FacultyDriveView({
                 )}
               </div>
 
+              {!selectedFileForHandoff.isPublished && activeHandoffSubject && activeHandoffSections.length > 1 && (
+                <div>
+                  <span className="text-[11px] text-[#858174] font-medium block">Target Section:</span>
+                  <select
+                    value={handoffSection}
+                    onChange={(e) => { setHandoffSection(e.target.value); setHandoffError(''); }}
+                    className="mt-1 w-full px-3 py-2 bg-white border border-[#D8D1C3] rounded-xl text-xs font-semibold text-[#171717]"
+                  >
+                    <option value="">Select section…</option>
+                    {activeHandoffSections.map((sec) => (
+                      <option key={sec} value={sec}>{sec}</option>
+                    ))}
+                    <option value="__YEAR_WIDE__">All Sections (Year-Wide)</option>
+                  </select>
+                </div>
+              )}
+
+              {!selectedFileForHandoff.isPublished && activeHandoffSubject && activeHandoffSections.length === 1 && (
+                <div>
+                  <span className="text-[11px] text-[#858174] font-medium block">Target Section:</span>
+                  <p className="font-semibold text-[#171717]">{activeHandoffSections[0]}</p>
+                </div>
+              )}
+
+              {handoffError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] text-rose-800 font-semibold">
+                  {handoffError}
+                </div>
+              )}
+
               <div className="p-3 bg-white/70 border border-[#D8D1C3] rounded-xl text-[11px] text-[#858174] leading-relaxed">
-                Study Material publication is managed in the <strong>Academic Spaces</strong> workflow.
-                Phase D will integrate direct publication options into the Study Material view.
+                {selectedFileForHandoff.isPublished
+                  ? 'Continue to Study Material to review, edit, or unpublish this material. The original Drive file remains safe.'
+                  : 'Continue to Study Material to confirm details and publish this Drive file without creating duplicates.'}
               </div>
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setSelectedFileForHandoff(null)}
+                onClick={() => closeHandoffModal()}
                 className="px-4 py-2 bg-white hover:bg-[#F5E5EE] border border-[#D8D1C3] text-[#171717] rounded-xl text-xs font-bold transition-all cursor-pointer"
               >
                 Close
@@ -878,20 +1015,21 @@ export default function FacultyDriveView({
                 type="button"
                 onClick={() => {
                   const fileToHandoff = selectedFileForHandoff;
+                  const result = buildStudyMaterialHandoffPayload({
+                    file: fileToHandoff,
+                    subject: activeHandoffSubject,
+                    authorizedSections: activeHandoffSections,
+                    selectedSection: handoffSection,
+                    selectedPublicationId: handoffPubId
+                  });
+                  if (result.error || !result.payload) {
+                    setHandoffError(result.error || 'Unable to open Study Material for this file.');
+                    return;
+                  }
+                  setHandoffError('');
                   setSelectedFileForHandoff(null);
                   if (onNavigate) {
-                    const handoffPayload = {
-                      preselectedSubjectId: selectedSubject?.id,
-                      department: selectedSubject?.department,
-                      year: selectedSubject?.year,
-                      preselectedDriveFile: fileToHandoff,
-                      mode: fileToHandoff?.isPublished ? 'manage' : 'publish'
-                    };
-                    if (handoffPayload) {
-                      onNavigate('Academic Spaces', handoffPayload);
-                    } else {
-                      onNavigate('Academic Spaces');
-                    }
+                    onNavigate('Academic Spaces', result.payload);
                   }
                 }}
                 className="px-4 py-2 bg-[#171717] hover:bg-[#2b2b2b] text-white rounded-xl text-xs font-bold transition-all cursor-pointer shadow-xs active:scale-95"

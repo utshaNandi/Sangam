@@ -21,6 +21,7 @@ import FacultyDriveView from './FacultyDriveView';
 import { auth } from '../../firebase/config';
 import { subscribeTeacherAllocations } from '../../services/attendanceService';
 import { postAnnouncement } from '../../services/announcementService';
+import { buildFullscreenStudyMaterialGroupFromHandoff } from '../../utils/studyMaterialHandoff';
 
 export default function TeacherApp({ userProfile, onLogout }) {
   // FD-004: Return faculty directly to Settings when redirected back from Google OAuth
@@ -45,6 +46,13 @@ export default function TeacherApp({ userProfile, onLogout }) {
 
   const setActiveTab = (tabId, handoffData = null) => {
     if (handoffData) {
+      const inst = (userProfile?.institution || '').trim();
+      const targetGroup = buildFullscreenStudyMaterialGroupFromHandoff(handoffData, inst);
+      if (targetGroup) {
+        setStudyMaterialHandoff(handoffData);
+        setFullscreenStudyMaterialGroup(targetGroup);
+        return; // Preserve active tab underneath (e.g. Drive) so Back returns directly there
+      }
       setStudyMaterialHandoff(handoffData);
     }
     setActiveTabState(tabId);
@@ -285,7 +293,11 @@ export default function TeacherApp({ userProfile, onLogout }) {
           <StudyMaterialHost
             group={fullscreenStudyMaterialGroup}
             userProfile={userProfile}
-            onExit={() => setFullscreenStudyMaterialGroup(null)}
+            onConsumeHandoff={() => setStudyMaterialHandoff(null)}
+            onExit={() => {
+              setFullscreenStudyMaterialGroup(null);
+              setStudyMaterialHandoff(null);
+            }}
           />
         </div>
       )}

@@ -23,6 +23,7 @@ import {
 import './studyMaterialRef.css';
 import { useUploadTracker } from '../../../hooks/useUploadTracker.js';
 import { UploadProgressBar } from '../../../components/UploadProgressBar.jsx';
+import { buildHandoffToken, resolveInitialHandoffAction } from '../../../utils/studyMaterialHandoff.js';
 
 const DATE_FMT = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
@@ -216,7 +217,15 @@ function MaterialCard({ post, file, repo, paused, onOpen, onEdit }) {
   );
 }
 
-export default function StudyMaterialRef({ teacher, group, repo, subjectId = null, onExit }) {
+export default function StudyMaterialRef({
+  teacher,
+  group,
+  repo,
+  subjectId = null,
+  handoff = null,
+  onConsumeHandoff = null,
+  onExit
+}) {
   const [catalog, setCatalog] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [here, setHere] = useState('');
@@ -230,6 +239,13 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
   const [resetAttr, setResetAttr] = useState(false);
 
   const toastTimerRef = useRef(null);
+  const handoffConsumedRef = useRef('');
+  const handoffRef = useRef(handoff);
+  const onConsumeHandoffRef = useRef(onConsumeHandoff);
+  useEffect(() => {
+    handoffRef.current = handoff;
+    onConsumeHandoffRef.current = onConsumeHandoff;
+  }, [handoff, onConsumeHandoff]);
   const driveUploadTracker = useUploadTracker();
   const lastDriveUploadRef = useRef(null);
   const headingRef = useRef(null);
@@ -283,6 +299,24 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
         if (cancelled) return;
         setCatalog(next);
         setLoadError('');
+        const pendingHandoff = handoffRef.current;
+        if (pendingHandoff) {
+          const token = buildHandoffToken(pendingHandoff);
+          if (token && handoffConsumedRef.current !== token) {
+            handoffConsumedRef.current = token;
+            const action = resolveInitialHandoffAction({ handoff: pendingHandoff, catalog: next });
+            onConsumeHandoffRef.current?.();
+            if (action.type === 'open_composer') {
+              if (action.folderId) setHere(action.folderId);
+              setModal({ type: 'composer', initialFile: action.file });
+            } else if (action.type === 'open_edit') {
+              setModal({ type: 'edit', post: action.post });
+              if (action.notice) toast(action.notice);
+            } else if (action.type === 'not_found' && action.notice) {
+              toast(action.notice);
+            }
+          }
+        }
         if (next.driveConnected === false) {
           toast('Google Drive is not connected. Connect Drive in Settings to browse or upload files.');
         }

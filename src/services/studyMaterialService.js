@@ -326,6 +326,11 @@ export async function downloadStudyMaterialFile({ materialId, fileName = 'study_
   }
 
   const blob = await readResponseAsBlob(response, 'application/pdf');
+  if (!blob || blob.size === 0) {
+    const err = new Error('The downloaded file is empty (0 bytes).');
+    err.code = 'EMPTY_FILE';
+    throw err;
+  }
   const objectUrl = window.URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
@@ -333,7 +338,8 @@ export async function downloadStudyMaterialFile({ materialId, fileName = 'study_
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.URL.revokeObjectURL(objectUrl);
+  // Defer revocation so browsers can finish reading the blob URL into Save As
+  setTimeout(() => window.URL.revokeObjectURL(objectUrl), 30000);
 }
 
 /**

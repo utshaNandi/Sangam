@@ -197,7 +197,7 @@ export async function readResponseWithTimeout(res, mode = 'json', timeoutMs = TI
       : (mode === 'text' ? res.text() : res.json());
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        try { res.body?.cancel?.(); } catch { /* ignore */ }
+        try { Promise.resolve(res.body?.cancel?.()).catch(() => {}); } catch { /* ignore */ }
         reject(createTypedError(504, 'DRIVE_TIMEOUT', 'Google Drive response body read timed out.', { isTemporary: true }));
       }, effectiveTimeout);
     });

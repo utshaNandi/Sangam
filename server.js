@@ -157,6 +157,8 @@ export const corsOptions = {
     'X-Requested-With',
     'X-Idempotency-Key',
     'x-idempotency-key',
+    'X-Operation-Id',
+    'x-operation-id',
     'X-Upload-Offset',
     'x-upload-offset',
     'Range'

@@ -55,21 +55,51 @@ async function getAuthToken(forceRefreshOrToken = false) {
  * @returns {Promise<{ success: boolean, connected: boolean, provider?: string, accountEmail?: string, accountName?: string, status?: string, connectedAt?: string, updatedAt?: string, tokenExpiresAt?: number }>}
  */
 export async function getStorageStatus() {
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+  const maxAttempts = 2;
+  let forceTokenRefresh = false;
 
-  const response = await fetch(`${apiBase}/api/storage/status`, {
-    headers: {
-      Authorization: `Bearer ${token}`
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const token = await getAuthToken(forceTokenRefresh);
+    forceTokenRefresh = false;
+
+    let response;
+    try {
+      response = await fetch(`${apiBase}/api/storage/status`, {
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+    } catch (netErr) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      const err = new Error(netErr?.message || 'Network error while checking Google Drive status.');
+      err.code = 'NETWORK_ERROR';
+      throw err;
     }
-  });
 
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
-    throw new Error(errorBody.error || `Failed to fetch storage status (${response.status})`);
+    if (response.status === 401 && attempt < maxAttempts - 1) {
+      forceTokenRefresh = true;
+      continue;
+    }
+    if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < maxAttempts - 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      continue;
+    }
+
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+      const err = new Error(errorBody.error || `Failed to fetch storage status (${response.status})`);
+      err.status = response.status;
+      err.statusCode = response.status;
+      err.code = errorBody.code || (response.status >= 500 ? 'DRIVE_TEMPORARY_ERROR' : undefined);
+      throw err;
+    }
+
+    return await response.json();
   }
-
-  return await response.json();
 }
 
 /**

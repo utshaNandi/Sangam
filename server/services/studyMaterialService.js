@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { getAdminFirestore } from '../config/firebaseAdmin.js';
 import { googleDriveService, isDemoDriveActive } from './googleDriveService.js';
 import {
@@ -9,7 +10,11 @@ import {
   isMatchingSection,
   isMatchingYear
 } from '../utils/academicMatchers.js';
-import { validatePdfBuffer } from '../utils/fileValidation.js';
+import {
+  validatePdfBuffer,
+  ALLOWED_STUDY_MATERIAL_TYPES,
+  BLOCKED_DANGEROUS_EXTENSIONS
+} from '../utils/fileValidation.js';
 import {
   FOLDER_CATEGORIES,
   classifyFolder,
@@ -933,7 +938,11 @@ export class StudyMaterialService {
     subjectId,
     department,
     year,
-    section
+    section,
+    limit = null,
+    offset = 0,
+    maxLiveChecks = 5,
+    freshnessWindowMs = 5 * 60 * 1000
   }) {
     const caller = await this.getValidatedUserProfile(callerUid);
     const role = (caller.role || '').toLowerCase();
@@ -988,22 +997,55 @@ export class StudyMaterialService {
       materials = materials.filter(m => m.isYearWide || isMatchingSection(m.section, section));
     }
 
-    // Verify Drive availability for Drive-backed items so deleted/trashed files are up to date
-    for (const m of materials) {
-      if (m.driveFileId && m.status !== 'unavailable') {
-        const availability = await this.verifyDriveFileAvailability(m.driveFileId, m.teacherUid);
-        if (!availability.accessible) {
-          if (availability.status === 'deleted' || availability.status === 'trashed') {
-            await this.reconcileStaleDrivePublications(m.driveFileId, availability.status, availability.reason);
-            m.isPublished = false;
-            m.status = 'unavailable';
-            m.availabilityStatus = availability.status;
-            m.unavailableReason = availability.reason;
-            m.unavailabilityDetectedAt = m.unavailabilityDetectedAt || new Date().toISOString();
-          }
-        }
-      }
+    // Sort descending by creation/update timestamp before applying bounded live checks & optional pagination
+    materials.sort((a, b) => {
+      const tA = new Date(a.updatedAt || a.createdAt || 0).getTime();
+      const tB = new Date(b.updatedAt || b.createdAt || 0).getTime();
+      return tB - tA;
+    });
 
+    const parsedOffset = Math.max(0, Number(offset) || 0);
+    const hasLimit = limit !== null && limit !== undefined && Number.isFinite(Number(limit)) && Number(limit) > 0;
+    const pageMaterials = hasLimit
+      ? materials.slice(parsedOffset, parsedOffset + Math.floor(Number(limit)))
+      : (parsedOffset > 0 ? materials.slice(parsedOffset) : materials);
+
+    // Bounded, freshness-aware live Drive availability verification (BE-009)
+    // Prevents unbounded sequential Drive API loops while never dropping history records.
+    const checkCap = Math.max(0, Math.min(Number(maxLiveChecks) || 0, 10));
+    const nowMs = Date.now();
+    const staleCandidates = [];
+    for (const m of pageMaterials) {
+      if (!m.driveFileId || m.status === 'unavailable') continue;
+      const lastVerifiedMs = m.lastVerifiedAt ? new Date(m.lastVerifiedAt).getTime() : 0;
+      if (lastVerifiedMs > 0 && nowMs - lastVerifiedMs < freshnessWindowMs) continue;
+      staleCandidates.push(m);
+      if (staleCandidates.length >= checkCap) break;
+    }
+
+    if (staleCandidates.length > 0) {
+      await Promise.all(staleCandidates.map(async (m) => {
+        try {
+          const availability = await this.verifyDriveFileAvailability(m.driveFileId, m.teacherUid);
+          if (!availability.accessible) {
+            if (availability.status === 'deleted' || availability.status === 'trashed') {
+              await this.reconcileStaleDrivePublications(m.driveFileId, availability.status, availability.reason);
+              m.isPublished = false;
+              m.status = 'unavailable';
+              m.availabilityStatus = availability.status;
+              m.unavailableReason = availability.reason;
+              m.unavailabilityDetectedAt = m.unavailabilityDetectedAt || new Date().toISOString();
+            }
+          } else {
+            m.lastVerifiedAt = new Date().toISOString();
+          }
+        } catch {
+          // Non-fatal: keep historical record visible even on transient Drive verification error
+        }
+      }));
+    }
+
+    for (const m of pageMaterials) {
       // Ensure download is strictly disabled for unavailable materials
       const isUnavailable = m.status === 'unavailable' || m.availabilityStatus === 'deleted' || m.availabilityStatus === 'trashed';
       m.isDownloadable = !isUnavailable && (m.isPublished === true || m.teacherUid === callerUid);
@@ -1044,14 +1086,7 @@ export class StudyMaterialService {
       }
     }
 
-    // Sort descending by creation/update timestamp
-    materials.sort((a, b) => {
-      const tA = new Date(a.updatedAt || a.createdAt || 0).getTime();
-      const tB = new Date(b.updatedAt || b.createdAt || 0).getTime();
-      return tB - tA;
-    });
-
-    return materials;
+    return pageMaterials;
   }
 
   /**
@@ -1657,10 +1692,38 @@ export class StudyMaterialService {
       }
       await this.assertNotPrivateSubmissionFile(newDriveId, callerUid);
       const meta = await driveService.getFileMetadata(newDriveId, accessToken);
-      if (!meta || meta.trashed || meta.mimeType === 'application/vnd.google-apps.folder') {
+      if (!meta || meta.trashed) {
         const err = new Error('The selected Drive file was not found.');
         err.statusCode = 404;
         err.code = 'FILE_NOT_FOUND';
+        throw err;
+      }
+      // SEC-005 / BE-008: Strictly block shortcuts, folders, dangerous extensions, and disallowed MIME types
+      const metaMime = String(meta.mimeType || '').toLowerCase().trim();
+      if (metaMime === 'application/vnd.google-apps.shortcut' || meta.shortcutDetails) {
+        const err = new Error('Google Drive shortcuts cannot be linked as study materials.');
+        err.statusCode = 400;
+        err.code = 'SHORTCUT_NOT_ALLOWED';
+        throw err;
+      }
+      if (metaMime === 'application/vnd.google-apps.folder') {
+        const err = new Error('Folders cannot be linked as study material files.');
+        err.statusCode = 400;
+        err.code = 'INVALID_FILE_TYPE';
+        throw err;
+      }
+      const ext = path.extname(String(meta.name || '').trim()).toLowerCase();
+      if (BLOCKED_DANGEROUS_EXTENSIONS.has(ext)) {
+        const err = new Error(`File type '${ext}' is not permitted for study materials.`);
+        err.statusCode = 400;
+        err.code = 'INVALID_FILE_TYPE';
+        throw err;
+      }
+      const allowedMimesForExt = ALLOWED_STUDY_MATERIAL_TYPES.get(ext);
+      if (!allowedMimesForExt || !allowedMimesForExt.has(metaMime)) {
+        const err = new Error('Selected replacement file type is not supported for study materials.');
+        err.statusCode = 400;
+        err.code = 'INVALID_FILE_TYPE';
         throw err;
       }
       updates.driveFileId = newDriveId;
@@ -2300,32 +2363,10 @@ export class StudyMaterialService {
       }
     }
 
-    // 6. Duplicate Publication Check for identical scope
-    const existingSnap = await db.collection('study_materials')
-      .where('driveFileId', '==', cleanDriveFileId)
-      .where('subjectId', '==', subject.id)
-      .where('teacherUid', '==', callerUid)
-      .get();
-
-    const alreadyPublishedForScope = existingSnap.docs.some(d => {
-      const data = d.data();
-      if (!data.isPublished) return false;
-      if (finalScope === 'year') {
-        return data.scope === 'year' || data.isYearWide;
-      }
-      return data.scope === 'section' && isMatchingSection(data.section, cleanSection);
-    });
-
-    if (alreadyPublishedForScope) {
-      const err = new Error(
-        `This Drive file is already published for ${finalScope === 'year' ? 'all sections (Year-Wide)' : `Section ${cleanSection}`}.`
-      );
-      err.statusCode = 409;
-      err.code = 'ALREADY_PUBLISHED';
-      throw err;
-    }
-
-    // 7. Persist study_materials document
+    // 6. Atomic Duplicate Publication Check & Persist (BE-007)
+    // Uses a deterministic lock doc in `study_material_pub_locks` inside a Firestore transaction
+    // so concurrent requests for the same file/subject/scope cannot create duplicate publications,
+    // while preserving distinct-section publications and republishing after unpublish/delete.
     const materialId = `mat_${crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '_' + crypto.randomBytes(4).toString('hex'))}`;
     const nowIso = new Date().toISOString();
     const finalTitle = (title && title.trim()) ? title.trim() : fileMeta.name;
@@ -2395,7 +2436,96 @@ export class StudyMaterialService {
       updatedAt: nowIso
     };
 
-    await db.collection('study_materials').doc(materialId).set(materialRecord);
+    const normScopeKey = finalScope === 'year'
+      ? 'ALL'
+      : String(cleanSection || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const lockKey = crypto
+      .createHash('sha256')
+      .update(`${callerUid}|${subject.id}|${cleanDriveFileId}|${finalScope}|${normScopeKey}`)
+      .digest('hex')
+      .slice(0, 40);
+    const lockRef = db.collection('study_material_pub_locks').doc(lockKey);
+    const matRef = db.collection('study_materials').doc(materialId);
+
+    const throwAlreadyPublished = () => {
+      const err = new Error(
+        `This Drive file is already published for ${finalScope === 'year' ? 'all sections (Year-Wide)' : `Section ${cleanSection}`}.`
+      );
+      err.statusCode = 409;
+      err.code = 'ALREADY_PUBLISHED';
+      throw err;
+    };
+
+    const checkExistingQueryDuplicate = async () => {
+      const existingSnap = await db.collection('study_materials')
+        .where('driveFileId', '==', cleanDriveFileId)
+        .where('subjectId', '==', subject.id)
+        .where('teacherUid', '==', callerUid)
+        .get();
+      return (existingSnap.docs || []).some((d) => {
+        const data = d.data();
+        if (!data?.isPublished || data.status === 'unavailable') return false;
+        if (finalScope === 'year') {
+          return data.scope === 'year' || data.isYearWide;
+        }
+        return data.scope === 'section' && isMatchingSection(data.section, cleanSection);
+      });
+    };
+
+    if (typeof db.runTransaction === 'function') {
+      await db.runTransaction(async (tx) => {
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap?.exists) {
+          const lockData = lockSnap.data() || {};
+          if (lockData.materialId) {
+            const linkedSnap = await tx.get(db.collection('study_materials').doc(lockData.materialId));
+            const linkedData = linkedSnap?.exists ? (linkedSnap.data() || {}) : null;
+            if (linkedData?.isPublished && linkedData.status !== 'unavailable') {
+              throwAlreadyPublished();
+            }
+          }
+        }
+        // Also check pre-existing study_materials docs created before lock rollout (zero migration)
+        if (await checkExistingQueryDuplicate()) {
+          throwAlreadyPublished();
+        }
+        tx.set(matRef, materialRecord);
+        tx.set(lockRef, {
+          lockKey,
+          materialId,
+          teacherUid: callerUid,
+          subjectId: subject.id,
+          driveFileId: cleanDriveFileId,
+          scope: finalScope,
+          section: cleanSection,
+          updatedAt: nowIso
+        });
+      });
+    } else {
+      // Production/staging database paths MUST NEVER silently downgrade to non-transactional writes
+      const isTestEnv = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
+      if (!isTestEnv) {
+        const err = new Error('Transactional database support is required to publish study materials safely.');
+        err.statusCode = 503;
+        err.code = 'TRANSACTION_REQUIRED';
+        throw err;
+      }
+      if (await checkExistingQueryDuplicate()) {
+        throwAlreadyPublished();
+      }
+      await matRef.set(materialRecord);
+      await lockRef.set({
+        lockKey,
+        materialId,
+        teacherUid: callerUid,
+        subjectId: subject.id,
+        driveFileId: cleanDriveFileId,
+        scope: finalScope,
+        section: cleanSection,
+        updatedAt: nowIso
+      });
+    }
+
     driveSyncCache.invalidateTeacher(callerUid);
 
     return materialRecord;

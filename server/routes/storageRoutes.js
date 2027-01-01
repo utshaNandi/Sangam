@@ -13,6 +13,7 @@ import { assertAccountActive, assertValidInstitution, assertStaffPreAuthorized }
 import { MAX_UPLOAD_SIZE_BYTES, LEGACY_MULTIPART_LIMITS, UPLOAD_PURPOSES, resolveUploadLimitBytes } from '../config/uploadLimits.js';
 import { parseClientRangeHeader, streamDriveResponse } from '../utils/streamResponse.js';
 import { validatePdfFile, cleanupTempFiles } from '../utils/fileValidation.js';
+import { getSafeErrorMessage } from '../utils/safeErrorResponse.js';
 import {
   isStagingEnvironment,
   isExplicitNonProdNonDemoProject,
@@ -612,6 +613,7 @@ export async function handleUploadAssignment(req, res) {
       dueDate,
       description,
       subject,
+      subjectId,
       checkSimilarity
     } = req.body || {};
 
@@ -631,6 +633,7 @@ export async function handleUploadAssignment(req, res) {
         dueDate,
         description,
         subject,
+        subjectId: subjectId ? String(subjectId).trim() : '',
         checkSimilarity: checkSimilarity === true || checkSimilarity === 'true'
       },
       idempotencyKey
@@ -655,7 +658,7 @@ export async function handleUploadAssignment(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Assignment upload failed.', statusCode)
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path
@@ -782,7 +785,7 @@ export async function handleUploadSubmission(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'SUBMISSION_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Submission upload failed.', statusCode)
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path

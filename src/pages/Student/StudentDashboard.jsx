@@ -2,8 +2,8 @@ import { useRef, useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Icons } from '../Teacher/Icons';
 import StudentCharacter from '../../components/student/StudentCharacter';
-import { assignments } from '../Teacher/mockData';
 import { fetchAnnouncements } from '../../services/announcementService.js';
+import { getStudentAssignments } from '../../services/storageService.js';
 import { 
   subscribeStudentAttendance, 
   transformRecordsToPeriodData, 
@@ -171,19 +171,43 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
   const announcementCount = liveAnnouncements.length;
   const latestAnnouncement = liveAnnouncements.length > 0 ? liveAnnouncements[0] : null;
 
-  // 2. Pending Assignments: match by section if assigned, otherwise preserve demo assignments
-  const matchedAssignments = section
-    ? assignments.filter(a => a.className === section || a.className.includes(section) || section.includes(a.className))
-    : assignments;
-  const studentAssignments = matchedAssignments.length > 0 ? matchedAssignments : assignments;
+  // 2. Live Assignments: fetched from authenticated GET /api/assignments (zero mock fallback)
+  const [liveAssignments, setLiveAssignments] = useState([]);
+
+  useEffect(() => {
+    let isMounted = true;
+    const loadAssignments = async () => {
+      if (!userProfile?.uid) {
+        if (isMounted) setLiveAssignments([]);
+        return;
+      }
+      try {
+        const res = await getStudentAssignments();
+        if (isMounted) {
+          setLiveAssignments(Array.isArray(res?.assignments) ? res.assignments : []);
+        }
+      } catch (err) {
+        if (isMounted) {
+          console.warn('[StudentDashboard] Failed to fetch assignments:', err?.message);
+          setLiveAssignments([]);
+        }
+      }
+    };
+    loadAssignments();
+    return () => {
+      isMounted = false;
+    };
+  }, [userProfile?.uid, section]);
+
+  const studentAssignments = liveAssignments;
   const pendingAssignmentsCount = studentAssignments.length;
 
   const pendingAssignments = studentAssignments.map(a => ({
     id: a.id,
     title: a.title,
-    subject: a.className,
+    subject: a.subject || a.section || section || '',
     dueDate: a.dueDate,
-    status: a.status,
+    status: a.status || 'Active',
     progress: 0
   }));
 

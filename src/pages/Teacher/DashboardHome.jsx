@@ -1,10 +1,10 @@
 import { useState, useMemo, useEffect } from 'react';
-import { get20Students, getAssignmentsForSection } from './TeacherViews';
 import { teacherProfile } from './mockData';
 import InteractiveDotCanvas from './InteractiveDotCanvas';
 import AcademicSpacesView from './AcademicSpacesView';
 import AnnouncementsPanel from './AnnouncementsPanel';
 import { fetchClassTimetable } from '../../services/timetableService.js';
+import { getStudentAssignments } from '../../services/storageService.js';
 import { useTimeGreeting } from '../../utils/greeting';
 
 // Maintainable Institute Holidays configuration
@@ -80,61 +80,56 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     return [];
   }, [allocations]);
 
-  // Derive sections directly from saved allocations
-  const allSections = useMemo(() => {
-    const list = [];
-    if (Array.isArray(allocations) && allocations.length > 0) {
-      allocations.forEach(alloc => {
-        if (alloc.department && alloc.year && alloc.section) {
-          list.push({
-            branch: alloc.department,
-            year: alloc.year,
-            section: alloc.section,
-            subject: alloc.subject || `${alloc.department} Core`
-          });
-        }
-      });
+  // Helper matching assignment dueDate (YYYY-MM-DD, ISO, or legacy "Oct 14") against a calendar day
+  const isDueOnDay = (dueDate, yearNum, monthIndex, dayNum) => {
+    if (!dueDate) return false;
+    const raw = String(dueDate).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
+      const [y, m, d] = raw.slice(0, 10).split('-').map(Number);
+      return y === yearNum && (m - 1) === monthIndex && d === dayNum;
     }
-    return list;
-  }, [allocations]);
+    const parts = raw.split(/\s+/);
+    const abbr = monthAbbrs[monthIndex];
+    return Boolean(abbr && parts.length >= 2 && parts[0].toLowerCase() === abbr.toLowerCase() && parseInt(parts[1], 10) === dayNum);
+  };
 
-  // Calculate Assignments
-  let pendingAssignmentsCount = 0;
+  // Fetch real assignments from authenticated GET /api/assignments (zero mock fabrication)
+  const [liveAssignments, setLiveAssignments] = useState([]);
+
+  useEffect(() => {
+    let isMounted = true;
+    const loadAssignments = async () => {
+      if (!userProfile?.uid) {
+        if (isMounted) setLiveAssignments([]);
+        return;
+      }
+      try {
+        const res = await getStudentAssignments();
+        if (isMounted) {
+          setLiveAssignments(Array.isArray(res?.assignments) ? res.assignments : []);
+        }
+      } catch (err) {
+        if (isMounted) {
+          console.warn('[DashboardHome] Failed to fetch assignments:', err?.message);
+          setLiveAssignments([]);
+        }
+      }
+    };
+    loadAssignments();
+    return () => { isMounted = false; };
+  }, [userProfile?.uid]);
+
   const allAssignments = useMemo(() => {
-    const collected = [];
-    allSections.forEach(sec => {
-      const sectionAssignments = getAssignmentsForSection(sec.branch, sec.year, sec.section);
-      sectionAssignments.forEach(a => {
-        collected.push(a);
-      });
-    });
-    return collected;
-  }, [allSections]);
-  allAssignments.forEach(a => {
-    if (a.status === 'Active') {
-      pendingAssignmentsCount++;
-    }
-  });
-  const recentAssignments = allAssignments.slice(0, 3);
-  recentAssignments.forEach(a => {
-    const parts = (a.className || '').split(' • ');
-    if (parts.length === 3) {
-      const yr = parts[0];
-      const br = parts[1];
-      const sc = parts[2];
-      const studentsForAssignment = get20Students(br, yr, sc);
-      let sub = 0;
-      studentsForAssignment.forEach(student => {
-        const seedStr = a.id + student.id;
-        let seed = 0;
-        for (let i = 0; i < seedStr.length; i++) seed += seedStr.charCodeAt(i);
-        if (seed % 2 !== 0) sub++;
-      });
-      a.submitted = sub;
-    } else {
-      a.submitted = 14;
-    }
-  });
+    return liveAssignments.map((a) => ({
+      ...a,
+      className: [a.year, a.department, a.section].filter(Boolean).join(' • '),
+      status: a.status || 'Active'
+    }));
+  }, [liveAssignments]);
+
+  const pendingAssignmentsCount = useMemo(() => {
+    return allAssignments.filter((a) => String(a.status || '').toLowerCase() !== 'closed').length;
+  }, [allAssignments]);
 
   // All allocated class timetable slots across the full week from Firestore
   const [allocatedClassSlots, setAllocatedClassSlots] = useState([]);
@@ -344,13 +339,10 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     });
 
     // 2. Assignment deadlines
-    const curMonthAbbr = monthAbbrs[monthIndex];
     let assignmentsCount = 0;
     let hasDeadline = false;
     allAssignments.forEach(a => {
-      if (!a.dueDate) return;
-      const parts = a.dueDate.trim().split(/\s+/);
-      if (parts.length >= 2 && parts[0].toLowerCase() === curMonthAbbr.toLowerCase() && parseInt(parts[1], 10) === dayNum) {
+      if (isDueOnDay(a.dueDate, year, monthIndex, dayNum)) {
         assignmentsCount++;
         hasDeadline = true;
       }
@@ -686,11 +678,8 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
     }
 
     // Assignment Deadlines
-    const curMonthAbbr = monthAbbrs[monthIndex];
     allAssignments.forEach((a, idx) => {
-      if (!a.dueDate) return;
-      const parts = a.dueDate.trim().split(/\s+/);
-      if (parts.length >= 2 && parts[0].toLowerCase() === curMonthAbbr.toLowerCase() && parseInt(parts[1], 10) === dayNum) {
+      if (isDueOnDay(a.dueDate, calendarDate.getFullYear(), monthIndex, dayNum)) {
         items.push({
           id: `assign-${a.id || idx}`,
           category: 'deadline',
@@ -702,7 +691,7 @@ export default function DashboardHome({ onNavigate, userProfile, allocations = [
           classInfo: a.className,
           location: 'Online Submission Portal',
           status: a.status || 'Active',
-          submissionInfo: `${a.submitted || 14}/20 Submissions`
+          submissionInfo: a.subject || 'Assignment'
         });
       }
     });

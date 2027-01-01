@@ -347,7 +347,8 @@ await mockDb.collection('users').doc('teacher_sarah').set({
     authorized: true
   });
 
-  // Active assignment
+  // Active assignment (deterministic relative future deadline: 30 days from current clock)
+  const activeDueDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   await mockDb.collection('assignments').doc('asg_active_dsa').set({
     id: 'asg_active_dsa',
     teacherUid: 'teacher_sarah',
@@ -356,7 +357,7 @@ await mockDb.collection('users').doc('teacher_sarah').set({
     department: 'CSE AI',
     year: '2nd Year',
     section: 'Sec C',
-    dueDate: '2026-12-31'
+    dueDate: activeDueDate
   });
 
   // 2. Setup mock Auth double
