@@ -388,6 +388,17 @@ router.get('/drive/files/:fileId/download', verifyFirebaseToken, handleStreamDri
  * Protected by verifyFirebaseToken.
  */
 router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
+  const wantsStream = String(req.headers.accept || '').toLowerCase().includes('application/x-ndjson');
+  let clientClosed = false;
+  const writeEvent = (payload) => {
+    if (!wantsStream || clientClosed || res.writableEnded || res.destroyed) return;
+    res.write(JSON.stringify(payload) + '\n');
+  };
+  if (wantsStream) {
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+  }
   try {
     const callerUid = req.userId;
     if (!callerUid) {
@@ -410,6 +421,14 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
       allowCourseworkSubtree
     } = req.body || {};
 
+    if (wantsStream) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+    }
+
     const material = await studyMaterialService.publishFromDriveFile({
       callerUid,
       callerEmail,
@@ -421,8 +440,20 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
       category,
       description,
       isYearWide,
-      allowCourseworkSubtree: Boolean(allowCourseworkSubtree)
+      allowCourseworkSubtree: Boolean(allowCourseworkSubtree),
+      onProgress: wantsStream ? (evt) => writeEvent({ type: 'stage', ...evt }) : null
     });
+
+    if (wantsStream) {
+      writeEvent({
+        type: 'result',
+        success: true,
+        message: 'Drive file published as study material successfully.',
+        material
+      });
+      if (!res.writableEnded && !res.destroyed) res.end();
+      return;
+    }
 
     return res.status(201).json({
       success: true,
@@ -432,9 +463,21 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
   } catch (error) {
     console.error('[StudyMaterialRoutes] Publish from Drive failed:', error.message);
     const statusCode = error.statusCode || 500;
+    const code = error.code || 'PUBLISH_FROM_DRIVE_FAILED';
+    if (wantsStream && res.headersSent) {
+      writeEvent({
+        type: 'error',
+        success: false,
+        statusCode,
+        code,
+        error: error.message
+      });
+      if (!res.writableEnded && !res.destroyed) res.end();
+      return;
+    }
     return res.status(statusCode).json({
       success: false,
-      code: error.code || 'PUBLISH_FROM_DRIVE_FAILED',
+      code,
       error: error.message
     });
   }

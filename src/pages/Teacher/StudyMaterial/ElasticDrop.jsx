@@ -5,7 +5,8 @@ import './elastic-drop.css';
 
 const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
 const now = () => performance.now();
-const REAL_MIN_MS = 1000;
+const REAL_MIN_MS = 1950;
+const MAX_FLIGHT_MS = 1040;
 const centerBar = r => {
   const vh = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : r.bottom;
   const bottomLimit = Math.min(r.bottom, vh);
@@ -163,10 +164,11 @@ export function useElasticDrop({
     say('Adding ' + file.name + ' to ' + opts.label);
 
     let last = -1;
+    let lastStageLabel = '';
     try {
       const result = await opts.add(file, {
         signal: controller.signal,
-        onProgress: (loaded, total) => {
+        onProgress: (loaded, total, meta) => {
           if (
             !alive() ||
             token.finished ||
@@ -178,11 +180,33 @@ export function useElasticDrop({
             return;
           }
           const p = clamp(loaded / total);
-          set(v => (v?.kind === 'moving' ? {...v, progress: p} : v));
-          const step = Math.floor(p * 10);
-          if (step !== last && step < 10) {
-            last = step;
-            say(file.name + ' ' + Math.floor(p * 100) + '%');
+          const stageLabel = typeof meta?.label === 'string' && meta.label.trim() ? meta.label.trim() : null;
+          const stageCompleted = Number.isFinite(meta?.completed) ? meta.completed : null;
+          const stageTotal = Number.isFinite(meta?.total) && meta.total > 0 ? meta.total : null;
+          set(v =>
+            v?.kind === 'moving'
+              ? {
+                  ...v,
+                  progress: p,
+                  stageLabel: stageLabel ?? v.stageLabel ?? null,
+                  stageCompleted: stageCompleted ?? v.stageCompleted ?? null,
+                  stageTotal: stageTotal ?? v.stageTotal ?? null,
+                }
+              : v
+          );
+          if (stageLabel && stageLabel !== lastStageLabel) {
+            lastStageLabel = stageLabel;
+            const stepInfo =
+              stageCompleted != null && stageTotal != null
+                ? ` (${stageCompleted}/${stageTotal} steps, ${Math.round(p * 100)}%)`
+                : ` (${Math.round(p * 100)}%)`;
+            say(file.name + ': ' + stageLabel + stepInfo);
+          } else {
+            const step = Math.floor(p * 10);
+            if (step !== last && step < 10) {
+              last = step;
+              say(file.name + ' ' + Math.floor(p * 100) + '%');
+            }
           }
         },
       });
@@ -202,7 +226,7 @@ export function useElasticDrop({
       // Keep the overlay mounted long enough for the wipe, check, badge, and three bubbles.
       const still = prefersReducedMotion();
       const confirmedAt = still ? done : Math.max(done, startedAt + REAL_MIN_MS);
-      const holdAfterConfirm = still ? 2200 : 200 + 3190;
+      const holdAfterConfirm = still ? 2200 : MAX_FLIGHT_MS + 3190;
       timer.current = setTimeout(() => {
         viewRef.current = null;
         set(null);
@@ -227,6 +251,16 @@ export function useElasticDrop({
       }
     }
   }
+
+  const isDragging = view?.kind === 'drag';
+  useLayoutEffect(() => {
+    const zEl = zone.current;
+    if (!zEl || !isDragging) return undefined;
+    zEl.classList.add('ed-cards-blur');
+    return () => {
+      zEl.classList.remove('ed-cards-blur');
+    };
+  }, [zone, isDragging]);
 
   const abort = useCallback(() => {
     if (job.current?.abortable && !job.current.finished) {

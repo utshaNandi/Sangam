@@ -69,8 +69,8 @@ export function buildStudyClassContext(group, userProfile) {
   const rawSection = group?.section || (path.length > 3 ? path[3] : '');
   const isYearWide = Boolean(
     group?.isYearWide ||
-      !rawSection ||
-      String(group?.scope || '').toLowerCase().includes('common')
+    !rawSection ||
+    String(group?.scope || '').toLowerCase().includes('common')
   );
   const section = isYearWide ? 'All Sections' : String(rawSection).trim();
   const id = [institution, department, year, isYearWide ? 'ALL' : section].join('|');
@@ -101,12 +101,8 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
   const resolveSubjectId = async () => {
     if (explicitSubjectId) return explicitSubjectId;
     if (!assignedSubjectsCache.length) {
-      try {
-        const res = await fetchMyAssignedSubjects();
-        assignedSubjectsCache = Array.isArray(res) ? res : (res?.subjects || []);
-      } catch {
-        assignedSubjectsCache = [];
-      }
+      const res = await fetchMyAssignedSubjects();
+      assignedSubjectsCache = Array.isArray(res) ? res : (res?.subjects || []);
     }
     const matching = assignedSubjectsCache.filter((entry) => {
       const sub = entry?.subject || entry;
@@ -276,7 +272,7 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       return { added, failed };
     },
 
-    async publish({ file, title, description }) {
+    async publish({ file, title, description, signal, onStage = null }) {
       if (!driveConnected) {
         throw new Error('Google Drive is not connected. Connect Google Drive in Settings before publishing.');
       }
@@ -285,9 +281,20 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       if (!cleanTitle || !file) {
         throw new Error('Choose a file and enter a title.');
       }
+      const isDriveLink = !(file.localBlob instanceof Blob);
+      if (isDriveLink && !explicitSubjectId && !assignedSubjectsCache.length && typeof onStage === 'function') {
+        try {
+          onStage({ stage: 'resolving_subject', label: 'Resolving subject', completed: 0, total: 8 });
+        } catch {
+          // Never let progress listener abort publishing
+        }
+      }
       const subjectId = await resolveSubjectId();
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
 
-      if (file.localBlob instanceof Blob) {
+      if (!isDriveLink) {
         return await uploadStudyMaterial({
           file: file.localBlob,
           title: cleanTitle,
@@ -313,6 +320,8 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
         category: 'Lecture Notes',
         isYearWide: Boolean(group.isYearWide),
         allowCourseworkSubtree: true,
+        signal,
+        onStage,
       });
     },
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { publishFromDriveFile } from '../../../services/studyMaterialService.js';
 import { useElasticDrop } from './ElasticDrop.jsx';
 import { FOLDER_COLORS } from './fileKind.js';
 import {
@@ -488,11 +489,12 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
       !group.isYearWide
   );
 
+  const effectiveSubjectId = subjectId ?? group.subjectId ?? null;
   const drop = useElasticDrop({
     scope: JSON.stringify([
       teacher.id,
       group.id,
-      subjectId ?? group.subjectId ?? null,
+      effectiveSubjectId,
       group.section,
       Boolean(group.isYearWide),
     ]),
@@ -502,12 +504,41 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
     enabled: canDirectDrop,
     files,
     materials,
-    add: async (file) => {
-      const material = await repo.publish({
-        file,
-        title: file.name.trim(),
-        description: '',
-      });
+    add: async (file, { signal, onProgress }) => {
+      let material;
+      const handleStage = (evt) => {
+        if (Number.isFinite(evt?.completed) && Number.isFinite(evt?.total) && evt.total > 0) {
+          onProgress(evt.completed, evt.total, {
+            label: evt.label,
+            completed: evt.completed,
+            total: evt.total,
+            unit: 'steps',
+          });
+        }
+      };
+      if (!(file.localBlob instanceof Blob) && effectiveSubjectId) {
+        material = await publishFromDriveFile({
+          subjectId: effectiveSubjectId,
+          driveFileId: file.id,
+          title: file.name.trim(),
+          description: '',
+          scope: group.isYearWide ? 'year' : 'section',
+          section: group.isYearWide ? null : group.section,
+          category: 'Lecture Notes',
+          isYearWide: Boolean(group.isYearWide),
+          allowCourseworkSubtree: true,
+          signal,
+          onStage: handleStage,
+        });
+      } else {
+        material = await repo.publish({
+          file,
+          title: file.name.trim(),
+          description: '',
+          signal,
+          onStage: file.localBlob instanceof Blob ? null : handleStage,
+        });
+      }
       if (!material) {
         throw new Error('Publication unconfirmed. Refresh before retrying.');
       }

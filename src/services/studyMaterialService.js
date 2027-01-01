@@ -475,7 +475,9 @@ export async function publishFromDriveFile({
   category = 'Lecture Notes',
   description = '',
   isYearWide,
-  allowCourseworkSubtree = false
+  allowCourseworkSubtree = false,
+  signal,
+  onStage = null
 } = {}) {
   if (!subjectId || typeof subjectId !== 'string' || !subjectId.trim()) {
     throw new Error('subjectId is required to publish from Google Drive.');
@@ -485,7 +487,26 @@ export async function publishFromDriveFile({
     throw new Error('driveFileId is required to publish from Google Drive.');
   }
 
+  const wantsStream = typeof onStage === 'function';
+  const emitStage = (evt) => {
+    if (!wantsStream) return;
+    try {
+      onStage(evt);
+    } catch {
+      // Never let progress listener break publish completion
+    }
+  };
+
+  if (wantsStream) {
+    emitStage({ stage: 'signing_in', label: 'Signing in', completed: 0, total: 8 });
+  }
   const token = await getAuthToken();
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  if (wantsStream) {
+    emitStage({ stage: 'token_ready', label: 'Verifying account', completed: 1, total: 8 });
+  }
   const apiBase = getApiBaseUrl();
 
   const bodyPayload = {
@@ -506,16 +527,78 @@ export async function publishFromDriveFile({
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        ...(wantsStream ? { 'Accept': 'application/x-ndjson' } : {})
       },
-      body: JSON.stringify(bodyPayload)
+      body: JSON.stringify(bodyPayload),
+      signal
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    if (netErr?.name === 'AbortError') throw netErr;
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
     await handleApiError(response, 'Failed to publish Drive file as study material.');
+  }
+
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  if (wantsStream && contentType.includes('application/x-ndjson') && response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalMaterial = null;
+    let sawSaved = false;
+
+    const handleLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const evt = JSON.parse(line);
+      if (evt.type === 'stage') {
+        if (evt.completed >= evt.total) sawSaved = true;
+        emitStage({
+          stage: evt.stage,
+          label: evt.label,
+          completed: evt.completed,
+          total: evt.total
+        });
+      } else if (evt.type === 'result') {
+        finalMaterial = evt.material;
+        if (!sawSaved) {
+          sawSaved = true;
+          emitStage({ stage: 'saved', label: 'Published', completed: 8, total: 8 });
+        }
+      } else if (evt.type === 'error') {
+        const err = new Error(evt.error || 'Failed to publish Drive file as study material.');
+        err.code = evt.code || 'API_ERROR';
+        err.statusCode = evt.statusCode || 500;
+        err.data = evt;
+        throw err;
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          handleLine(line);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) handleLine(buffer);
+    } finally {
+      reader.releaseLock?.();
+    }
+
+    if (!finalMaterial) {
+      throw new Error('Publication stream ended before confirmation. Check the section before retrying.');
+    }
+    return finalMaterial;
   }
 
   const data = await response.json();

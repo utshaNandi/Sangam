@@ -1794,8 +1794,19 @@ export class StudyMaterialService {
     description,
     isYearWide = false,
     allowCourseworkSubtree = false,
-    encryptionKey = null
+    encryptionKey = null,
+    onProgress = null
   }) {
+    const TOTAL_STAGES = 8;
+    const emitStage = (stage, label, completed) => {
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({ stage, label, completed, total: TOTAL_STAGES });
+        } catch {
+          // Never let progress reporting abort publishing
+        }
+      }
+    };
     if (!callerUid) {
       const err = new Error('Unauthorized: User identity could not be verified.');
       err.statusCode = 401;
@@ -1829,6 +1840,7 @@ export class StudyMaterialService {
 
     const cleanSubjectId = subjectId.trim();
     const cleanDriveFileId = driveFileId.trim();
+    emitStage('account_verified', 'Checking subject access', 2);
 
     // 1. Verify Teacher's Active Assignment for this subject
     const isAuthorized = await subjectService.verifyTeacherSubjectAuthorization(callerUid, cleanSubjectId);
@@ -1838,6 +1850,7 @@ export class StudyMaterialService {
       err.code = 'FORBIDDEN_SUBJECT';
       throw err;
     }
+    emitStage('subject_authorized', 'Loading subject', 3);
 
     // 2. Fetch subject document
     const db = this.getDb();
@@ -1849,6 +1862,7 @@ export class StudyMaterialService {
       throw err;
     }
     const subject = { id: subjectSnap.id, ...subjectSnap.data() };
+    emitStage('subject_loaded', 'Finding Drive folder', 4);
 
     // 3. Resolve Teacher's Subject Folder
     const folderRes = await subjectService.getOrCreateSubjectFolder({
@@ -1871,6 +1885,7 @@ export class StudyMaterialService {
       err.code = 'FOLDER_UNAVAILABLE';
       throw err;
     }
+    emitStage('folder_ready', 'Verifying Drive file', 5);
 
     // 4. Verify the file exists in Google Drive and belongs to this teacher's subject folder
     const driveService = this.getDriveService();
@@ -1897,6 +1912,7 @@ export class StudyMaterialService {
       err.code = 'UNAUTHORIZED_FILE_ACCESS';
       throw err;
     }
+    emitStage('drive_verified', 'Checking allocation & duplicates', 6);
 
     // 5. Scope & Allocation Validation
     const rawScope = (scope || (isYearWide ? 'year' : 'section') || '').trim().toLowerCase();
@@ -1971,6 +1987,7 @@ export class StudyMaterialService {
     }
 
     // 7. Persist study_materials document
+    emitStage('checks_passed', 'Saving publication', 7);
     const materialId = `mat_${crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '_' + crypto.randomBytes(4).toString('hex'))}`;
     const nowIso = new Date().toISOString();
     const finalTitle = (title && title.trim()) ? title.trim() : fileMeta.name;
@@ -2033,6 +2050,7 @@ export class StudyMaterialService {
     };
 
     await db.collection('study_materials').doc(materialId).set(materialRecord);
+    emitStage('saved', 'Published', 8);
 
     return materialRecord;
   }

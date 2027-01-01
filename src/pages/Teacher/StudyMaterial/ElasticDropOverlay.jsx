@@ -1,4 +1,4 @@
-import {useId, useLayoutEffect, useRef, useState} from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 
 const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
 const smooth = v => ((v = clamp(v)), v * v * (3 - 2 * v));
@@ -19,73 +19,11 @@ function defaultCenterBar(r) {
   };
 }
 
-// Slight minimum visual traversal so fast responses show gather-and-push (never delays the request).
-const REAL_MIN_MS = 1000;
-const FLIGHT_MS = 200;
-const FIRST_PASS_END = 1.14;
-const BEAT_DUR = 1.32;
-
-function pickFirstCatch() {
-  return clamp(0.48 + Math.random() * 0.16, 0.48, 0.64);
-}
-function pickBeatBase(idx) {
-  return clamp((idx % 2 === 0 ? 0.64 : 0.72) + Math.random() * 0.08, 0.62, 0.8);
-}
-function buildFirstKeys(cp) {
-  const pulled = Math.max(0.36, cp - 0.088);
-  const pushed = Math.min(0.95, Math.max(0.89, cp + 0.34));
-  return [
-    [0, 0],
-    [0.32, cp],
-    [0.42, cp + 0.01],
-    [0.56, pulled],
-    [0.76, pushed],
-    [0.9, 0.93],
-    [FIRST_PASS_END, 0.86],
-  ];
-}
-function buildBeatKeys(startPos, endBase) {
-  const pulled = Math.max(0.52, Math.min(startPos, endBase) - 0.12);
-  const pushed = Math.min(0.96, Math.max(0.91, endBase + 0.22));
-  return [
-    [0, startPos],
-    [0.16, startPos],
-    [0.42, pulled],
-    [0.62, pushed],
-    [0.96, 0.9],
-    [BEAT_DUR, endBase],
-  ];
-}
-const FIRST_GATHER = [
-  [0.32, 0],
-  [0.44, 0.42],
-  [0.56, 1],
-  [0.64, 0.25],
-  [0.72, 0],
-];
-const FIRST_PUSH = [
-  [0.52, 0],
-  [0.58, 0.75],
-  [0.66, 0.48],
-  [0.76, 1],
-  [0.88, 0.82],
-  [1.04, 0],
-];
-const BEAT_GATHER = [
-  [0.16, 0],
-  [0.3, 0.45],
-  [0.42, 1],
-  [0.5, 0.25],
-  [0.58, 0],
-];
-const BEAT_PUSH = [
-  [0.38, 0],
-  [0.44, 0.75],
-  [0.52, 0.48],
-  [0.62, 1],
-  [0.74, 0.8],
-  [0.92, 0],
-];
+// Slower, satisfying smooth glide pace matching StretchyPreview-v2/v3 (never delays real requests).
+const REAL_MIN_MS = 1950;
+const STALL_MS = 650;
+const INDET_WAIT_MS = 1200;
+const INDET_REST_POS = 0.45;
 
 // Shape-preserving cubic interpolation. Adjacent spans share a tangent.
 function curve(t, keys) {
@@ -142,8 +80,9 @@ const wipeEdge = [
   [0.38, -140],
 ];
 
-export function ElasticDropLayer({view, zone, section, label, review, abort, dismiss, centerBar = defaultCenterBar}) {
-  const [geom, setGeom] = useState(null);
+export function ElasticDropLayer({ view, zone, section, label, review, abort, dismiss, centerBar = defaultCenterBar }) {
+  const [c, setC] = useState(null);
+  const statusRef = useRef(null);
   useLayoutEffect(() => {
     const zEl = zone.current;
     const sEl = section.current || zEl;
@@ -152,15 +91,7 @@ export function ElasticDropLayer({view, zone, section, label, review, abort, dis
       const sRect = sEl.getBoundingClientRect();
       const zRect = zEl.getBoundingClientRect();
       const barRect = sRect.height > 0 ? sRect : zRect;
-      setGeom({
-        bar: centerBar(barRect),
-        backdrop: {
-          left: Math.max(0, sRect.left),
-          top: Math.max(0, sRect.top),
-          width: Math.max(0, sRect.width),
-          height: Math.max(0, sRect.height),
-        },
-      });
+      setC(centerBar(barRect));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -175,60 +106,54 @@ export function ElasticDropLayer({view, zone, section, label, review, abort, dis
     };
   }, [zone, section, centerBar]);
 
-  if (!geom) return null;
-  const {bar: c, backdrop} = geom;
+  if (!c) return null;
   const hintAbove = view.kind === 'drag' && view.point?.dy > 16;
 
   return (
-    <>
-      {backdrop.width > 0 && backdrop.height > 0 && (
-        <div
-          className="ed-backdrop"
-          aria-hidden="true"
-          style={{
-            left: backdrop.left,
-            top: backdrop.top,
-            width: backdrop.width,
-            height: backdrop.height,
-          }}
-        />
+    <div className="ed-layer" style={{ left: c.x, top: c.y, transform: 'scale(' + c.scale + ')' }}>
+      {view.text ? (
+        <button className="ed-note" onClick={dismiss} aria-label={view.text + ' Dismiss'}>
+          {view.text} ×
+        </button>
+      ) : (
+        <>
+          <Membrane view={view} statusRef={statusRef} />
+          {view.kind === 'drag' && (
+            <span
+              className="ed-hint"
+              style={hintAbove ? { top: -86 } : undefined}
+            >
+              {review ? 'Review for ' : 'Publish to '}
+              {label}
+              {review ? '' : ' - filename as title'}
+            </span>
+          )}
+          {view.kind === 'moving' && view.done === null && (
+            <span ref={statusRef} className="ed-status">
+              {view.stageTotal > 0 && view.stageLabel
+                ? `Step ${view.stageCompleted ?? 0}/${view.stageTotal} · ${view.stageLabel}`
+                : view.stageLabel || 'Linking Drive file…'}
+            </span>
+          )}
+          {abort && view.kind === 'moving' && view.done === null && (
+            <button className="ed-stop" onClick={abort}>
+              Cancel
+            </button>
+          )}
+        </>
       )}
-      <div className="ed-layer" style={{left: c.x, top: c.y, transform: 'scale(' + c.scale + ')'}}>
-        {view.text ? (
-          <button className="ed-note" onClick={dismiss} aria-label={view.text + ' Dismiss'}>
-            {view.text} ×
-          </button>
-        ) : (
-          <>
-            <Membrane view={view} />
-            {view.kind === 'drag' && (
-              <span
-                className="ed-hint"
-                style={hintAbove ? {top: -86} : undefined}
-              >
-                {review ? 'Review for ' : 'Publish to '}
-                {label}
-                {review ? '' : ' - filename as title'}
-              </span>
-            )}
-            {abort && view.kind === 'moving' && view.done === null && (
-              <button className="ed-stop" onClick={abort}>
-                Cancel
-              </button>
-            )}
-          </>
-        )}
-      </div>
-    </>
+    </div>
   );
 }
 
-export function Membrane({view}) {
+export function Membrane({ view, statusRef }) {
   const id = 'ed' + useId().replace(/[^a-zA-Z0-9]/g, '');
   const svg = useRef(null);
   const live = useRef(view);
+  const statusNodeRef = useRef(null);
   useLayoutEffect(() => {
     live.current = view;
+    statusNodeRef.current = statusRef?.current || null;
   });
 
   useLayoutEffect(() => {
@@ -241,14 +166,17 @@ export function Membrane({view}) {
     const reduced =
       typeof window !== 'undefined' && typeof window.matchMedia === 'function'
         ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : {matches: false};
+        : { matches: false };
 
     let previousStart;
     let raf;
     let prev = now();
     let travel = 0;
+    let glideTarget = 0;
     let vel = 0;
     let finishX;
+    let flightDurMs = 320;
+    let wasDone = false;
     let anchor = 0;
     let normal = -Math.PI / 2;
     let pull = 0;
@@ -265,12 +193,10 @@ export function Membrane({view}) {
     let landingAngle = 0;
     let lastProgVal = -1;
     let lastProgAt = 0;
+    let lastStatusText = '';
     let realStall = 0;
     let resumePulse = 0;
-    let lastBeatIdx = -1;
-    let beatStartPos = 0.86;
-    let beatEndBase = pickBeatBase(0);
-    let shuttleKeys = buildFirstKeys(pickFirstCatch());
+    let stalledFlag = false;
 
     function draw() {
       const t = now();
@@ -285,18 +211,18 @@ export function Membrane({view}) {
 
       if (previousStart !== v.at) {
         finishX = undefined;
-        travel = vel = 0;
+        flightDurMs = 320;
+        wasDone = false;
+        travel = glideTarget = vel = 0;
         previousStart = v.at;
         landing = wasDrag ? dragScale : 1;
         landingAngle = wasDrag ? -6 * (1 - engaged) : 0;
         lastProgVal = -1;
         lastProgAt = t;
+        lastStatusText = '';
         realStall = 0;
         resumePulse = 0;
-        lastBeatIdx = -1;
-        beatStartPos = 0.86;
-        beatEndBase = pickBeatBase(0);
-        shuttleKeys = buildFirstKeys(pickFirstCatch());
+        stalledFlag = false;
         if (drag) curveAmt = 1;
       }
       wasDrag = drag;
@@ -304,24 +230,28 @@ export function Membrane({view}) {
       const done = !drag && v.done != null;
       const isIndeterminate = !drag && v.progress == null && !v.pose;
       const minWaitMs = v.pose ? 0 : REAL_MIN_MS;
-      // Never delay the real operation; only allow a brief landing settle if server replied near-instantly.
+      // Never delay the real operation; keep a satisfying glide pace if server replied fast.
       const confirmedAt = done ? Math.max(v.done, v.at + minWaitMs) : Infinity;
-      const flightDur = FLIGHT_MS;
-      const flight = clamp((t - confirmedAt) / flightDur);
-      const s = done ? (still ? 3 : (t - confirmedAt - (v.pose ? 0 : flightDur)) / 1000) : -1;
+      if (t >= confirmedAt && finishX === undefined) {
+        finishX = clamp(travel);
+        const remaining = Math.max(0, 1 - finishX);
+        flightDurMs = v.pose ? 0 : Math.round(320 + remaining * 720);
+      }
+      const flight = flightDurMs > 0 ? clamp((t - confirmedAt) / flightDurMs) : (t >= confirmedAt ? 1 : 0);
+      const s = done ? (still ? 3 : (t - confirmedAt - (v.pose ? 0 : flightDurMs)) / 1000) : -1;
       const reset = still || !v.resetAt ? 0 : smooth((t - v.resetAt) / 610);
 
       // Clean, staggered, soft non-rigid entrance from below on drag start.
       const dragEnter = !drag || still
         ? 1
         : curve(age, [
-            [0, 0],
-            [0.09, 0.24],
-            [0.21, 0.78],
-            [0.33, 1.05],
-            [0.44, 0.988],
-            [0.55, 1],
-          ]);
+          [0, 0],
+          [0.09, 0.24],
+          [0.21, 0.78],
+          [0.33, 1.05],
+          [0.44, 0.988],
+          [0.55, 1],
+        ]);
       const enterY = drag && !still ? (1 - dragEnter) * 90 : 0;
       const enterPulse = drag && !still ? Math.sin(clamp(age / 0.44) * Math.PI) * (1 - clamp((age - 0.26) / 0.22)) : 0;
       const enterSX = 1 - 0.055 * enterPulse;
@@ -356,31 +286,70 @@ export function Membrane({view}) {
         anchor += (nearest - anchor) * blend;
       }
 
-      // Dynamic tracking of real progress stalls (unused for indeterminate Drive publishing).
+      // Track genuine processing stalls ONLY (never trigger amber or push/lunge during smooth movement).
       if (!drag && v.progress != null && !v.pose) {
         if (v.progress > lastProgVal + 0.002) {
-          if (realStall > 0.25) resumePulse = Math.max(resumePulse, Math.min(1, realStall));
+          if (lastProgVal >= 0 && stalledFlag) {
+            resumePulse = Math.max(resumePulse, Math.min(1, Math.max(0.75, realStall)));
+          }
           lastProgVal = v.progress;
           lastProgAt = t;
+          stalledFlag = false;
         }
-        const stalled = !done && v.progress > 0.04 && v.progress < 0.98 && t - lastProgAt > 300;
-        realStall += ((stalled ? 1 : 0) - realStall) * (1 - Math.exp(-dt * (stalled ? 6 : 10)));
-        resumePulse *= Math.exp(-dt * 5.2);
+        if (done && !wasDone && stalledFlag) {
+          resumePulse = Math.max(resumePulse, Math.min(1, Math.max(0.75, realStall)));
+          stalledFlag = false;
+        }
+        const stalled = !done && t - lastProgAt >= STALL_MS;
+        if (stalled) stalledFlag = true;
+        realStall += ((stalled ? 1 : 0) - realStall) * (1 - Math.exp(-dt * (stalled ? 5 : 9)));
+        resumePulse *= Math.exp(-dt * 3.8);
+      } else if (!drag && isIndeterminate) {
+        if (done && !wasDone && age * 1000 >= INDET_WAIT_MS) {
+          resumePulse = Math.max(resumePulse, 0.8);
+        }
+        resumePulse *= Math.exp(-dt * 3.8);
+      }
+      wasDone = done;
+
+      // Update compact status text with honest elapsed wait seconds only while actually waiting on a step.
+      const stNode = statusNodeRef.current;
+      if (stNode && !drag && !done) {
+        const waitMs = v.progress != null ? t - lastProgAt : age * 1000;
+        const waitSec = waitMs >= 1000 ? Math.floor(waitMs / 1000) : 0;
+        const base =
+          v.stageTotal > 0 && v.stageLabel
+            ? v.stageCompleted === 1 && waitMs >= 1000
+              ? `Step 1/${v.stageTotal} · Waiting for server`
+              : `Step ${v.stageCompleted ?? 0}/${v.stageTotal} · ${v.stageLabel}`
+            : waitMs >= 1000
+              ? 'Waiting for server'
+              : v.stageLabel || 'Linking Drive file…';
+        const nextText = waitSec >= 1 ? `${base} · ${waitSec}s` : base;
+        if (nextText !== lastStatusText) {
+          lastStatusText = nextText;
+          stNode.textContent = nextText;
+        }
       }
 
-      // Indeterminate Drive publishing: smooth forward glide -> gather/coil -> elastic push.
-      // When still waiting past the first push, press forward dynamically near the seal instead of rewinding to 0.
-      const shuttleTime = Math.max(0, age - 0.22);
-      const inFirstPass = shuttleTime < FIRST_PASS_END;
-      const beatIdx = inFirstPass ? -1 : Math.floor((shuttleTime - FIRST_PASS_END) / BEAT_DUR);
-      if (!drag && !inFirstPass && beatIdx !== lastBeatIdx) {
-        beatStartPos = lastBeatIdx < 0 ? 0.86 : beatEndBase;
-        beatEndBase = pickBeatBase(beatIdx);
-        shuttleKeys = buildBeatKeys(beatStartPos, beatEndBase);
-        lastBeatIdx = beatIdx;
+      // Real stage progress drives the file at a slower, satisfying glide pace.
+      // Indeterminate fallback settles calmly near center (0.45) with zero back-and-forth loop.
+      const waitHold = smooth((age - 0.22) / 0.8);
+      const goalTarget = drag
+        ? 0
+        : v.progress != null
+          ? done
+            ? 1
+            : Math.min(0.99, clamp(v.progress))
+          : INDET_REST_POS * waitHold;
+      if (drag) {
+        glideTarget = 0;
+      } else if (goalTarget > glideTarget) {
+        const pace = (done && goalTarget - glideTarget > 0.35 ? 0.72 : 0.56) + 0.32 * resumePulse;
+        glideTarget = Math.min(goalTarget, glideTarget + pace * dt);
+      } else {
+        glideTarget = goalTarget;
       }
-      const phaseTime = inFirstPass ? shuttleTime : (shuttleTime - FIRST_PASS_END) % BEAT_DUR;
-      const target = drag ? 0 : (v.progress ?? curve(phaseTime, shuttleKeys));
       for (let i = 0; i < 6; i++) {
         const h = dt / 6;
         pullV += (210 * (force - pull) - 21 * pullV) * h;
@@ -389,7 +358,7 @@ export function Membrane({view}) {
         leanVY += (165 * (targetLeanY - leanY) - 18 * leanVY) * h;
         leanX += leanVX * h;
         leanY += leanVY * h;
-        vel += (460 * (target - travel) - 32 * vel) * h;
+        vel += (140 * (glideTarget - travel) - 21 * vel) * h;
         travel += vel * h;
       }
 
@@ -409,78 +378,77 @@ export function Membrane({view}) {
       const entry = still
         ? 1
         : curve(age, [
-            [0, 0],
-            [0.06, 0.06],
-            [0.13, 0.34],
-            [0.22, 0.78],
-            [0.32, 1.018],
-            [0.42, 1],
-          ]);
-      if (t >= confirmedAt && finishX === undefined) finishX = clamp(travel);
+          [0, 0],
+          [0.06, 0.06],
+          [0.13, 0.34],
+          [0.22, 0.78],
+          [0.32, 1.018],
+          [0.42, 1],
+        ]);
       const pct = still
-        ? 0.5
+        ? (v.progress ?? 0.5)
         : (v.pose?.position ??
           (finishX !== undefined
             ? finishX + (1 - finishX) * smooth(flight)
-            : clamp(travel) * smooth((age - 0.2) / 0.22)));
-      const fileX = -88 + 175.5 * pct;
+            : clamp(travel) * smooth((age - 0.2) / 0.24)));
+      // Subtle elastic gather coil only while actually stalled (no back-and-forth oscillation).
+      const gatherPull = !still && !drag && !v.pose ? (isIndeterminate ? 0 : -realStall * 0.032 * (1 - flight)) : 0;
+      const fileX = -88 + 175.5 * clamp(pct + gatherPull);
 
-      // Gather & push curves modeled on StretchyPreview-v3 (distinct gather coil -> crisp forward push).
-      const gatherCurve = curve(phaseTime, inFirstPass ? FIRST_GATHER : BEAT_GATHER);
-      const pushCurve = curve(phaseTime, inFirstPass ? FIRST_PUSH : BEAT_PUSH);
-      const velBoost = clamp(vel * 0.42, 0, 0.9) * (1 - Number(done && s >= 0));
+      // Smooth calm contour during normal travel; gather & elastic push/lunge ONLY on real stalls and resumes.
+      const indetStalled = isIndeterminate && !done && age * 1000 >= INDET_WAIT_MS;
+      const indetBreath = indetStalled ? 0.22 + 0.16 * Math.sin((age - INDET_WAIT_MS / 1000) * 2.2) : 0;
       const pressure =
         still || drag
           ? 0
           : (v.pose?.compression ??
             (isIndeterminate
-              ? gatherCurve * (1 - smooth(s / 0.16))
-              : Math.max(realStall * 0.85, resumePulse * 0.55) * (1 - flight)));
+              ? indetBreath * (1 - smooth(s / 0.16))
+              : realStall * 0.78 * (1 - flight)));
       const stretch =
         still || drag
           ? 0
           : (v.pose?.stretch ??
             Math.max(
-              pressure * 0.92,
-              isIndeterminate ? pushCurve * (1 - smooth(s / 0.2)) : 0,
-              velBoost * 0.85,
+              pressure * 0.88,
+              resumePulse * 0.96 * (1 - smooth(s / 0.22)),
               bell(s + 0.052, 0.105) * Number(done)
             ));
       const wave =
         still || drag
           ? 0
           : curve(age, [
-              [0, 0],
-              [0.16, 0],
-              [0.28, 0.87],
-              [0.38, 0.62],
-              [0.48, 1.12],
-              [0.58, 1],
-            ]) * (1 - smooth(s / 0.32));
+            [0, 0],
+            [0.16, 0],
+            [0.28, 0.87],
+            [0.38, 0.62],
+            [0.48, 1.12],
+            [0.58, 1],
+          ]) * (1 - smooth(s / 0.32));
       const impact =
         still || drag
           ? 0
           : curve(age, [
-              [0.26, 0],
-              [0.35, 5.2],
-              [0.43, -1.8],
-              [0.52, 0],
-            ]);
+            [0.26, 0],
+            [0.35, 5.2],
+            [0.43, -1.8],
+            [0.52, 0],
+          ]);
       const finish = done && s >= 0;
       const rebound =
         drag || still
           ? 0
           : curve(age, [
-              [0.25, 0],
-              [0.34, -2.1],
-              [0.43, 0.45],
-              [0.52, 0],
-            ]);
+            [0.25, 0],
+            [0.34, -2.1],
+            [0.43, 0.45],
+            [0.52, 0],
+          ]);
       const half =
         (finish
           ? curve(s, widths)
           : baseHalf + (119.5 - baseHalf) * (1 - curveAmt) + 3.8 * engaged + impact + 4.6 * pressure) *
-          (1 - reset) +
+        (1 - reset) +
         119.5 * reset;
       const flatten = still ? 0 : bell(s - 1.8, 0.105);
       const radius =
@@ -504,12 +472,12 @@ export function Membrane({view}) {
       const bend = 9.5 * curveAmt;
       const shift = finish
         ? curve(s, [
-            [0, 2],
-            [0.07, 3.6],
-            [0.133, 2],
-            [0.2, 0.4],
-            [0.3, 0],
-          ])
+          [0, 2],
+          [0.07, 3.6],
+          [0.133, 2],
+          [0.2, 0.4],
+          [0.3, 0],
+        ])
         : 0;
       const contract = smooth((s - 0.89) / 0.18) * (1 - reset);
 
@@ -560,7 +528,9 @@ export function Membrane({view}) {
           const flowShift = clamp(vel * 8.5, -4, 11) * (1 - Number(finish));
           const shoulder = 36.8 - 2.8 * stretch - 4.2 * pressure;
           const top = (10.5 + 6.4 * stretch) * bell(q - flowShift * 0.55, shoulder, 3.2 - 0.7 * stretch);
-          const neck = pressure * 17.5 * bell(q + 38, 17);
+          // Keep trailing waist pinch on the flat top/bottom walls so it never dents the rounded left cap.
+          const waistMask = smooth((a + axis + 4) / 24);
+          const neck = pressure * 16.5 * bell(q + 38, 17) * waistMask;
           const offset = wave * (top - neck) * Math.abs(ny) ** 0.7;
           points.push([
             shift + a + nx * offset * 0.38 + ux * lift,
@@ -587,12 +557,12 @@ export function Membrane({view}) {
         ' ' +
         enterSY.toFixed(4) +
         ')';
-      attr('barBody', {transform: bodyTransform, style: 'opacity:' + shellIn.toFixed(3)});
-      attr('barTop', {transform: bodyTransform, style: 'opacity:' + shellIn.toFixed(3)});
-      attr('shell', {d: outer});
-      attr('mask', {d: inner});
-      attr('dash', {d: engaged > 0.01 ? outline(2.4) : outer, opacity: engaged});
-      attr('seam', {opacity: 0});
+      attr('barBody', { transform: bodyTransform, style: 'opacity:' + shellIn.toFixed(3) });
+      attr('barTop', { transform: bodyTransform, style: 'opacity:' + shellIn.toFixed(3) });
+      attr('shell', { d: outer });
+      attr('mask', { d: inner });
+      attr('dash', { d: engaged > 0.01 ? outline(2.4) : outer, opacity: engaged });
+      attr('seam', { opacity: 0 });
 
       const edge = curve(s, wipeEdge);
       attr('green', {
@@ -607,7 +577,7 @@ export function Membrane({view}) {
       // Curved baseline for "Drop to upload" following the subtle bend.
       const arcMidY = 20.5 + bend * 1.05;
       const arcEndY = 20.5 + bend * 0.25;
-      attr('arcPath', {d: 'M-88 ' + arcEndY.toFixed(2) + ' Q0 ' + arcMidY.toFixed(2) + ' 88 ' + arcEndY.toFixed(2)});
+      attr('arcPath', { d: 'M-88 ' + arcEndY.toFixed(2) + ' Q0 ' + arcMidY.toFixed(2) + ' 88 ' + arcEndY.toFixed(2) });
 
       // Centered circular cloud button during drag; glides left to become the upload icon on drop.
       const check = smooth((s - 0.466) / 0.067);
@@ -654,9 +624,9 @@ export function Membrane({view}) {
         stroke: edge < -88 && reset < 0.6 ? 'white' : '#171715',
         opacity: cloudOpacity.toFixed(3),
       });
-      attr('cloudArrow', {opacity: arrowFade.toFixed(3)});
+      attr('cloudArrow', { opacity: arrowFade.toFixed(3) });
 
-      attr('label', {opacity: drag ? lblIn.toFixed(3) : 0});
+      attr('label', { opacity: drag ? lblIn.toFixed(3) : 0 });
 
       const short = clamp(check * 3);
       const long = clamp((check * 3 - 1) / 2);
@@ -672,12 +642,12 @@ export function Membrane({view}) {
         'stroke-width': (2.26 - (0.68 * left) / 41) / tickSize,
         opacity: check * (1 - smooth(reset * 3)),
       });
-      attr('uploaded', {y: 6 + badgeY, opacity: smooth((s - 0.945) / 0.112) * (1 - smooth(reset * 3))});
+      attr('uploaded', { y: 6 + badgeY, opacity: smooth((s - 0.945) / 0.112) * (1 - smooth(reset * 3)) });
 
       // Upper-right rings in the clip at 8.0–8.83 s. Centers in local SVG units.
       function bubble(name, keys, end) {
         if (still || s <= keys[0][0] || s >= end) {
-          attr(name, {opacity: 0});
+          attr(name, { opacity: 0 });
           return;
         }
         const sample = k => curve(s, keys.map(a => [a[0], a[k]]));
@@ -731,8 +701,8 @@ export function Membrane({view}) {
         2.633
       );
 
-      attr('filename', {opacity: drag ? 0 : (still ? 1 : smooth((age - 0.36) / 0.16)) * (1 - smooth((s + 0.11) / 0.11))});
-      const start = v.origin || {dx: -88, dy: -80};
+      attr('filename', { opacity: drag ? 0 : (still ? 1 : smooth((age - 0.36) / 0.16)) * (1 - smooth((s + 0.11) / 0.11)) });
+      const start = v.origin || { dx: -88, dy: -80 };
       const fx = drag ? dx : fileX + (start.dx + 88) * (1 - entry);
       const fy = drag ? dy : start.dy * (1 - entry);
       const size = drag ? dragScale : 1 + (landing - 1) * (1 - entry);
@@ -753,18 +723,26 @@ export function Membrane({view}) {
         opacity: drag ? 1 : (1 - 0.44 * entry) * (1 - smooth((s + 0.055) / 0.112)),
       });
 
+      // Amber ONLY when genuinely stalled (or during post-stall push/lunge); smooth gray otherwise.
       const yellowCue =
         !still &&
         !finish &&
-        (isIndeterminate ? gatherCurve > 0.18 || pushCurve > 0.18 : pct > 0.65 || pressure > 0.18);
+        (isIndeterminate ? indetStalled || resumePulse > 0.18 : realStall > 0.22 || resumePulse > 0.18);
       const indicatorFill = finish ? '#178649' : yellowCue ? '#bf7900' : '#666561';
       attr('amount', {
         x: fileX,
         y: -53 - 5 * stretch,
-        opacity: drag ? 0 : (still ? 1 : smooth((age - 0.34) / 0.16)) * (1 - smooth((s - 0.086) / 0.11)),
+        opacity: drag ? 0 : (still ? 1 : smooth((age - 0.18) / 0.16)) * (1 - smooth((s - 0.086) / 0.11)),
         fill: indicatorFill,
       });
-      const value = v.progress == null ? '' : finish ? '100%' : Math.min(100, Math.round(v.progress * 100)) + '%';
+      // Display the actual dynamic reported stage percentage separately from smooth file motion.
+      const reportedPct = v.progress == null ? 0 : Math.min(99, Math.round(clamp(v.progress) * 100));
+      const value =
+        v.progress == null
+          ? ''
+          : finish
+            ? '100%'
+            : reportedPct + '%';
       if (parts.amount.textContent !== value) parts.amount.textContent = value;
 
       const dotsFade = 1 - smooth((s + 0.08) / 0.12);
@@ -773,7 +751,7 @@ export function Membrane({view}) {
         fill: indicatorFill,
         opacity: !drag && !value ? (still ? (finish ? 0 : 1) : entry * dotsFade) : 0,
       });
-      for (let i = 0; i < 3; i++) attr('dot' + i, {opacity: still ? 1 : 0.6 + 0.4 * Math.sin(age * 5 - i * 1.15)});
+      for (let i = 0; i < 3; i++) attr('dot' + i, { opacity: still ? 1 : 0.6 + 0.4 * Math.sin(age * 5 - i * 1.15) });
       raf = requestAnimationFrame(draw);
     }
 
