@@ -3212,6 +3212,7 @@ export class StudyMaterialService {
     fileSize,
     mimeType = 'application/octet-stream',
     parentId = null,
+    subjectId = undefined,
     relativePath = '',
     encryptionKey = null
   }) {
@@ -3243,8 +3244,18 @@ export class StudyMaterialService {
     const rootFolder = await driveService.getOrCreateCourseworkFolder(callerUid, encryptionKey);
     const accessToken = await driveService.getValidAccessToken(callerUid, encryptionKey);
 
+    const hasExplicitSubjectId = subjectId !== undefined && subjectId !== null;
+    const cleanSubjectId = hasExplicitSubjectId ? String(subjectId).trim() : '';
+    if (hasExplicitSubjectId && !cleanSubjectId) {
+      const err = new Error('A valid canonical subjectId is required for subject-scoped study material uploads.');
+      err.statusCode = 400;
+      err.code = 'MISSING_SUBJECT';
+      throw err;
+    }
+
     let targetFolderId = rootFolder.id;
     let publicParentId = null;
+    const hasNestedRelPath = String(relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
 
     if (parentId && String(parentId).trim() && String(parentId).trim() !== rootFolder.id) {
       const requestedParent = String(parentId).trim();
@@ -3268,17 +3279,23 @@ export class StudyMaterialService {
         err.code = 'PROTECTED_ASSIGNMENT_FOLDER';
         throw err;
       }
-      const hasNestedRelPath = String(relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
       if (targetCat === FOLDER_CATEGORIES.SYSTEM_SUBJECT && !hasNestedRelPath) {
         const subSnap = await this.getDb().collection('faculty_subject_folders')
           .where('teacherUid', '==', callerUid)
           .where('driveFolderId', '==', requestedParent)
           .get();
-        const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : null;
+        const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : cleanSubjectId || null;
         if (!resolvedSubId) {
           const err = new Error('Could not resolve authorized subject for this destination folder.');
           err.statusCode = 403;
           err.code = 'UNAUTHORIZED_FOLDER_ACCESS';
+          throw err;
+        }
+        const isAuth = await subjectService.verifyTeacherSubjectAuthorization(callerUid, resolvedSubId);
+        if (!isAuth) {
+          const err = new Error('Forbidden: You are not actively assigned to teach this subject.');
+          err.statusCode = 403;
+          err.code = 'FORBIDDEN_SUBJECT';
           throw err;
         }
         const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
@@ -3305,6 +3322,36 @@ export class StudyMaterialService {
         targetFolderId = requestedParent;
         publicParentId = requestedParent;
       }
+    } else if (cleanSubjectId && !hasNestedRelPath) {
+      // Subject-scoped modal attachment upload while left-pane Drive browser is at root:
+      // NEVER fall back silently to coursework root.
+      const isAuth = await subjectService.verifyTeacherSubjectAuthorization(callerUid, cleanSubjectId);
+      if (!isAuth) {
+        const err = new Error('Forbidden: You are not actively assigned to teach this subject.');
+        err.statusCode = 403;
+        err.code = 'FORBIDDEN_SUBJECT';
+        throw err;
+      }
+      const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
+        teacherUid: callerUid,
+        subjectId: cleanSubjectId,
+        encryptionKey
+      });
+      if (smRes?.status === 'deferred') {
+        const err = new Error('Google Drive is not connected. Please connect your Google Drive account in Settings.');
+        err.statusCode = 424;
+        err.code = 'DRIVE_NOT_CONNECTED';
+        throw err;
+      }
+      const smFolderId = smRes?.driveFolderId || smRes?.folderId || smRes?.id || '';
+      if (!smFolderId) {
+        const err = new Error('Managed Study Materials folder could not be provisioned in Google Drive.');
+        err.statusCode = 500;
+        err.code = 'FOLDER_UNAVAILABLE';
+        throw err;
+      }
+      targetFolderId = smFolderId;
+      publicParentId = smFolderId;
     }
 
     const rawRel = String(relativePath || '').replace(/\\/g, '/').trim();

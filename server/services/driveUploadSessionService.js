@@ -414,7 +414,11 @@ export class DriveUploadSessionService {
       }
       destinationFolderId = resolvedAsgFolderId;
     } else if (purpose === UPLOAD_PURPOSES.DRIVE_GENERAL) {
-      if (metadata.parentId) {
+      if (hasExplicitSubjectId && !subjectId) {
+        throw createHttpError(400, 'MISSING_SUBJECT', 'A valid canonical subjectId is required for subject-scoped study material uploads.');
+      }
+      const hasNestedRelPath = String(metadata.relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
+      if (metadata.parentId && String(metadata.parentId).trim() && String(metadata.parentId).trim() !== rootFolder.id) {
         const requestedParent = String(metadata.parentId).trim();
         const inSubtree = await driveService.isEntryInFolderSubtree(requestedParent, rootFolder.id, accessToken);
         if (!inSubtree) {
@@ -427,15 +431,18 @@ export class DriveUploadSessionService {
         if (destCat === FOLDER_CATEGORIES.SYSTEM_ASSIGNMENT) {
           throw createHttpError(403, 'PROTECTED_ASSIGNMENT_FOLDER', 'Forbidden: Cannot upload study material drafts into the managed Assignment folder.');
         }
-        const hasNestedRelPath = String(metadata.relativePath || '').replace(/\\/g, '/').trim().split('/').filter(Boolean).length > 1;
         if (destCat === FOLDER_CATEGORIES.SYSTEM_SUBJECT && !hasNestedRelPath) {
           const subSnap = await this.getDb().collection('faculty_subject_folders')
             .where('teacherUid', '==', callerUid)
             .where('driveFolderId', '==', requestedParent)
             .get();
-          const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : null;
+          const resolvedSubId = !subSnap?.empty ? (subSnap.docs[0]?.data?.()?.subjectId || null) : subjectId || null;
           if (!resolvedSubId) {
             throw createHttpError(403, 'UNAUTHORIZED_DESTINATION', 'Could not resolve authorized subject for this destination folder.');
+          }
+          const isAuth = await subjectService.verifyTeacherSubjectAuthorization(callerUid, resolvedSubId);
+          if (!isAuth) {
+            throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
           }
           const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
             teacherUid: callerUid,
@@ -453,6 +460,24 @@ export class DriveUploadSessionService {
         } else {
           destinationFolderId = requestedParent;
         }
+      } else if (subjectId && !hasNestedRelPath) {
+        const isAuth = await subjectService.verifyTeacherSubjectAuthorization(callerUid, subjectId);
+        if (!isAuth) {
+          throw createHttpError(403, 'FORBIDDEN_SUBJECT', 'Forbidden: You are not actively assigned to teach this subject.');
+        }
+        const smRes = await subjectService.getOrCreateStudyMaterialsFolder({
+          teacherUid: callerUid,
+          subjectId,
+          encryptionKey
+        });
+        if (smRes?.status === 'deferred') {
+          throw createHttpError(424, 'DRIVE_NOT_CONNECTED', 'Google Drive is not connected. Please connect your account in Settings.');
+        }
+        const smFolderId = smRes?.driveFolderId || smRes?.folderId || smRes?.id || '';
+        if (!smFolderId) {
+          throw createHttpError(500, 'FOLDER_UNAVAILABLE', 'Managed Study Materials folder could not be provisioned.');
+        }
+        destinationFolderId = smFolderId;
       }
       const rawRel = String(metadata.relativePath || '').replace(/\\/g, '/').trim();
       if (rawRel) {

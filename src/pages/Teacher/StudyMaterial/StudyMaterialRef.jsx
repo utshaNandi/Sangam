@@ -732,11 +732,10 @@ export default function StudyMaterialRef({
   };
 
   const handleUploadSingleForModal = async (file) => {
-    const { added, failed } = await repo.uploadFiles([file], here || null, false);
-    if (failed.length) throw (failed[0].rawError || new Error(failed[0].error || 'Upload failed.'));
-    if (added.length) onDriveMutated?.();
+    const uploaded = await repo.uploadMaterialFile(file);
+    if (uploaded) onDriveMutated?.();
     await refresh();
-    return added[0] || null;
+    return uploaded || null;
   };
 
   const handleGoBack = () => {

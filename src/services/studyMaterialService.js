@@ -858,6 +858,7 @@ export async function createDriveFolder({ name, parentId = null }) {
 export async function uploadDriveFile({
   file,
   parentId = null,
+  subjectId = null,
   relativePath = '',
   onProgress = null,
   onStatusChange = null,
@@ -872,6 +873,8 @@ export async function uploadDriveFile({
     error.statusCode = 413;
     throw error;
   }
+  const hasExplicitSubjectId = subjectId !== undefined && subjectId !== null;
+  const cleanSubjectId = hasExplicitSubjectId ? String(subjectId).trim() : '';
   const apiBase = getApiBaseUrl();
   if (shouldUseChunkedUpload(file.size)) {
     const chunked = await uploadFileChunked({
@@ -879,6 +882,7 @@ export async function uploadDriveFile({
       purpose: 'drive_general',
       metadata: {
         ...(parentId ? { parentId } : {}),
+        ...(hasExplicitSubjectId ? { subjectId: cleanSubjectId } : {}),
         ...(relativePath ? { relativePath } : {})
       },
       apiBase,
@@ -899,6 +903,7 @@ export async function uploadDriveFile({
   const formData = new FormData();
   formData.append('file', file, file.name || 'file');
   if (parentId) formData.append('parentId', parentId);
+  if (hasExplicitSubjectId) formData.append('subjectId', cleanSubjectId);
   if (relativePath) formData.append('relativePath', relativePath);
 
   onStatusChange?.('uploading');

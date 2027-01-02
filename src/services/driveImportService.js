@@ -299,7 +299,7 @@ export async function openOfficialGooglePicker(config, options = {}) {
         const tokenClient = oauth2.initTokenClient({
           client_id: config.clientId,
           scope: 'https://www.googleapis.com/auth/drive.file',
-          hint: config.expectedAccountEmail || undefined,
+          login_hint: config.expectedAccountEmail || undefined,
           callback: (resp) => {
             if (settled) return;
             if (resp?.error) {

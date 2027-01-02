@@ -456,7 +456,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
       maxSizeBytes: MAX_STUDY_MATERIAL_FILE_SIZE
     });
     const fileBuffer = await fs.promises.readFile(file.path);
-    const { parentId, relativePath } = req.body || {};
+    const { parentId, relativePath, subjectId } = req.body || {};
     const uploaded = await studyMaterialService.uploadDriveFile({
       callerUid: req.userId,
       fileBuffer,
@@ -464,6 +464,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
       fileSize: validated.fileSize,
       mimeType: validated.mimeType,
       parentId: parentId || null,
+      ...(subjectId !== undefined && subjectId !== null ? { subjectId: String(subjectId).trim() } : {}),
       relativePath: relativePath || ''
     });
     return res.status(201).json({ success: true, file: uploaded });
