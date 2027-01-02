@@ -2038,7 +2038,7 @@ export class GoogleDriveService {
       };
     }
 
-    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,trashed,parents,createdTime,modifiedTime`;
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,trashed,parents,createdTime,modifiedTime,appProperties,shared,capabilities(canMoveItemWithinDrive,canAddChildren,canEdit)`;
     const res = await driveFetch(
       url,
       { headers: { Authorization: `Bearer ${accessToken}` } },
@@ -2115,7 +2115,10 @@ export class GoogleDriveService {
       exists: !file.trashed,
       parents: file.parents || [],
       createdTime: file.createdTime,
-      modifiedTime: file.modifiedTime
+      modifiedTime: file.modifiedTime,
+      ...(file.appProperties ? { appProperties: file.appProperties } : {}),
+      ...(typeof file.shared === 'boolean' ? { shared: file.shared } : {}),
+      ...(file.capabilities ? { capabilities: file.capabilities } : {})
     };
   }
 

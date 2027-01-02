@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchMyAssignedSubjects } from '../../services/subjectService';
+import { ensureMySubjectFolders } from '../../services/subjectService';
 import {
   browseDriveTree,
   createDriveFolder,
@@ -34,6 +35,7 @@ import {
   buildStudyMaterialHandoffPayload
 } from '../../utils/studyMaterialHandoff';
 import { createDriveAutoSyncScheduler, createLatestRequestGuard } from '../../utils/driveRefreshCoordinator';
+import { handleSubjectPillSelection } from '../../utils/subjectFolderSelection';
 
 export default function FacultyDriveView({
   userProfile,
@@ -63,6 +65,17 @@ export default function FacultyDriveView({
   const lastUploadRef = useRef(null);
   const driveRequestGuardRef = useRef(createLatestRequestGuard());
   const autoSyncRef = useRef(null);
+  const ensureSubjectAttemptRef = useRef(new Set());
+  const isEnsuringSubjectRef = useRef(false);
+  const subjectClickGuardRef = useRef(createLatestRequestGuard());
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const isActiveRef = useRef(isActive);
   const prevIsActiveRef = useRef(isActive);
   const isConnectedRef = useRef(false);
@@ -472,6 +485,9 @@ export default function FacultyDriveView({
     if (activeUidRef.current !== uid) {
       activeUidRef.current = uid;
       driveRequestGuardRef.current.reset();
+      ensureSubjectAttemptRef.current.clear();
+      isEnsuringSubjectRef.current = false;
+      subjectClickGuardRef.current.reset();
       autoSyncRef.current?.dispose();
       setDriveTree({ rootFolderId: null, folders: [], files: [] });
       setCurrentFolderId(null);
@@ -911,13 +927,28 @@ export default function FacultyDriveView({
                   key={sub.id}
                   type="button"
                   onClick={() => {
-                    if (isUploading) return;
-                    setSelectedSubjectId(sub.id);
-                    const targetFid = resolveSubjectFolderId(sub);
-                    setCurrentFolderId(targetFid || null);
-                    setUploadError(null);
-                    setUploadSuccess(null);
-                    uploadTracker.reset();
+                    void handleSubjectPillSelection({
+                      sub,
+                      isUploading,
+                      currentUid,
+                      isConnected: Boolean(driveStatus?.connected),
+                      resolveSubjectFolderId,
+                      isMounted: () => isMountedRef.current,
+                      getActiveUid: () => activeUidRef.current,
+                      nextRequestId: () => subjectClickGuardRef.current.nextId(),
+                      isLatestRequest: (id) => subjectClickGuardRef.current.isLatest(id),
+                      ensureAttemptSet: ensureSubjectAttemptRef.current,
+                      isEnsuringRef: isEnsuringSubjectRef,
+                      ensureMySubjectFolders,
+                      loadDriveTree,
+                      setSelectedSubjectId,
+                      setCurrentFolderId,
+                      setAssignedSubjects,
+                      setUploadError,
+                      setUploadSuccess,
+                      setViewError,
+                      resetUploadTracker: uploadTracker.reset
+                    });
                   }}
                   className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center gap-2 border select-none ${
                     isSelected

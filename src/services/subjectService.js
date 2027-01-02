@@ -376,3 +376,32 @@ export async function fetchMyAssignedSubjects() {
   const data = await response.json();
   return data.assignments || [];
 }
+
+/**
+ * Triggers safe, idempotent, non-destructive subject folder reconciliation for the
+ * currently authenticated faculty member. Never moves legacy-root folders automatically.
+ *
+ * @returns {Promise<{ provisioned: Array<object>, deferred: Array<object>, errors: Array<object> }>}
+ */
+export async function ensureMySubjectFolders() {
+  const token = await getAuthToken();
+  const apiBase = getApiBaseUrl();
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/subjects/my-subjects/ensure-folders`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${token}`
+      }
+    });
+  } catch {
+    throw new Error('Unable to connect to the backend server to verify subject folders.');
+  }
+
+  if (!response.ok) {
+    await handleApiError(response, 'Failed to synchronize subject folders.');
+  }
+
+  return await response.json();
+}

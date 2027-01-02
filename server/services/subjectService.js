@@ -62,6 +62,7 @@ export class SubjectService {
     this.customDriveService = null;
     this.subjectFolderLocks = new Map();
     this.managedSubfolderLocks = new Map();
+    this.ensureTeacherLocks = new Map();
   }
 
   getDb() {
@@ -1149,15 +1150,35 @@ export class SubjectService {
         if (mappingSnap.exists) {
           const stored = mappingSnap.data();
           if (stored.driveFolderId && stored.status !== 'revoked') {
+            // F-06: Targeted cross-mapping collision check before reusing stored driveFolderId
+            const colSnap = await db.collection('faculty_subject_folders')
+              .where('driveFolderId', '==', stored.driveFolderId)
+              .get();
+            const hasForeignOwner = (colSnap?.docs || []).some((d) => {
+              const other = d.data() || {};
+              return other.teacherUid !== cleanTeacherUid || other.subjectId !== cleanSubjectId;
+            });
+            if (hasForeignOwner) {
+              const err = new Error('Stored Drive folder ID is already referenced by another subject or faculty mapping.');
+              err.statusCode = 409;
+              err.code = 'CONFLICTING_OWNERSHIP';
+              throw err;
+            }
+
             // Verify folder still exists in Google Drive and is not trashed
             let meta;
             try {
               meta = await driveService.getFileMetadata(stored.driveFolderId, accessToken);
             } catch (metaErr) {
-              // Fail closed on transient/auth errors — NEVER fall through and duplicate!
+              // Fail closed on transient/auth/permission/ambiguous errors — NEVER fall through and duplicate!
               if (
                 metaErr.code === 'GOOGLE_AUTH_REVOKED' ||
                 metaErr.statusCode === 401 ||
+                metaErr.code === 'DRIVE_ACCESS_DENIED' ||
+                metaErr.statusCode === 403 ||
+                metaErr.code === 'DRIVE_RESOURCE_GONE_UNCONFIRMED' ||
+                metaErr.statusCode === 410 ||
+                metaErr.ambiguous === true ||
                 metaErr.code === 'DRIVE_TEMPORARY_ERROR' ||
                 metaErr.statusCode === 429 ||
                 metaErr.statusCode >= 500 ||
@@ -1170,7 +1191,42 @@ export class SubjectService {
             }
 
             if (meta && !meta.trashed) {
-              // Folder exists and is active: sync name if subject was renamed
+              // Reject non-folder or conflicting appProperties ownership
+              if (meta.mimeType && meta.mimeType !== 'application/vnd.google-apps.folder') {
+                const err = new Error('Stored subject mapping does not reference a Google Drive folder.');
+                err.statusCode = 409;
+                err.code = 'CONFLICTING_OWNERSHIP';
+                throw err;
+              }
+              const metaRole = String(meta.appProperties?.sangamRole || '').trim();
+              const metaSubId = String(meta.appProperties?.subjectId || '').trim();
+              if ((metaRole && metaRole !== 'system_subject') || (metaSubId && metaSubId !== cleanSubjectId)) {
+                const err = new Error('Stored subject mapping conflicts with folder ownership metadata.');
+                err.statusCode = 409;
+                err.code = 'CONFLICTING_OWNERSHIP';
+                throw err;
+              }
+
+              // Parent verification: if Drive reports parents and current rootFolderId is NOT a parent,
+              // this folder resides under a legacy/alternate root. NEVER report active under current root,
+              // NEVER auto-move it, and NEVER create a duplicate folder!
+              const actualParents = Array.isArray(meta.parents)
+                ? meta.parents.filter((p) => typeof p === 'string' && p.trim())
+                : null;
+              if (actualParents !== null && actualParents.length > 0 && !actualParents.includes(rootFolderId)) {
+                return {
+                  status: 'legacy_root',
+                  isExisting: true,
+                  requiresMigrationApproval: true,
+                  driveFolderId: stored.driveFolderId,
+                  driveFolderName: meta.name || expectedFolderName,
+                  rootFolderId: stored.rootFolderId || actualParents[0],
+                  currentRootFolderId: rootFolderId,
+                  actualParents
+                };
+              }
+
+              // Folder exists under current root and is active: sync name if subject was renamed
               if (meta.name !== expectedFolderName) {
                 try {
                   await driveService.updateDriveFileName(stored.driveFolderId, expectedFolderName, accessToken);
@@ -1179,34 +1235,60 @@ export class SubjectService {
                 }
               }
 
-              const updatedDoc = {
-                ...stored,
-                driveFolderName: expectedFolderName,
-                subjectName: subject.name,
-                subjectCode: subject.code || '',
-                folderCategory: 'SYSTEM_SUBJECT',
-                status: 'active',
-                folderLockUntil: null,
-                lastSyncAttemptAt: nowIso,
-                lastSyncError: null,
-                updatedAt: nowIso
-              };
-              await mappingRef.set(updatedDoc, { merge: true });
+              const needsMetaUpdate =
+                stored.driveFolderName !== expectedFolderName ||
+                stored.subjectName !== subject.name ||
+                (stored.subjectCode || '') !== (subject.code || '') ||
+                stored.folderCategory !== 'SYSTEM_SUBJECT' ||
+                stored.rootFolderId !== rootFolderId ||
+                stored.status !== 'active' ||
+                Boolean(stored.folderLockUntil) ||
+                Boolean(stored.lastSyncError);
+
+              if (needsMetaUpdate) {
+                const updatedDoc = {
+                  ...stored,
+                  driveFolderName: expectedFolderName,
+                  subjectName: subject.name,
+                  subjectCode: subject.code || '',
+                  rootFolderId,
+                  folderCategory: 'SYSTEM_SUBJECT',
+                  status: 'active',
+                  folderLockUntil: null,
+                  folderLockToken: null,
+                  lastSyncAttemptAt: nowIso,
+                  lastSyncError: null,
+                  updatedAt: nowIso
+                };
+                await mappingRef.set(updatedDoc, { merge: true });
+              }
 
               return {
                 status: 'active',
                 isExisting: true,
                 driveFolderId: stored.driveFolderId,
                 driveFolderName: expectedFolderName,
-                rootFolderId: stored.rootFolderId || rootFolderId
+                rootFolderId
               };
             }
             // Definitively missing or trashed in Drive: safe to rediscover/recreate under lease
+            // Note: ambiguous 404 under drive.file for an existing mapping is preserved instead of duplicating
+            if (meta === null && stored.status === 'active') {
+              return {
+                status: 'inaccessible',
+                isExisting: true,
+                reason: 'FOLDER_NOT_VISIBLE_OR_MISSING',
+                driveFolderId: stored.driveFolderId,
+                rootFolderId: stored.rootFolderId || null,
+                currentRootFolderId: rootFolderId
+              };
+            }
             invalidatedFolderId = stored.driveFolderId;
           }
         }
 
-        // Cross-instance lease via Firestore transaction
+        // Cross-instance lease via Firestore transaction with unique lockToken ownership
+        const lockToken = crypto.randomUUID();
         let leaseAcquired = false;
         let waitAndRetry = false;
         if (typeof db.runTransaction === 'function') {
@@ -1230,6 +1312,7 @@ export class SubjectService {
                 subjectId: subject.id,
                 folderCategory: 'SYSTEM_SUBJECT',
                 folderLockUntil: now + 15000,
+                folderLockToken: lockToken,
                 updatedAt: new Date().toISOString()
               },
               { merge: true }
@@ -1263,6 +1346,31 @@ export class SubjectService {
         // We hold the lease: rediscover existing folder by name before creating
         try {
           const existingDriveFolder = await driveService.findFolderByName(rootFolderId, expectedFolderName, accessToken);
+          // Guard against adopting a conflicting/non-subject folder (e.g., user-created, different subjectId, or claimed by another mapping — F-06)
+          if (existingDriveFolder && existingDriveFolder.id) {
+            const candRole = String(existingDriveFolder.appProperties?.sangamRole || '').trim();
+            const candSubId = String(existingDriveFolder.appProperties?.subjectId || '').trim();
+            if ((candRole && candRole !== 'system_subject') || (candSubId && candSubId !== cleanSubjectId)) {
+              const conflictErr = new Error('A folder with the target subject name belongs to another role or subject.');
+              conflictErr.statusCode = 409;
+              conflictErr.code = 'CONFLICTING_OWNERSHIP';
+              throw conflictErr;
+            }
+            const candColSnap = await db.collection('faculty_subject_folders')
+              .where('driveFolderId', '==', existingDriveFolder.id)
+              .get();
+            const candForeign = (candColSnap?.docs || []).some((d) => {
+              const other = d.data() || {};
+              return other.teacherUid !== cleanTeacherUid || other.subjectId !== cleanSubjectId;
+            });
+            if (candForeign) {
+              const conflictErr = new Error('Candidate Drive folder is already claimed by another subject or faculty mapping.');
+              conflictErr.statusCode = 409;
+              conflictErr.code = 'CONFLICTING_OWNERSHIP';
+              throw conflictErr;
+            }
+          }
+
           const resolvedFolder = (existingDriveFolder && existingDriveFolder.id)
             ? { id: existingDriveFolder.id, isExisting: true }
             : await driveService.createSubfolder(
@@ -1294,12 +1402,37 @@ export class SubjectService {
             folderCategory: 'SYSTEM_SUBJECT',
             status: 'active',
             folderLockUntil: null,
+            folderLockToken: null,
             lastSyncAttemptAt: writeNow,
             lastSyncError: null,
             createdAt: mappingSnap.exists ? (mappingSnap.data().createdAt || writeNow) : writeNow,
             updatedAt: writeNow
           };
-          await mappingRef.set(mappingRecord, { merge: true });
+          if (typeof db.runTransaction === 'function') {
+            let committed = false;
+            await db.runTransaction(async (tx) => {
+              const snap = await tx.get(mappingRef);
+              const curr = snap.exists ? (snap.data() || {}) : {};
+              if (curr.folderLockToken !== lockToken && curr.driveFolderId && curr.status === 'active' && curr.driveFolderId !== invalidatedFolderId) {
+                return;
+              }
+              tx.set(mappingRef, mappingRecord, { merge: true });
+              committed = true;
+            });
+            if (!committed) {
+              const peerSnap = await mappingRef.get();
+              const peer = peerSnap.exists ? (peerSnap.data() || {}) : {};
+              return {
+                status: 'active',
+                isExisting: true,
+                driveFolderId: peer.driveFolderId || resolvedFolder.id,
+                driveFolderName: peer.driveFolderName || expectedFolderName,
+                rootFolderId: peer.rootFolderId || rootFolderId
+              };
+            }
+          } else {
+            await mappingRef.set(mappingRecord, { merge: true });
+          }
           driveSyncCache.invalidateTeacher(cleanTeacherUid);
 
           return {
@@ -1310,17 +1443,28 @@ export class SubjectService {
             rootFolderId: rootFolderId
           };
         } catch (provErr) {
+          // F-05: Safe transactional lock release — NEVER clear another worker's live lock!
           try {
-            await mappingRef.set(
-              {
-                folderLockUntil: null,
-                lastSyncAttemptAt: new Date().toISOString(),
-                lastSyncError: provErr.code || provErr.name || 'PROVISION_FAILED'
-              },
-              { merge: true }
-            );
+            if (typeof db.runTransaction === 'function') {
+              await db.runTransaction(async (tx) => {
+                const snap = await tx.get(mappingRef);
+                if (!snap.exists) return;
+                const curr = snap.data() || {};
+                if (curr.folderLockToken !== lockToken) return;
+                tx.set(
+                  mappingRef,
+                  {
+                    folderLockUntil: null,
+                    folderLockToken: null,
+                    lastSyncAttemptAt: new Date().toISOString(),
+                    lastSyncError: provErr.code || provErr.name || 'PROVISION_FAILED'
+                  },
+                  { merge: true }
+                );
+              });
+            }
           } catch {
-            // Ignore cleanup failure
+            // Ignore cleanup failure; lease will expire safely
           }
           throw provErr;
         }
@@ -1769,13 +1913,54 @@ export class SubjectService {
    * @param {string} [encryptionKey=null] - Optional encryption key override.
    * @returns {Promise<{ provisioned: Array<object>, deferred: Array<object>, errors: Array<object> }>}
    */
-  async ensureTeacherSubjectFolders(teacherUid, encryptionKey = null) {
+  async ensureTeacherSubjectFolders(teacherUid, encryptionKey = null, { enforceCooldown = false, cooldownMs = 10000 } = {}) {
     if (!teacherUid || typeof teacherUid !== 'string' || !teacherUid.trim()) {
       throw new Error('teacherUid is required.');
     }
     const cleanTeacherUid = teacherUid.trim();
+
+    // In-process coalescing for simultaneous requests on the same instance (F-08)
+    if (this.ensureTeacherLocks.has(cleanTeacherUid)) {
+      return await this.ensureTeacherLocks.get(cleanTeacherUid);
+    }
+
     const db = this.getDb();
 
+    // Durable cross-instance per-user cooldown (F-08; skipped after failures so transient retries work immediately)
+    if (enforceCooldown && typeof db.runTransaction === 'function') {
+      const intRef = db.collection('faculty_storage_integrations').doc(cleanTeacherUid);
+      let throttled = false;
+      let retryAfterMs = 0;
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(intRef);
+        if (!snap.exists) return;
+        const curr = snap.data() || {};
+        const now = Date.now();
+        const cooldownUntil = Number(curr.ensureFoldersCooldownUntil) || 0;
+        const lastHadErrors = Boolean(curr.ensureFoldersLastHadErrors);
+        if (!lastHadErrors && cooldownUntil > now) {
+          throttled = true;
+          retryAfterMs = cooldownUntil - now;
+          return;
+        }
+        tx.set(
+          intRef,
+          { ensureFoldersCooldownUntil: now + cooldownMs, ensureFoldersLastHadErrors: false },
+          { merge: true }
+        );
+      });
+      if (throttled) {
+        return {
+          throttled: true,
+          retryAfterMs,
+          provisioned: [],
+          deferred: [],
+          errors: []
+        };
+      }
+    }
+
+    const runTask = (async () => {
     const assignmentsSnap = await db.collection('teacher_subject_assignments')
       .where('teacherUid', '==', cleanTeacherUid)
       .where('status', '==', 'active')
@@ -1823,6 +2008,21 @@ export class SubjectService {
               { merge: true }
             );
           }
+        } else if (folderRes && (folderRes.status === 'legacy_root' || folderRes.status === 'inaccessible')) {
+          // Preserve existing driveFolderId untouched — never overwrite with null or create duplicates!
+          results.deferred.push({ subjectId, ...folderRes });
+          const targetStatus = folderRes.status === 'legacy_root' ? 'legacy_root' : 'inaccessible';
+          for (const item of matchingDocs) {
+            await db.collection('teacher_subject_assignments').doc(item.id).set(
+              {
+                driveFolderStatus: targetStatus,
+                driveFolderReason: folderRes.reason || (targetStatus === 'legacy_root' ? 'LEGACY_ROOT_RELOCATION_REQUIRED' : 'FOLDER_NOT_VISIBLE_OR_MISSING'),
+                lastSyncAttemptAt: syncNow,
+                updatedAt: syncNow
+              },
+              { merge: true }
+            );
+          }
         } else {
           results.deferred.push({ subjectId, ...folderRes });
           for (const item of matchingDocs) {
@@ -1853,7 +2053,27 @@ export class SubjectService {
       }
     }
 
+    // Mark cooldown error flag so transient failures allow immediate retry (F-08)
+    if (enforceCooldown && results.errors.length > 0 && typeof db.collection === 'function') {
+      try {
+        await db.collection('faculty_storage_integrations').doc(cleanTeacherUid).set(
+          { ensureFoldersCooldownUntil: 0, ensureFoldersLastHadErrors: true },
+          { merge: true }
+        );
+      } catch {
+        // Non-fatal
+      }
+    }
+
     return results;
+    })();
+
+    this.ensureTeacherLocks.set(cleanTeacherUid, runTask);
+    try {
+      return await runTask;
+    } finally {
+      this.ensureTeacherLocks.delete(cleanTeacherUid);
+    }
   }
 
   /**

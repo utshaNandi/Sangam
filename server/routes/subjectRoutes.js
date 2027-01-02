@@ -1,6 +1,9 @@
 import express from 'express';
 import { verifyFirebaseToken } from '../middleware/authMiddleware.js';
 import { subjectService } from '../services/subjectService.js';
+import { planTeacherSubjectFolderReconciliation } from '../services/subjectFolderReconciliationService.js';
+import { googleDriveService } from '../services/googleDriveService.js';
+import { assertAccountActive, assertStaffPreAuthorized, assertValidInstitution } from '../utils/accountAuthz.js';
 
 export const subjectRouter = express.Router();
 const router = subjectRouter;
@@ -109,6 +112,94 @@ router.get('/my-subjects', verifyFirebaseToken, async (req, res) => {
   } catch (error) {
     console.error('[SubjectRoutes] Failed to fetch teacher subjects:', error?.code || error?.name || 'TEACHER_SUBJECTS_FAILED');
     return sendSubjectError(res, error, 'TEACHER_SUBJECTS_FAILED', 'Failed to load assigned subjects. Please try again.');
+  }
+});
+
+/**
+ * Shared authorization guard for faculty self-scoped Drive folder endpoints (F-13).
+ */
+async function authorizeFacultyFolderCaller(req, res) {
+  const callerUid = req.userId;
+  if (!callerUid) {
+    res.status(401).json({
+      success: false,
+      error: 'Unauthorized: User identity could not be verified.'
+    });
+    return null;
+  }
+  const db = subjectService.getDb();
+  const userSnap = await db.collection('users').doc(callerUid).get();
+  if (!userSnap.exists) {
+    res.status(403).json({ success: false, code: 'USER_NOT_FOUND', error: 'Forbidden: User profile not found.' });
+    return null;
+  }
+  const userData = userSnap.data() || {};
+  assertAccountActive(userData);
+  assertValidInstitution(userData);
+  const role = String(userData.role || '').toLowerCase().trim();
+  if (role !== 'faculty' && role !== 'teacher' && role !== 'director') {
+    res.status(403).json({ success: false, code: 'FORBIDDEN_ROLE', error: 'Forbidden: Insufficient permissions.' });
+    return null;
+  }
+  await assertStaffPreAuthorized({
+    db,
+    email: userData.email || req.userEmail,
+    requestedRole: role === 'director' ? 'director' : 'faculty'
+  });
+  return { callerUid, db };
+}
+
+/**
+ * GET /api/subjects/my-subjects/folder-status
+ * Strictly read-only dry-run reconciliation status for the authenticated faculty member.
+ * Performs ZERO Google Drive or Firestore mutations and ZERO global collection scans (F-01).
+ */
+router.get('/my-subjects/folder-status', verifyFirebaseToken, async (req, res) => {
+  try {
+    const auth = await authorizeFacultyFolderCaller(req, res);
+    if (!auth) return;
+
+    const plan = await planTeacherSubjectFolderReconciliation({
+      db: auth.db,
+      driveService: googleDriveService,
+      teacherUid: auth.callerUid,
+      dryRun: true
+    });
+    res.set('Cache-Control', 'private, no-store');
+    return res.json({ success: true, plan });
+  } catch (error) {
+    console.error('[SubjectRoutes] Failed to inspect subject folder status:', error?.code || error?.name || 'FOLDER_STATUS_FAILED');
+    return sendSubjectError(res, error, 'FOLDER_STATUS_FAILED', 'Failed to inspect subject folder status.');
+  }
+});
+
+/**
+ * POST /api/subjects/my-subjects/ensure-folders
+ * Idempotent, non-destructive subject folder reconciliation for the authenticated faculty member ONLY.
+ * Never performs physical migration of legacy-root folders and never accepts a foreign teacherUid.
+ * Includes durable cross-instance per-user cooldown (F-08) and private no-store caching header (F-11).
+ */
+router.post('/my-subjects/ensure-folders', verifyFirebaseToken, async (req, res) => {
+  try {
+    const auth = await authorizeFacultyFolderCaller(req, res);
+    if (!auth) return;
+
+    res.set('Cache-Control', 'private, no-store');
+    const summary = await subjectService.ensureTeacherSubjectFolders(auth.callerUid, null, { enforceCooldown: true });
+    if (summary?.throttled) {
+      const retrySec = Math.max(1, Math.ceil((summary.retryAfterMs || 1000) / 1000));
+      res.set('Retry-After', String(retrySec));
+      return res.status(429).json({
+        success: false,
+        code: 'RECONCILE_COOLDOWN',
+        retryAfterMs: summary.retryAfterMs,
+        error: 'Subject folder synchronization recently completed. Please wait a moment before retrying.'
+      });
+    }
+    return res.json({ success: true, ...summary });
+  } catch (error) {
+    console.error('[SubjectRoutes] Failed to ensure subject folders:', error?.code || error?.name || 'ENSURE_FOLDERS_FAILED');
+    return sendSubjectError(res, error, 'ENSURE_FOLDERS_FAILED', 'Failed to synchronize subject folders.');
   }
 });
 
