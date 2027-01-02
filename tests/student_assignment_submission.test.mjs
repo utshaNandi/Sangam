@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -210,6 +211,21 @@ class MockDriveApi {
       return { exists: false, trashed: true };
     }
     return { exists: !folder.trashed, trashed: folder.trashed, name: folder.name };
+  }
+
+  async checkFolderSharingExposure(folderId) {
+    if (this.shouldFailAuth) {
+      const err = new Error('Google authorization has been revoked or expired.');
+      err.statusCode = 401;
+      err.code = 'GOOGLE_AUTH_REVOKED';
+      throw err;
+    }
+    return {
+      id: folderId,
+      shared: false,
+      permissions: [{ id: 'owner_1', type: 'user', role: 'owner' }],
+      inheritedPermissionsDisabled: false
+    };
   }
 
   async createFolder(name, accessToken) {
@@ -781,10 +797,16 @@ async function runAllTests() {
 
     assert.strictEqual(result.submission.teacherUid, 'teacher_sarah', 'Must match trusted assignment teacherUid');
 
-    // Verify uploaded file in mock drive is placed in teacher_sarah's coursework folder
+    // Verify uploaded file in mock drive is placed inside teacher_sarah's isolated PRIVATE_SUBMISSION hierarchy
     const uploadedFile = mockDrive.files.get(result.submission.driveFileId);
     assert.ok(uploadedFile, 'File must exist in Drive');
-    assert.strictEqual(uploadedFile.folderId, 'folder_sarah_coursework_101', 'Must be inside teacher folder');
+    const regSnap = await mockDb.collection('drive_folders').doc(uploadedFile.folderId).get();
+    assert.ok(regSnap.exists, 'Submission folder must be registered in drive_folders');
+    const regFolder = regSnap.data();
+    assert.strictEqual(regFolder.rootFolderId, 'folder_sarah_coursework_101', 'Must be rooted inside teacher coursework folder');
+    assert.strictEqual(regFolder.ownerTeacherUid, 'teacher_sarah', 'Must be owned by trusted assignment teacher');
+    assert.strictEqual(regFolder.folderCategory, 'PRIVATE_SUBMISSION', 'Must be classified PRIVATE_SUBMISSION');
+    assert.notStrictEqual(uploadedFile.folderId, 'folder_sarah_coursework_101', 'Must NOT be stored flat in master root');
   });
 
   console.log('\n--- SECTION 4: Idempotency, Concurrency & Failure Recovery ---');

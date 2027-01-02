@@ -10,23 +10,17 @@ import {
   verifyDemoBackendIdentity,
 } from './src/firebase/demoGuard.js'
 
-const ALLOWED_DEV_PROXY_TARGETS = new Set([
-  'http://localhost:3001',
-  'http://127.0.0.1:3001',
-  'https://esangam.vercel.app',
-])
+import {
+  assertSafeDevApiProxyTarget,
+  assertSafeLocalDevFirebaseConfig,
+  isStagingFrontendEnvironment,
+  assertValidStagingFrontendConfig,
+} from './src/firebase/localDevSafety.js'
 
-function resolveDevApiProxyTarget(env) {
-  const raw = (env.VITE_DEV_API_PROXY_TARGET || '').trim().replace(/\/$/, '')
-  if (!raw) {
-    return 'http://localhost:3001'
-  }
-  if (!ALLOWED_DEV_PROXY_TARGETS.has(raw)) {
-    throw new Error(
-      `Invalid VITE_DEV_API_PROXY_TARGET '${raw}'. Allowed targets: ${[...ALLOWED_DEV_PROXY_TARGETS].join(', ')}`
-    )
-  }
-  return raw
+function resolveDevApiProxyTarget(env, allowProductionOptIn = false) {
+  return assertSafeDevApiProxyTarget(env.VITE_DEV_API_PROXY_TARGET || '', {
+    allowProductionOptIn,
+  })
 }
 
 /**
@@ -151,15 +145,66 @@ export default defineConfig(({ mode, command }) => {
     }
   }
 
-  // Standard modes (`npm run dev`, `npm run build`) — unchanged existing behavior
-  // Load ONLY the explicit dev proxy variable — never read or expose backend secrets
-  const devProxyEnv = loadEnv(mode, process.cwd(), 'VITE_DEV_API_PROXY_TARGET')
-  const apiProxyTarget = resolveDevApiProxyTarget(devProxyEnv)
+  // Production / staging builds (`npm run build`)
+  if (command === 'build') {
+    const fileBuildEnv = loadEnv(mode, process.cwd(), '')
+    const validationEnv = {
+      ...fileBuildEnv,
+      ...process.env,
+    }
+    if (isStagingFrontendEnvironment(validationEnv)) {
+      assertValidStagingFrontendConfig(validationEnv)
+    }
+    return {
+      plugins: [react()],
+      build: {
+        outDir: 'dist',
+      },
+    }
+  }
+
+  // Ordinary local dev (`npm run dev`, port 5173) — FD-044 fail-closed by default.
+  // Never expose backend secrets to Vite client bundle; inspect only VITE_* + explicit opt-in flag.
+  const devEnv = loadEnv(mode, process.cwd(), 'VITE_')
+  const effectiveDevEnv = {
+    ...devEnv,
+    ...(process.env.VITE_DEV_API_PROXY_TARGET !== undefined
+      ? { VITE_DEV_API_PROXY_TARGET: process.env.VITE_DEV_API_PROXY_TARGET }
+      : {}),
+    ...(process.env.VITE_FIREBASE_PROJECT_ID !== undefined
+      ? { VITE_FIREBASE_PROJECT_ID: process.env.VITE_FIREBASE_PROJECT_ID }
+      : {}),
+    ...(process.env.VITE_FIREBASE_AUTH_DOMAIN !== undefined
+      ? { VITE_FIREBASE_AUTH_DOMAIN: process.env.VITE_FIREBASE_AUTH_DOMAIN }
+      : {}),
+    ...(process.env.VITE_FIREBASE_STORAGE_BUCKET !== undefined
+      ? { VITE_FIREBASE_STORAGE_BUCKET: process.env.VITE_FIREBASE_STORAGE_BUCKET }
+      : {}),
+    ...(process.env.VITE_ALLOW_PROD_IN_LOCAL_DEV !== undefined
+      ? { VITE_ALLOW_PROD_IN_LOCAL_DEV: process.env.VITE_ALLOW_PROD_IN_LOCAL_DEV }
+      : {}),
+    ...(process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV !== undefined
+      ? { SANGAM_ALLOW_PROD_IN_LOCAL_DEV: process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV }
+      : {}),
+  }
+  const allowProductionOptIn =
+    effectiveDevEnv.SANGAM_ALLOW_PROD_IN_LOCAL_DEV === 'true' ||
+    effectiveDevEnv.VITE_ALLOW_PROD_IN_LOCAL_DEV === 'true'
+
+  const apiProxyTarget = resolveDevApiProxyTarget(effectiveDevEnv, allowProductionOptIn)
+  assertSafeLocalDevFirebaseConfig(effectiveDevEnv, { allowProductionOptIn })
+
+  if (allowProductionOptIn) {
+    console.warn(
+      '[Sangam FD-044 Safety Warning] Explicit production opt-in is enabled in local dev (SANGAM_ALLOW_PROD_IN_LOCAL_DEV / VITE_ALLOW_PROD_IN_LOCAL_DEV). ' +
+      'Prefer `npm run dev:frontend` (http://127.0.0.1:5174) for all local testing.'
+    )
+  }
 
   return {
     plugins: [react()],
     server: {
-      host: true,
+      host: '127.0.0.1',
       port: 5173,
       proxy: {
         '/api': {

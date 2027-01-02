@@ -697,10 +697,15 @@ service cloud.firestore {
     //   - accountEmail: string (email of the connected Google/Microsoft account)
     //   - accountName: string (optional, display name on the provider)
     //   - status: string ('connected' | 'disconnected' | 'action_required' | 'error')
+    //   - googleAccountId: string (verified immutable Google account identifier)
+    //   - rootFolderId: string (canonical coursework root folder ID)
+    //   - connectionGeneration: number (monotonic generation counter)
     //   - encryptedAccessToken: string (AES-256-GCM cipher)
+    //   - accessTokenIv: string (hex-encoded 96-bit IV)
+    //   - accessTokenAuthTag: string (hex-encoded 128-bit GCM authentication tag)
     //   - encryptedRefreshToken: string (AES-256-GCM cipher)
-    //   - iv: string (hex-encoded initialization vector)
-    //   - authTag: string (hex-encoded GCM authentication tag)
+    //   - refreshTokenIv: string (hex-encoded 96-bit IV)
+    //   - refreshTokenAuthTag: string (hex-encoded 128-bit GCM authentication tag)
     //   - scope: string (space-delimited granted OAuth scopes)
     //   - tokenExpiresAt: string | number (expiry timestamp)
     //   - connectedAt: string (ISO-8601 timestamp)
@@ -729,10 +734,17 @@ service cloud.firestore {
     match /oauth_states/{stateId} { allow read, write: if false; }
     match /assignments/{assignmentId} { allow read, write: if false; }
     match /submissions/{submissionId} { allow read, write: if false; }
+    match /submissions/{submissionId}/version_history/{versionId} { allow read, write: if false; }
+    match /private_submission_file_refs/{refId} { allow read, write: if false; }
+    match /drive_upload_sessions/{sessionId} { allow read, write: if false; }
+    match /drive_import_jobs/{jobId} { allow read, write: if false; }
+    match /study_materials/{materialId} { allow read, write: if false; }
+    match /drive_folders/{folderId} { allow read, write: if false; }
     match /upload_idempotency/{keyId} { allow read, write: if false; }
     match /submission_idempotency/{keyId} { allow read, write: if false; }
     match /subjects/{subjectId} { allow read, write: if false; }
     match /teacher_subject_assignments/{assignmentId} { allow read, write: if false; }
     match /faculty_subject_folders/{folderId} { allow read, write: if false; }
+    match /reconciliation_locks/{lockId} { allow read, write: if false; }
   }
 }

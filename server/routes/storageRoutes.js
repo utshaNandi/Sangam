@@ -1,13 +1,25 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import express from 'express';
 import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
 import { googleDriveService, stateManager, isLocalDriveMutationsDisabled, isDemoDriveActive, getDemoDriveAdapter } from '../services/googleDriveService.js';
+import { driveSyncCache } from '../services/driveSyncCache.js';
+import { subjectService } from '../services/subjectService.js';
 import { normalizeInstitution } from '../utils/academicMatchers.js';
 import { assertAccountActive, assertValidInstitution, assertStaffPreAuthorized } from '../utils/accountAuthz.js';
-import { validatePdfFile, cleanupTempFiles, sanitizeHeaderFilename } from '../utils/fileValidation.js';
+import { MAX_UPLOAD_SIZE_BYTES, LEGACY_MULTIPART_LIMITS, UPLOAD_PURPOSES, resolveUploadLimitBytes } from '../config/uploadLimits.js';
+import { parseClientRangeHeader, streamDriveResponse } from '../utils/streamResponse.js';
+import { validatePdfFile, cleanupTempFiles } from '../utils/fileValidation.js';
+import { getSafeErrorMessage } from '../utils/safeErrorResponse.js';
+import {
+  isStagingEnvironment,
+  isExplicitNonProdNonDemoProject,
+  hasPositiveProductionIdentity,
+  resolveStagingFrontendUrl
+} from '../config/stagingIsolation.js';
 
 export const storageRouter = express.Router();
 export const assignmentRouter = express.Router();
@@ -115,23 +127,39 @@ router.get('/google/callback', async (req, res) => {
     });
   }
   const { code, state, error } = req.query;
-  let frontendUrl = isDemoDriveActive() ? 'http://127.0.0.1:5174' : process.env.FRONTEND_URL;
-  if (!frontendUrl && process.env.VERCEL) {
-    const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || 'esangam.vercel.app';
-    frontendUrl = `https://${prodHost}`;
-  } else if (!frontendUrl) {
-    frontendUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:5173';
+  let frontendUrl;
+  if (isDemoDriveActive()) {
+    frontendUrl = 'http://127.0.0.1:5174';
+  } else if (isStagingEnvironment(process.env)) {
+    frontendUrl = resolveStagingFrontendUrl(process.env);
+  } else {
+    frontendUrl = process.env.FRONTEND_URL;
+    if (!frontendUrl && process.env.VERCEL) {
+      if (!String(process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim() && !hasPositiveProductionIdentity(process.env)) {
+        return res.status(500).json({
+          success: false,
+          code: isExplicitNonProdNonDemoProject(process.env) ? 'STAGING_FRONTEND_URL_REQUIRED' : 'DEPLOYMENT_IDENTITY_REQUIRED',
+          error: 'Configuration error: FRONTEND_URL must be explicitly set (refusing fallback to esangam.vercel.app without positive production identity).'
+        });
+      }
+      const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || 'esangam.vercel.app';
+      frontendUrl = `https://${prodHost}`;
+    } else if (!frontendUrl) {
+      frontendUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:5173';
+    }
   }
 
-  // 1. Handle user cancellation or provider denial
+  // 1. Handle user cancellation or provider denial (FD-028: controlled code only)
   if (error) {
-    console.warn('[StorageRoutes] Google OAuth callback returned error:', error);
+    const safeErrorCode = String(error).toLowerCase() === 'access_denied' ? 'OAUTH_ACCESS_DENIED' : 'OAUTH_PROVIDER_ERROR';
+    console.warn('[StorageRoutes] Google OAuth callback returned provider error:', safeErrorCode);
     if (req.accepts('html')) {
-      return res.redirect(`${frontendUrl}/teacher?storage_status=error&error=${encodeURIComponent(error)}`);
+      return res.redirect(`${frontendUrl}/teacher?storage_status=error&error=${encodeURIComponent(safeErrorCode)}`);
     }
     return res.status(400).json({
       success: false,
-      error: `Google authorization denied: ${error}`
+      code: safeErrorCode,
+      error: 'Google authorization was denied or could not be completed.'
     });
   }
 
@@ -179,11 +207,17 @@ router.get('/google/callback', async (req, res) => {
       const userData = userSnap.exists ? (userSnap.data() || {}) : {};
       const accountEmail = userData.email || `${teacherUid}@sangam-demo.example.edu`;
       const accountName = userData.name || 'Demo Faculty (Mock Drive)';
-      getDemoDriveAdapter().connect(teacherUid, { accountEmail, accountName });
+      getDemoDriveAdapter().connect(teacherUid, {
+        accountEmail,
+        accountName,
+        googleAccountId: `mock_goog_${teacherUid}`
+      });
       const nowIso = new Date().toISOString();
-      await db.collection('faculty_storage_integrations').doc(teacherUid).set({
+      const intRef = db.collection('faculty_storage_integrations').doc(teacherUid);
+      const demoBasePayload = {
         facultyUid: teacherUid,
         provider: 'google',
+        googleAccountId: `mock_goog_${teacherUid}`,
         accountEmail,
         accountName,
         status: 'connected',
@@ -196,9 +230,39 @@ router.get('/google/callback', async (req, res) => {
         scope: 'mock-offline-drive-only',
         tokenExpiresAt: Date.now() + 24 * 60 * 60 * 1000,
         connectedAt: nowIso,
+        disconnectedAt: null,
         updatedAt: nowIso,
+        refreshLockOwner: null,
+        refreshLockGeneration: null,
+        refreshLockUntil: null,
         lastError: null
-      }, { merge: true });
+      };
+      if (typeof db.runTransaction === 'function') {
+        await db.runTransaction(async (transaction) => {
+          const existingSnap = await transaction.get(intRef);
+          const existing = existingSnap.exists ? (existingSnap.data() || {}) : null;
+          transaction.set(
+            intRef,
+            { ...demoBasePayload, connectionGeneration: (Number(existing?.connectionGeneration) || 0) + 1 },
+            { merge: true }
+          );
+        });
+      } else {
+        const existingSnap = await intRef.get();
+        const existing = existingSnap.exists ? (existingSnap.data() || {}) : null;
+        await intRef.set(
+          { ...demoBasePayload, connectionGeneration: (Number(existing?.connectionGeneration) || 0) + 1 },
+          { merge: true }
+        );
+      }
+      driveSyncCache.invalidateTeacher(teacherUid);
+
+      try {
+        await googleDriveService.getOrCreateCourseworkFolder(teacherUid);
+        await subjectService.ensureTeacherSubjectFolders(teacherUid);
+      } catch (provErr) {
+        console.warn('[StorageRoutes] Demo folder provisioning warning:', provErr?.code || provErr?.name || 'PROVISION_FAILED');
+      }
 
       if (req.accepts('html')) {
         return res.redirect(`${frontendUrl}/teacher?storage_status=connected&provider=google`);
@@ -234,10 +298,42 @@ router.get('/google/callback', async (req, res) => {
     // 5. Fetch verified Google user profile directly from Google API
     const profile = await googleDriveService.fetchUserProfile(tokens.access_token);
 
-    // 6. Encrypt tokens and save integration metadata in Firestore
+    // 6. Encrypt tokens and save integration metadata in Firestore (enforces googleAccountId binding)
     await googleDriveService.saveIntegration(teacherUid, { tokens, profile });
 
-    console.log(`[StorageRoutes] Successfully connected Google Drive for teacher: ${teacherUid} (${profile.email})`);
+    // 6b. Automatically provision canonical 'Sangam coursework' master folder + pre-assigned subject folders
+    // (non-fatal retryable state on transient failure; valid credentials remain intact)
+    try {
+      await googleDriveService.getOrCreateCourseworkFolder(teacherUid);
+      try {
+        await subjectService.ensureTeacherSubjectFolders(teacherUid);
+      } catch (subProvError) {
+        console.warn(
+          '[StorageRoutes] Subject folder provisioning deferred:',
+          subProvError?.code || subProvError?.name || 'SUBJECT_PROVISION_FAILED'
+        );
+      }
+    } catch (provError) {
+      console.warn(
+        '[StorageRoutes] Master folder provisioning deferred:',
+        provError?.code || provError?.name || 'PROVISION_FAILED'
+      );
+      try {
+        const db = googleDriveService.getDb();
+        await db.collection('faculty_storage_integrations').doc(teacherUid).set(
+          {
+            rootFolderStatus: 'pending_retry',
+            rootFolderLastError: 'MASTER_FOLDER_PROVISIONING_RETRYABLE',
+            updatedAt: new Date().toISOString()
+          },
+          { merge: true }
+        );
+      } catch {
+        // Ignore retry-flag persistence warning; credentials remain valid
+      }
+    }
+
+    console.log(`[StorageRoutes] Successfully connected Google Drive for teacher: ${teacherUid}`);
 
     // 7. Redirect back to Sangam frontend with status flag
     if (req.accepts('html')) {
@@ -250,13 +346,27 @@ router.get('/google/callback', async (req, res) => {
       accountEmail: profile.email
     });
   } catch (exchangeError) {
-    console.error('[StorageRoutes] OAuth exchange failed:', exchangeError.message);
+    const errCode = exchangeError?.code || 'OAUTH_EXCHANGE_FAILED';
+    const statusCode = Number.isInteger(exchangeError?.statusCode) ? exchangeError.statusCode : 500;
+    const correlationId = crypto.randomBytes(6).toString('hex');
+    console.error(`[StorageRoutes] OAuth exchange failed [${correlationId}]:`, errCode);
+
+    // FD-028: Never reflect raw provider errors, emails, IDs, or tokens in redirects or JSON
+    const isIdentityError = errCode === 'GOOGLE_ACCOUNT_MISMATCH' || errCode === 'MISSING_GOOGLE_ACCOUNT_ID';
+    const safeClientMessage = isIdentityError
+      ? exchangeError.message
+      : 'Google Drive connection could not be completed. Please try again.';
+
     if (req.accepts('html')) {
-      return res.redirect(`${frontendUrl}/teacher?storage_status=error&error=${encodeURIComponent(exchangeError.message)}`);
+      return res.redirect(
+        `${frontendUrl}/teacher?storage_status=error&error=${encodeURIComponent(errCode)}`
+      );
     }
-    return res.status(500).json({
+    return res.status(statusCode).json({
       success: false,
-      error: `OAuth exchange failed: ${exchangeError.message}`
+      code: errCode,
+      correlationId,
+      error: safeClientMessage
     });
   }
 });
@@ -268,6 +378,7 @@ router.get('/google/callback', async (req, res) => {
  * Strictly avoids exposing any tokens, ciphertext, or keys.
  */
 router.get('/status', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const teacherUid = req.userId;
     const record = await googleDriveService.getIntegration(teacherUid);
@@ -303,10 +414,11 @@ router.get('/status', verifyFirebaseToken, async (req, res) => {
       folderReady: Boolean(record.rootFolderId)
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to fetch storage status:', error.message);
+    console.error('[StorageRoutes] Failed to fetch storage status:', error?.code || error?.name || 'STATUS_FETCH_FAILED');
     return res.status(500).json({
       success: false,
-      error: error.message
+      code: 'STATUS_FETCH_FAILED',
+      error: 'Failed to load storage connection status. Please try again.'
     });
   }
 });
@@ -402,10 +514,11 @@ router.post('/disconnect', verifyFirebaseToken, async (req, res) => {
       message: result.message
     });
   } catch (error) {
-    console.error('[StorageRoutes] Failed to disconnect storage:', error.message);
+    console.error('[StorageRoutes] Failed to disconnect storage:', error?.code || error?.name || 'DISCONNECT_FAILED');
     return res.status(500).json({
       success: false,
-      error: error.message
+      code: 'DISCONNECT_FAILED',
+      error: 'Failed to disconnect Google Drive. Please try again.'
     });
   }
 });
@@ -425,9 +538,10 @@ try {
   // Gracefully handle read-only environments
 }
 
-export const MAX_ASSIGNMENT_FILE_SIZE = parseInt(
-  process.env.MAX_ASSIGNMENT_FILE_SIZE || `${15 * 1024 * 1024}`,
-  10
+export const MAX_ASSIGNMENT_FILE_SIZE = resolveUploadLimitBytes(
+  'MAX_ASSIGNMENT_FILE_SIZE',
+  LEGACY_MULTIPART_LIMITS[UPLOAD_PURPOSES.ASSIGNMENT],
+  MAX_UPLOAD_SIZE_BYTES
 );
 
 const assignmentMulter = multer({
@@ -499,6 +613,7 @@ export async function handleUploadAssignment(req, res) {
       dueDate,
       description,
       subject,
+      subjectId,
       checkSimilarity
     } = req.body || {};
 
@@ -518,6 +633,7 @@ export async function handleUploadAssignment(req, res) {
         dueDate,
         description,
         subject,
+        ...(subjectId !== undefined && subjectId !== null ? { subjectId: String(subjectId).trim() } : {}),
         checkSimilarity: checkSimilarity === true || checkSimilarity === 'true'
       },
       idempotencyKey
@@ -542,7 +658,7 @@ export async function handleUploadAssignment(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Assignment upload failed.', statusCode)
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path
@@ -561,9 +677,10 @@ try {
   // Gracefully handle read-only environments
 }
 
-export const MAX_SUBMISSION_FILE_SIZE = parseInt(
-  process.env.MAX_SUBMISSION_FILE_SIZE || process.env.MAX_ASSIGNMENT_FILE_SIZE || `${15 * 1024 * 1024}`,
-  10
+export const MAX_SUBMISSION_FILE_SIZE = resolveUploadLimitBytes(
+  'MAX_SUBMISSION_FILE_SIZE',
+  resolveUploadLimitBytes('MAX_ASSIGNMENT_FILE_SIZE', LEGACY_MULTIPART_LIMITS[UPLOAD_PURPOSES.SUBMISSION], MAX_UPLOAD_SIZE_BYTES),
+  MAX_UPLOAD_SIZE_BYTES
 );
 
 const submissionMulter = multer({
@@ -668,7 +785,7 @@ export async function handleUploadSubmission(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'SUBMISSION_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Submission upload failed.', statusCode)
     });
   } finally {
     // Guaranteed temporary file cleanup on every success and failure path
@@ -682,6 +799,9 @@ export async function handleUploadSubmission(req, res) {
  * Retrieves all submissions created by the authenticated student.
  */
 export async function handleGetStudentSubmissions(req, res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
   try {
     const studentUid = req.userId;
     if (!studentUid) {
@@ -780,6 +900,7 @@ export async function handleGetAssignments(req, res) {
  * and streams the binary to the client without exposing tokens.
  */
 export async function handleDownloadAssignmentFile(req, res) {
+  const abortController = new AbortController();
   try {
     const userId = req.userId;
     const { assignmentId } = req.params;
@@ -798,22 +919,42 @@ export async function handleDownloadAssignmentFile(req, res) {
       });
     }
 
-    const { fileBuffer, fileName, mimeType } = await googleDriveService.getAssignmentFile(
+    const parsedRange = parseClientRangeHeader(req.headers?.range);
+    if (!parsedRange.valid) {
+      return res.status(416).json({
+        success: false,
+        code: 'RANGE_NOT_SATISFIABLE',
+        error: 'Requested Range header is invalid.'
+      });
+    }
+
+    const { streamResult, fileBuffer, fileName, mimeType } = await googleDriveService.getAssignmentFile(
       assignmentId,
-      userId
+      userId,
+      null,
+      { stream: true, rangeHeader: parsedRange.header, signal: abortController.signal }
     );
 
-    res.setHeader('Content-Type', mimeType || 'application/pdf');
-    res.setHeader('Content-Length', fileBuffer.length);
-    const safeDownloadName = sanitizeHeaderFilename(fileName, 'assignment.pdf');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
-    );
-    res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
-
-    return res.send(fileBuffer);
+    const wantsInline = req.query?.inline === '1' || req.query?.inline === 'true';
+    return await streamDriveResponse({
+      req,
+      res,
+      streamResult,
+      fileBuffer,
+      fileName,
+      mimeType: mimeType || 'application/pdf',
+      disposition: wantsInline ? 'inline' : 'attachment',
+      fallbackName: 'assignment.pdf',
+      abortController
+    });
   } catch (error) {
+    if (res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+      return;
+    }
+    if (error?.statusCode === 416 && error?.contentRange) {
+      res.setHeader('Content-Range', String(error.contentRange));
+    }
     console.error('[StorageRoutes] Failed to download assignment file:', error?.code || error?.name || 'DOWNLOAD_FAILED');
     const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
     return res.status(statusCode).json({
@@ -829,10 +970,43 @@ export async function handleDownloadAssignmentFile(req, res) {
  * Retrieves all submissions for an assignment for an authorized teacher/director.
  * Students and unauthorized faculty are rejected with 403 Forbidden.
  */
+export async function handleGetDirectorOversightSummary(req, res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+  try {
+    const userId = req.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized: User identity could not be verified.' });
+    }
+    const { department = '', year = '', section = '', teacherUid = '' } = req.query || {};
+    const result = await googleDriveService.getDirectorOversightSummary({
+      requestingUserId: userId,
+      department: String(department || '').trim(),
+      year: String(year || '').trim(),
+      section: String(section || '').trim(),
+      teacherUid: String(teacherUid || '').trim()
+    });
+    return res.json(result);
+  } catch (error) {
+    console.error('[StorageRoutes] Failed to load director oversight summary:', error?.code || error?.name || 'OVERSIGHT_FAILED');
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
+      success: false,
+      code: error?.code || 'OVERSIGHT_FAILED',
+      error: statusCode >= 500 ? 'Failed to load assignment oversight summary. Please try again.' : (error?.message || 'Request denied.')
+    });
+  }
+}
+
 export async function handleGetAssignmentSubmissions(req, res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
   try {
     const userId = req.userId;
     const { assignmentId } = req.params;
+    const section = req.query?.section ? String(req.query.section).trim() : '';
 
     if (!userId) {
       return res.status(401).json({
@@ -848,7 +1022,7 @@ export async function handleGetAssignmentSubmissions(req, res) {
       });
     }
 
-    const result = await googleDriveService.getAssignmentSubmissions(assignmentId, userId);
+    const result = await googleDriveService.getAssignmentSubmissions(assignmentId, userId, section ? { section } : {});
     return res.json(result);
   } catch (error) {
     console.error('[StorageRoutes] Failed to get assignment submissions:', error.message);
@@ -870,6 +1044,7 @@ export async function handleGetAssignmentSubmissions(req, res) {
  * Authorized for the student who submitted or the authorized teacher/director.
  */
 export async function handleDownloadSubmissionFile(req, res) {
+  const abortController = new AbortController();
   try {
     const userId = req.userId;
     const { submissionId } = req.params;
@@ -888,22 +1063,42 @@ export async function handleDownloadSubmissionFile(req, res) {
       });
     }
 
-    const { fileBuffer, fileName, mimeType } = await googleDriveService.getSubmissionFile(
+    const parsedRange = parseClientRangeHeader(req.headers?.range);
+    if (!parsedRange.valid) {
+      return res.status(416).json({
+        success: false,
+        code: 'RANGE_NOT_SATISFIABLE',
+        error: 'Requested Range header is invalid.'
+      });
+    }
+
+    const { streamResult, fileBuffer, fileName, mimeType } = await googleDriveService.getSubmissionFile(
       submissionId,
-      userId
+      userId,
+      null,
+      { stream: true, rangeHeader: parsedRange.header, signal: abortController.signal }
     );
 
-    res.setHeader('Content-Type', mimeType || 'application/pdf');
-    res.setHeader('Content-Length', fileBuffer.length);
-    const safeDownloadName = sanitizeHeaderFilename(fileName, 'assignment.pdf');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
-    );
-    res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
-
-    return res.send(fileBuffer);
+    const wantsInline = req.query?.inline === '1' || req.query?.inline === 'true';
+    return await streamDriveResponse({
+      req,
+      res,
+      streamResult,
+      fileBuffer,
+      fileName,
+      mimeType: mimeType || 'application/pdf',
+      disposition: wantsInline ? 'inline' : 'attachment',
+      fallbackName: 'assignment.pdf',
+      abortController
+    });
   } catch (error) {
+    if (res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+      return;
+    }
+    if (error?.statusCode === 416 && error?.contentRange) {
+      res.setHeader('Content-Range', String(error.contentRange));
+    }
     console.error('[StorageRoutes] Failed to download submission file:', error?.code || error?.name || 'DOWNLOAD_FAILED');
     const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
     return res.status(statusCode).json({
@@ -968,6 +1163,7 @@ studentRouter.get('/section', verifyFirebaseToken, handleGetSectionStudents);
 // -----------------------------------------------------------------------------
 assignmentRouter.get('/', verifyFirebaseToken, handleGetAssignments);
 assignmentRouter.get('/my-assignments', verifyFirebaseToken, handleGetAssignments);
+assignmentRouter.get('/oversight-summary', verifyFirebaseToken, handleGetDirectorOversightSummary);
 assignmentRouter.get('/:assignmentId/submissions', verifyFirebaseToken, handleGetAssignmentSubmissions);
 assignmentRouter.get('/:assignmentId/submissions/:submissionId/file', verifyFirebaseToken, handleDownloadSubmissionFile);
 assignmentRouter.get('/:assignmentId/submissions/:submissionId/download', verifyFirebaseToken, handleDownloadSubmissionFile);

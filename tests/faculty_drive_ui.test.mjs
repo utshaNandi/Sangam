@@ -7,6 +7,12 @@ import {
   formatDate,
   MAX_STUDY_MATERIAL_FILE_SIZE
 } from '../src/services/studyMaterialService.js';
+import {
+  getAuthorizedSectionsForSubject,
+  buildStudyMaterialHandoffPayload,
+  buildFullscreenStudyMaterialGroupFromHandoff,
+  resolveInitialHandoffAction
+} from '../src/utils/studyMaterialHandoff.js';
 
 let passed = 0;
 let failed = 0;
@@ -160,8 +166,9 @@ runTest('3.2: FacultyDriveView uses existing subject and storage service contrac
     'Must use fetchMyAssignedSubjects from subjectService'
   );
   assert.ok(
-    fileContent.includes("fetchDriveSubjectFiles") && fileContent.includes("uploadToDriveFolder"),
-    'Must use fetchDriveSubjectFiles, uploadToDriveFolder from studyMaterialService'
+    (fileContent.includes("browseDriveTree") || fileContent.includes("fetchDriveSubjectFiles")) &&
+    (fileContent.includes("uploadDriveFile") || fileContent.includes("uploadToDriveFolder")),
+    'Must use unified Drive browse/upload contracts from studyMaterialService'
   );
   assert.ok(
     fileContent.includes("import { getStorageStatus } from '../../services/storageService'"),
@@ -169,13 +176,15 @@ runTest('3.2: FacultyDriveView uses existing subject and storage service contrac
   );
 });
 
-runTest('3.3: PDF upload restrictions enforce PDF-only and 25 MB limit', () => {
+runTest('3.3: PDF upload restrictions enforce PDF-only and 50 MiB limit', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
+  const containerPath = path.resolve(process.cwd(), 'src/components/FacultyCourseworkContainer.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
+  const containerContent = fs.readFileSync(containerPath, 'utf-8');
 
   // Accepts only PDF
   assert.ok(
-    fileContent.includes('accept=".pdf,application/pdf"'),
+    (fileContent + containerContent).includes('accept=".pdf,application/pdf"'),
     'File input must restrict to .pdf and application/pdf'
   );
 
@@ -185,22 +194,26 @@ runTest('3.3: PDF upload restrictions enforce PDF-only and 25 MB limit', () => {
     'Upload handler must validate .pdf extension'
   );
 
-  // Enforces 25MB max size
+  // Enforces approved 50 MiB (52,428,800 bytes) max size
   assert.ok(
     fileContent.includes('file.size > MAX_STUDY_MATERIAL_FILE_SIZE'),
     'Upload handler must reject files exceeding MAX_STUDY_MATERIAL_FILE_SIZE'
   );
-  assert.strictEqual(MAX_STUDY_MATERIAL_FILE_SIZE, 25 * 1024 * 1024);
+  assert.strictEqual(MAX_STUDY_MATERIAL_FILE_SIZE, 50 * 1024 * 1024);
 });
 
 runTest('3.4: Draft upload does not publish and provides clear privacy guarantees', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
 
-  // Confirms upload call is uploadToDriveFolder (which does NOT create a study_materials doc)
+  // Confirms upload call uses draft Drive upload without creating or publishing a study_materials document
   assert.ok(
-    fileContent.includes('uploadToDriveFolder(selectedSubjectId, file)'),
-    'Must call uploadToDriveFolder without creating study_materials document'
+    /(uploadToDriveFolder|uploadDriveFile)\(/.test(fileContent),
+    'Must call draft Drive upload helper without creating study_materials document'
+  );
+  assert.ok(
+    !fileContent.includes('uploadStudyMaterial(') && !fileContent.includes('publishFromDriveFile('),
+    'Draft upload view must not publish study_materials directly during draft upload'
   );
 
   // Feedback mentions unpublished status
@@ -212,19 +225,158 @@ runTest('3.4: Draft upload does not publish and provides clear privacy guarantee
 
 runTest('3.5: Publishing handoff provides Manage publication or Publish as Study Material actions', () => {
   const facultyDriveViewPath = path.resolve(process.cwd(), 'src/pages/Teacher/FacultyDriveView.jsx');
+  const teacherAppPath = path.resolve(process.cwd(), 'src/pages/Teacher/TeacherApp.jsx');
+  const containerPath = path.resolve(process.cwd(), 'src/components/FacultyCourseworkContainer.jsx');
   const fileContent = fs.readFileSync(facultyDriveViewPath, 'utf-8');
+  const teacherAppContent = fs.readFileSync(teacherAppPath, 'utf-8');
+  const combined = fileContent + '\n' + fs.readFileSync(containerPath, 'utf-8');
 
   // File action labels
   assert.ok(
-    fileContent.includes("isPublished ? 'Manage publication' : 'Publish as Study Material'"),
+    combined.includes("isPub ? 'Manage publication' : 'Publish as Study Material'") ||
+    combined.includes("isPublished ? 'Manage publication' : 'Publish as Study Material'"),
     "Actions must toggle between 'Manage publication' and 'Publish as Study Material'"
   );
 
-  // Handoff to Academic Spaces Study Material
+  // Verify Wave 2 handoff wiring (does not rely on obsolete bare onNavigate('Academic Spaces'))
   assert.ok(
-    fileContent.includes("onNavigate('Academic Spaces')"),
-    "Handoff must navigate to 'Academic Spaces' via existing onNavigate pattern"
+    fileContent.includes('buildStudyMaterialHandoffPayload('),
+    'FacultyDriveView must build validated handoff payloads via buildStudyMaterialHandoffPayload'
   );
+  assert.ok(
+    fileContent.includes("onNavigate('Academic Spaces', result.payload)"),
+    'FacultyDriveView must pass the validated handoff payload rather than bare obsolete Academic Spaces navigation'
+  );
+  assert.ok(
+    !fileContent.includes("onNavigate('Academic Spaces')"),
+    'FacultyDriveView must not depend on bare onNavigate(\'Academic Spaces\') without handoff payload'
+  );
+  assert.ok(
+    teacherAppContent.includes('buildFullscreenStudyMaterialGroupFromHandoff(handoffData, inst)') &&
+    (teacherAppContent.includes('setFullscreenStudyMaterialGroup(targetGroup)') ||
+      (teacherAppContent.includes('openStudyMaterialGroup(targetGroup)') &&
+        teacherAppContent.includes('setFullscreenStudyMaterialGroup(group)'))) &&
+    teacherAppContent.includes('<StudyMaterialHost') &&
+    teacherAppContent.includes('return; // Preserve active tab underneath'),
+    'TeacherApp must intercept handoffData, route to root StudyMaterialHost, and return early to preserve active Drive tab'
+  );
+
+  // Behavioral verification: Direct publication (private draft) handoff
+  const subject = { id: 'sub_cn', name: 'Computer Networks', department: 'CSE', year: '3rd Year' };
+  const allocations = [
+    { department: 'CSE', year: '3rd Year', section: 'Sec A', authorized: true },
+    { department: 'CSE', year: '3rd Year', section: 'Sec B', authorized: true },
+    { department: 'ECE', year: '2nd Year', section: 'Sec Z', authorized: true }
+  ];
+  const authorizedSections = getAuthorizedSectionsForSubject(allocations, subject);
+  assert.deepStrictEqual(authorizedSections, ['Sec A', 'Sec B']);
+
+  const draftFile = {
+    id: 'drive_draft_cn_1',
+    name: 'Unit1_Notes.pdf',
+    mimeType: 'application/pdf',
+    size: 2048,
+    parent: 'folder_cn_1',
+    isPublished: false,
+    publications: []
+  };
+
+  // Multi-section drafts must NOT silently pick a default section
+  const ambiguous = buildStudyMaterialHandoffPayload({
+    file: draftFile,
+    subject,
+    authorizedSections,
+    selectedSection: ''
+  });
+  assert.strictEqual(ambiguous.payload, null);
+  assert.ok(ambiguous.error, 'Missing section choice with multiple authorized sections must fail safely');
+
+  // Unauthorized section must be rejected
+  const unauth = buildStudyMaterialHandoffPayload({
+    file: draftFile,
+    subject,
+    authorizedSections,
+    selectedSection: 'Sec Z'
+  });
+  assert.strictEqual(unauth.payload, null);
+  assert.ok(unauth.error, 'Unauthorized section must be rejected');
+
+  // Explicit authorized section preserves file identity, subject, and section into root StudyMaterialHost
+  const publishResult = buildStudyMaterialHandoffPayload({
+    file: draftFile,
+    subject,
+    authorizedSections,
+    selectedSection: 'Sec A'
+  });
+  assert.strictEqual(publishResult.error, null);
+  assert.strictEqual(publishResult.payload.mode, 'publish');
+  assert.strictEqual(publishResult.payload.sourceTab, 'Drive');
+  assert.strictEqual(publishResult.payload.preselectedSubjectId, 'sub_cn');
+  assert.strictEqual(publishResult.payload.section, 'Sec A');
+  assert.strictEqual(publishResult.payload.preselectedDriveFile.id, 'drive_draft_cn_1');
+  assert.strictEqual(publishResult.payload.preselectedDriveFile.name, 'Unit1_Notes.pdf');
+
+  const publishGroup = buildFullscreenStudyMaterialGroupFromHandoff(publishResult.payload, 'Test Institute');
+  assert.ok(publishGroup && publishGroup.isStudyMaterial === true);
+  assert.deepStrictEqual(publishGroup.path, ['Test Institute', 'CSE', '3rd Year', 'Sec A']);
+  assert.strictEqual(publishGroup.subjectId, 'sub_cn');
+
+  const publishAction = resolveInitialHandoffAction({
+    handoff: publishResult.payload,
+    catalog: { files: [draftFile], materials: [] }
+  });
+  assert.strictEqual(publishAction.type, 'open_composer');
+  assert.strictEqual(publishAction.file.id, 'drive_draft_cn_1');
+  assert.strictEqual(publishAction.folderId, 'folder_cn_1');
+
+  // Behavioral verification: Manage Publication handoff
+  const publishedFile = {
+    id: 'drive_pub_cn_2',
+    name: 'Unit2_Sockets.pdf',
+    mimeType: 'application/pdf',
+    size: 4096,
+    parent: 'folder_cn_1',
+    isPublished: true,
+    publications: [
+      {
+        id: 'mat_cn_202',
+        title: 'Socket Programming Notes',
+        subjectId: 'sub_cn',
+        department: 'CSE',
+        year: '3rd Year',
+        scope: 'section',
+        section: 'Sec B',
+        isYearWide: false
+      }
+    ]
+  };
+  const manageResult = buildStudyMaterialHandoffPayload({
+    file: publishedFile,
+    subject,
+    authorizedSections,
+    selectedPublicationId: 'mat_cn_202'
+  });
+  assert.strictEqual(manageResult.error, null);
+  assert.strictEqual(manageResult.payload.mode, 'manage');
+  assert.strictEqual(manageResult.payload.sourceTab, 'Drive');
+  assert.strictEqual(manageResult.payload.targetMaterialId, 'mat_cn_202');
+  assert.strictEqual(manageResult.payload.preselectedSubjectId, 'sub_cn');
+  assert.strictEqual(manageResult.payload.section, 'Sec B');
+  assert.strictEqual(manageResult.payload.preselectedDriveFile.id, 'drive_pub_cn_2');
+
+  const manageGroup = buildFullscreenStudyMaterialGroupFromHandoff(manageResult.payload, 'Test Institute');
+  assert.ok(manageGroup && manageGroup.isStudyMaterial === true);
+  assert.deepStrictEqual(manageGroup.path, ['Test Institute', 'CSE', '3rd Year', 'Sec B']);
+
+  const manageAction = resolveInitialHandoffAction({
+    handoff: manageResult.payload,
+    catalog: {
+      files: [publishedFile],
+      materials: [{ id: 'mat_cn_202', driveFileId: 'drive_pub_cn_2', title: 'Socket Programming Notes' }]
+    }
+  });
+  assert.strictEqual(manageAction.type, 'open_edit');
+  assert.strictEqual(manageAction.post.id, 'mat_cn_202');
 });
 
 runTest('3.6: Disconnected Drive handling provides Settings navigation', () => {
@@ -248,7 +400,6 @@ runTest('3.6: Disconnected Drive handling provides Settings navigation', () => {
 console.log('\n--- SECTION 4: Service Integration & Mock Flow ---');
 
 await runAsyncTest('4.1: Subject file listing returns enriched publication metadata for UI rendering', async () => {
-  const mockSubjectId = 'sub_cs301_cn';
   const mockDriveResponse = {
     success: true,
     folderId: 'drive_folder_123',

@@ -1,0 +1,11 @@
+{
+  "_comment": "EXAMPLE ONLY — NOT ACTIVE. Do NOT paste into vercel.json until CRON_SECRET is set in Vercel Dashboard and owner approves scheduling.",
+  "_hobby_plan_note": "Vercel Hobby allows daily-or-less-frequent cron jobs only (e.g. '0 3 * * *'). Sub-daily schedules fail deployment on Hobby.",
+  "_pro_plan_note": "Vercel Pro supports per-minute schedules (e.g. '*/15 * * * *' matches the 15-minute reconciliation freshness threshold).",
+  "crons": [
+    {
+      "path": "/api/study-materials/reconcile/cron",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}

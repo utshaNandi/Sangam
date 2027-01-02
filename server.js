@@ -15,6 +15,11 @@ import {
   assertValidDemoBackendConfig,
   isVerifiedDemoMode
 } from './server/config/firebaseAdmin.js';
+import {
+  isStagingEnvironment,
+  assertValidStagingBackendConfig,
+  assertPositiveDeploymentIdentity
+} from './server/config/stagingIsolation.js';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from './server/middleware/authMiddleware.js';
 import { validateKey } from './server/services/encryptionService.js';
 import { normalizeInstitution, isSameInstitution } from './server/utils/academicMatchers.js';
@@ -25,6 +30,8 @@ import announcementRoutes from './server/routes/announcementRoutes.js';
 import studyMaterialRoutes from './server/routes/studyMaterialRoutes.js';
 import subjectRoutes from './server/routes/subjectRoutes.js';
 import attendanceRoutes from './server/routes/attendanceRoutes.js';
+import driveUploadRoutes from './server/routes/driveUploadRoutes.js';
+import driveImportRoutes from './server/routes/driveImportRoutes.js';
 
 const isDemoModeRequested = process.env.SANGAM_DEMO_MODE === 'true';
 const isIsolatedTestEmulatorMode =
@@ -37,6 +44,14 @@ if (isDemoModeRequested) {
   if (fs.existsSync('.env.local')) {
     dotenv.config({ path: '.env.local' });
   }
+}
+
+// Explicit staging mode OR unidentified cloud/production deployment: fail closed immediately
+// (Never relies solely on NODE_ENV or VERCEL_ENV.)
+if (isStagingEnvironment(process.env)) {
+  assertValidStagingBackendConfig(process.env);
+} else if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
+  assertPositiveDeploymentIdentity(process.env);
 }
 
 const app = express();
@@ -141,7 +156,18 @@ export const corsOptions = {
     'Authorization',
     'X-Requested-With',
     'X-Idempotency-Key',
-    'x-idempotency-key'
+    'x-idempotency-key',
+    'X-Operation-Id',
+    'x-operation-id',
+    'X-Upload-Offset',
+    'x-upload-offset',
+    'Range'
+  ],
+  exposedHeaders: [
+    'Content-Range',
+    'Accept-Ranges',
+    'Content-Length',
+    'X-Upload-Offset'
   ],
   optionsSuccessStatus: 204,
   maxAge: 600
@@ -192,6 +218,13 @@ function checkLocalReadOnlyMode() {
   const isProdNow = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   const isTestNow = process.env.NODE_ENV === 'test' || process.env.TEST_MODE === 'true';
   return !isProdNow && !isTestNow && process.env.LOCAL_READ_ONLY_MODE === 'true';
+}
+
+if (!isProduction && process.env.LOCAL_READ_ONLY_MODE === 'true' && process.env.NODE_ENV !== 'test') {
+  console.warn(
+    '[Safety Notice / FD-044] LOCAL_READ_ONLY_MODE=true blocks mutating /api/* requests only. ' +
+    'Direct browser-side Firebase SDK operations are guarded separately by src/firebase/localDevSafety.js and vite.config.js.'
+  );
 }
 
 app.use('/api', (req, res, next) => {
@@ -801,6 +834,8 @@ app.use('/api/announcements', announcementRoutes);
 app.use('/api/study-materials', studyMaterialRoutes);
 app.use('/api/subjects', subjectRoutes);
 app.use('/api/attendance', attendanceRoutes);
+app.use('/api/drive/uploads', driveUploadRoutes);
+app.use('/api/drive/import', driveImportRoutes);
 
 // Global JSON error handler — never leaks stack traces or raw internals in production
 app.use((err, req, res, _next) => {

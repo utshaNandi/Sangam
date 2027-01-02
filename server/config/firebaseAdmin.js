@@ -5,6 +5,11 @@ import dotenv from 'dotenv';
 import { getApps, initializeApp, cert, applicationDefault } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
+import {
+  isStagingEnvironment,
+  assertValidStagingBackendConfig,
+  assertPositiveDeploymentIdentity
+} from './stagingIsolation.js';
 
 export const DEMO_PROJECT_ID = 'demo-sangam-local';
 
@@ -154,6 +159,20 @@ export function getProjectId() {
   if (process.env.NODE_ENV === 'test' && process.env.SANGAM_TEST_EMULATOR_MODE === 'true') {
     return assertValidIsolatedTestModeEnv(process.env).projectId;
   }
+  if (isStagingEnvironment(process.env)) {
+    return assertValidStagingBackendConfig(process.env, {
+      requireFrontendProjectMatch: true,
+      requireOAuthAndUrls: false,
+      requireEncryptionKey: false
+    }).projectId;
+  }
+  if (Boolean(process.env.VERCEL) || process.env.NODE_ENV === 'production') {
+    return assertPositiveDeploymentIdentity(process.env, {
+      requireFrontendProjectMatch: true,
+      requireOAuthAndUrls: false,
+      requireEncryptionKey: false
+    }).projectId;
+  }
   return (
     process.env.FIREBASE_PROJECT_ID ||
     process.env.VITE_FIREBASE_PROJECT_ID ||
@@ -232,7 +251,55 @@ export function getFirebaseAdmin() {
         );
       }
     }
+    if (isStagingEnvironment(process.env)) {
+      const staging = assertValidStagingBackendConfig(process.env);
+      const existingProjectId = existingApps[0]?.options?.projectId;
+      if (existingProjectId !== staging.projectId) {
+        throw new Error(
+          `STAGING ISOLATION ERROR: Refusing to reuse existing Firebase Admin app with projectId '${existingProjectId}' in staging mode (expected '${staging.projectId}').`
+        );
+      }
+    }
     return existingApps[0];
+  }
+
+  // Explicit staging mode — strict fail-closed validation, ZERO ADC or prod fallbacks
+  if (isStagingEnvironment(process.env)) {
+    const staging = assertValidStagingBackendConfig(process.env);
+    process.env.GOOGLE_CLOUD_PROJECT = staging.projectId;
+    process.env.GCLOUD_PROJECT = staging.projectId;
+    if (staging.credentialMode === 'service_account_file') {
+      const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      if (!fs.existsSync(credPath)) {
+        throw new Error(
+          'STAGING ISOLATION ERROR: GOOGLE_APPLICATION_CREDENTIALS file does not exist (refusing ADC fallback).'
+        );
+      }
+      adminApp = initializeApp({
+        credential: cert(credPath),
+        projectId: staging.projectId
+      });
+      initializedAuthMode = 'staging_service_account_file';
+      return adminApp;
+    }
+    let privateKey = process.env.FIREBASE_PRIVATE_KEY.trim();
+    if (
+      (privateKey.startsWith('"') && privateKey.endsWith('"')) ||
+      (privateKey.startsWith("'") && privateKey.endsWith("'"))
+    ) {
+      privateKey = privateKey.slice(1, -1);
+    }
+    privateKey = privateKey.replace(/\\n/g, '\n');
+    adminApp = initializeApp({
+      credential: cert({
+        projectId: staging.projectId,
+        clientEmail: process.env.FIREBASE_CLIENT_EMAIL.trim(),
+        privateKey
+      }),
+      projectId: staging.projectId
+    });
+    initializedAuthMode = 'staging_service_account_env';
+    return adminApp;
   }
 
   // Explicit isolated demo emulator mode — takes strict priority and NEVER falls through to Options 0-4

@@ -2,6 +2,7 @@ import {
   browseDriveTree,
   createDriveFolder,
   uploadDriveFile,
+  uploadToDriveFolder,
   fetchDriveFileBlob,
   fetchStudyMaterials,
   fetchStudyMaterialBlob,
@@ -257,7 +258,7 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       return await createDriveFolder({ name, parentId: parent });
     },
 
-    async uploadFiles(files, parent, asDirectory = false) {
+    async uploadFiles(files, parent, asDirectory = false, transferOptions = {}) {
       if (!driveConnected) {
         throw new Error('Google Drive is not connected. Connect Google Drive in Settings to upload files.');
       }
@@ -266,14 +267,81 @@ export function createSangamStudyRepository({ teacher, group, explicitSubjectId 
       for (const file of files) {
         const relativePath = asDirectory ? (file.webkitRelativePath || '') : '';
         try {
-          const uploaded = await uploadDriveFile({ file, parentId: parent, relativePath });
+          const uploaded = await uploadDriveFile({
+            file,
+            parentId: parent,
+            relativePath,
+            signal: transferOptions.signal || null,
+            onProgress: transferOptions.onProgress || null,
+            onStatusChange: transferOptions.onStatusChange || null,
+            existingSessionId: files.length === 1 ? (transferOptions.existingSessionId || null) : null,
+            onSessionCreated: transferOptions.onSessionCreated || null,
+          });
           fileSources.set(uploaded.id, { kind: 'drive', driveFileId: uploaded.id });
           added.push(uploaded);
         } catch (err) {
-          failed.push({ name: file.name, error: err?.message || 'Upload failed' });
+          failed.push({
+            name: file.name,
+            error: err?.message || 'Upload failed',
+            code: err?.code || '',
+            rawError: err,
+          });
+          if (err?.code === 'UPLOAD_CANCELLED' || transferOptions.signal?.aborted) {
+            break;
+          }
         }
       }
       return { added, failed };
+    },
+
+    /**
+     * Uploads a single local file attached through the subject-specific Study Material
+     * composer/edit modal directly into the authorized subject's managed `Study Materials`
+     * subfolder — regardless of what folder the left-side My Drive browser is viewing.
+     */
+    async uploadMaterialFile(file, transferOptions = {}) {
+      if (!driveConnected) {
+        throw new Error('Google Drive is not connected. Connect Google Drive in Settings to upload files.');
+      }
+      if (!file) {
+        throw new Error('Select a file to upload.');
+      }
+      const subjectId = await resolveSubjectId();
+      const fileName = String(file.name || '').toLowerCase();
+      const isPdf = file.type === 'application/pdf' || fileName.endsWith('.pdf');
+
+      const uploaded = isPdf
+        ? await uploadToDriveFolder(subjectId, file, transferOptions)
+        : await uploadDriveFile({
+            file,
+            parentId: null,
+            subjectId,
+            relativePath: '',
+            signal: transferOptions.signal || null,
+            onProgress: transferOptions.onProgress || null,
+            onStatusChange: transferOptions.onStatusChange || null,
+            existingSessionId: transferOptions.existingSessionId || null,
+            onSessionCreated: transferOptions.onSessionCreated || null,
+          });
+
+      if (!uploaded?.id) {
+        throw new Error('Upload succeeded without a confirmed Drive file ID.');
+      }
+      const now = Date.now();
+      const normalized = {
+        ...uploaded,
+        id: uploaded.id,
+        parent: uploaded.parent || uploaded.folderId || null,
+        name: uploaded.name || file.name || 'document',
+        type: uploaded.type || uploaded.mimeType || file.type || (isPdf ? 'application/pdf' : 'application/octet-stream'),
+        size: Number(uploaded.size ?? uploaded.fileSizeBytes ?? file.size ?? 0),
+        created: uploaded.created || now,
+        modified: uploaded.modified || now,
+        storageRef: uploaded.storageRef || uploaded.id,
+        inDrive: true,
+      };
+      fileSources.set(normalized.id, { kind: 'drive', driveFileId: normalized.id });
+      return normalized;
     },
 
     async publish({ file, title, description }) {

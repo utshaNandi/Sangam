@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Icons } from './Icons';
 import { teacherProfile } from './mockData';
 import DashboardHome from './DashboardHome';
@@ -21,9 +21,18 @@ import FacultyDriveView from './FacultyDriveView';
 import { auth } from '../../firebase/config';
 import { subscribeTeacherAllocations } from '../../services/attendanceService';
 import { postAnnouncement } from '../../services/announcementService';
+import { buildFullscreenStudyMaterialGroupFromHandoff } from '../../utils/studyMaterialHandoff';
+import { createDriveDirtyTracker } from '../../utils/driveRefreshCoordinator';
 
 export default function TeacherApp({ userProfile, onLogout }) {
-  const [activeTab, setActiveTabState] = useState('Dashboard');
+  // FD-004: Return faculty directly to Settings when redirected back from Google OAuth
+  const [activeTab, setActiveTabState] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.has('storage_status')) return 'Settings';
+    }
+    return 'Dashboard';
+  });
   const [studyMaterialHandoff, setStudyMaterialHandoff] = useState(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -35,9 +44,23 @@ export default function TeacherApp({ userProfile, onLogout }) {
   const [fullscreenAnnouncementGroup, setFullscreenAnnouncementGroup] = useState(null);
   const [fullscreenAssignmentGroup, setFullscreenAssignmentGroup] = useState(null);
   const [fullscreenStudyMaterialGroup, setFullscreenStudyMaterialGroup] = useState(null);
+  const [driveRefreshVersion, setDriveRefreshVersion] = useState(0);
+  const driveDirtyTrackerRef = useRef(createDriveDirtyTracker());
+
+  const openStudyMaterialGroup = (group) => {
+    driveDirtyTrackerRef.current.beginSession();
+    setFullscreenStudyMaterialGroup(group);
+  };
 
   const setActiveTab = (tabId, handoffData = null) => {
     if (handoffData) {
+      const inst = (userProfile?.institution || '').trim();
+      const targetGroup = buildFullscreenStudyMaterialGroupFromHandoff(handoffData, inst);
+      if (targetGroup) {
+        setStudyMaterialHandoff(handoffData);
+        openStudyMaterialGroup(targetGroup);
+        return; // Preserve active tab underneath (e.g. Drive) so Back returns directly there
+      }
       setStudyMaterialHandoff(handoffData);
     }
     setActiveTabState(tabId);
@@ -50,12 +73,9 @@ export default function TeacherApp({ userProfile, onLogout }) {
 
   useEffect(() => {
     if (!teacherUid) {
-      setAllocations([]);
-      setIsLoadingAllocations(false);
-      return;
+      return undefined;
     }
 
-    setIsLoadingAllocations(true);
     const unsubscribe = subscribeTeacherAllocations(
       { institution: institution || undefined, teacherUid },
       (updatedAllocs) => {
@@ -75,13 +95,16 @@ export default function TeacherApp({ userProfile, onLogout }) {
     };
   }, [teacherUid, institution]);
 
+  const effectiveAllocations = useMemo(() => (teacherUid ? allocations : []), [teacherUid, allocations]);
+  const effectiveLoadingAllocations = teacherUid ? isLoadingAllocations : false;
+
   useEffect(() => {
     window.__SANGAM_PUBLISH_ANNOUNCEMENT__ = async (newAnnouncement) => {
       const targetGroup = newAnnouncement?.group || fullscreenAnnouncementGroup;
       const path = targetGroup?.path || [];
-      const department = (newAnnouncement?.department || targetGroup?.department || path[1] || allocations?.[0]?.department || '').trim();
-      const year = (newAnnouncement?.year || targetGroup?.year || path[2] || allocations?.[0]?.year || '').trim();
-      const section = (newAnnouncement?.section || targetGroup?.section || path[3] || allocations?.[0]?.section || '').trim();
+      const department = (newAnnouncement?.department || targetGroup?.department || path[1] || effectiveAllocations?.[0]?.department || '').trim();
+      const year = (newAnnouncement?.year || targetGroup?.year || path[2] || effectiveAllocations?.[0]?.year || '').trim();
+      const section = (newAnnouncement?.section || targetGroup?.section || path[3] || effectiveAllocations?.[0]?.section || '').trim();
 
       if (!department || !year || !section) {
         throw new Error('Incomplete hierarchy section scope. Department, Year, and Section are required to publish.');
@@ -108,7 +131,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
     return () => {
       delete window.__SANGAM_PUBLISH_ANNOUNCEMENT__;
     };
-  }, [fullscreenAnnouncementGroup, userProfile, allocations]);
+  }, [fullscreenAnnouncementGroup, userProfile, effectiveAllocations]);
 
   const generalNavItems = [
     { id: 'Dashboard', label: 'Dashboard', icon: <Icons.Dashboard /> },
@@ -137,25 +160,25 @@ export default function TeacherApp({ userProfile, onLogout }) {
           <DashboardHome
             onNavigate={handleNavigate}
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
             onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
-            onOpenStudyMaterial={(group) => setFullscreenStudyMaterialGroup(group)}
+            onOpenStudyMaterial={(group) => openStudyMaterialGroup(group)}
           />
         );
       case 'Academic Spaces':
         return (
           <AcademicSpacesView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
             onNavigate={handleNavigate}
             onOpenStudentList={(group) => setFullscreenStudentGroup(group)}
             onOpenAnnouncement={(group) => setFullscreenAnnouncementGroup(group)}
             onOpenAssignment={(group) => setFullscreenAssignmentGroup(group)}
-            onOpenStudyMaterial={(group) => setFullscreenStudyMaterialGroup(group)}
+            onOpenStudyMaterial={(group) => openStudyMaterialGroup(group)}
             studyMaterialHandoff={studyMaterialHandoff}
             onClearHandoff={() => setStudyMaterialHandoff(null)}
           />
@@ -164,65 +187,67 @@ export default function TeacherApp({ userProfile, onLogout }) {
         return (
           <ClassesView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Students':
         return (
           <StudentsView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Attendance':
         return (
           <AttendanceView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Grades':
         return (
           <GradesView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Announcements':
         return (
           <AnnouncementsView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Drive':
         return (
           <FacultyDriveView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
             onNavigate={setActiveTab}
+            refreshVersion={driveRefreshVersion}
+            isActive={activeTab === 'Drive' && !fullscreenStudyMaterialGroup}
           />
         );
       case 'Schedule':
         return (
           <ScheduleView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Profile':
         return (
           <ProfileView
             userProfile={userProfile}
-            allocations={allocations}
-            isLoadingAllocations={isLoadingAllocations}
+            allocations={effectiveAllocations}
+            isLoadingAllocations={effectiveLoadingAllocations}
           />
         );
       case 'Settings':
@@ -246,7 +271,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             group={fullscreenStudentGroup}
             onBack={() => setFullscreenStudentGroup(null)}
             userProfile={userProfile}
-            allocations={allocations}
+            allocations={effectiveAllocations}
           />
         </div>
       )}
@@ -257,7 +282,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             group={fullscreenAnnouncementGroup}
             onBack={() => setFullscreenAnnouncementGroup(null)}
             userProfile={userProfile}
-            allocations={allocations}
+            allocations={effectiveAllocations}
           />
         </div>
       )}
@@ -268,7 +293,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
             group={fullscreenAssignmentGroup}
             onBack={() => setFullscreenAssignmentGroup(null)}
             userProfile={userProfile}
-            allocations={allocations}
+            allocations={effectiveAllocations}
           />
         </div>
       )}
@@ -278,7 +303,15 @@ export default function TeacherApp({ userProfile, onLogout }) {
           <StudyMaterialHost
             group={fullscreenStudyMaterialGroup}
             userProfile={userProfile}
-            onExit={() => setFullscreenStudyMaterialGroup(null)}
+            onConsumeHandoff={() => setStudyMaterialHandoff(null)}
+            onDriveMutated={() => driveDirtyTrackerRef.current.markMutated()}
+            onExit={() => {
+              if (driveDirtyTrackerRef.current.consumeDirtyOnExit()) {
+                setDriveRefreshVersion((v) => v + 1);
+              }
+              setFullscreenStudyMaterialGroup(null);
+              setStudyMaterialHandoff(null);
+            }}
           />
         </div>
       )}
@@ -308,10 +341,10 @@ export default function TeacherApp({ userProfile, onLogout }) {
           />
         )}
 
-        {/* Premium Charcoal Sidebar matching reference image */}
-        <aside className={`fixed inset-y-0 left-0 z-50 bg-[#171717] text-white flex flex-col transform transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] lg:translate-x-0 lg:static ${isMobileMenuOpen ? 'translate-x-0 shadow-2xl w-64' : '-translate-x-full'
+        {/* Premium Charcoal Sidebar matching reference image (OBS-10.7B3-MOBILE: keep fixed on mobile!) */}
+        <aside className={`fixed inset-y-0 left-0 z-50 w-64 bg-[#171717] text-white flex flex-col transform transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] lg:translate-x-0 lg:relative ${isMobileMenuOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
           } ${isSidebarCollapsed ? 'lg:w-[82px]' : 'lg:w-[240px]'
-          } m-0 lg:m-3.5 lg:rounded-[28px] overflow-hidden lg:overflow-visible flex-shrink-0 border border-[#171717] relative`}>
+          } m-0 lg:m-3.5 lg:rounded-[28px] overflow-hidden lg:overflow-visible flex-shrink-0 border border-[#171717]`}>
 
           {/* Brand Header */}
           <div className={`p-6 flex items-center h-[82px] select-none relative ${isSidebarCollapsed ? 'justify-center px-2' : 'justify-between'}`}>
@@ -376,7 +409,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
           )}
 
           {/* Navigation Sections */}
-          <nav className={`flex-1 py-2 px-3 text-[13px] ${isSidebarCollapsed ? 'overflow-visible space-y-1' : 'overflow-y-auto space-y-6 scrollbar-hide'
+          <nav className={`flex-1 min-h-0 py-2 px-3 pb-5 text-[13px] scroll-py-2 ${isSidebarCollapsed ? 'overflow-visible space-y-1' : 'overflow-y-auto space-y-6 scrollbar-hide'
             }`}>
 
             {/* General Section */}
@@ -508,7 +541,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
           </nav>
 
           {/* Bottom Actions */}
-          <div className={`p-3 border-t border-white/10 space-y-1 text-[13px] relative ${isSidebarCollapsed ? 'px-2' : 'px-3'
+          <div className={`flex-shrink-0 bg-[#171717] p-3 border-t border-white/10 space-y-1 text-[13px] relative ${isSidebarCollapsed ? 'px-2' : 'px-3'
             }`}>
             {bottomNavItems.map(item => {
               const isActive = activeTab === item.id;
@@ -564,7 +597,7 @@ export default function TeacherApp({ userProfile, onLogout }) {
         </aside>
 
         {/* Main Viewport */}
-        <main className="flex-1 flex flex-col h-screen h-[100dvh] overflow-hidden bg-[#F8F3E6] relative">
+        <main className="flex-1 min-w-0 flex flex-col h-screen h-[100dvh] overflow-hidden bg-[#F8F3E6] relative">
 
           {/* Top Header Bar: Cleaned up on Teacher Dashboard to reclaim space and eliminate top-right clutter */}
           {activeTab === 'Dashboard' ? (
@@ -655,8 +688,8 @@ export default function TeacherApp({ userProfile, onLogout }) {
             </header>
           )}
 
-          {/* Main Content Area (Fixed non-scrollable on Dashboard, scrollable on other tabs) */}
-          <div className={`flex-1 ${activeTab === 'Dashboard' ? 'overflow-hidden px-6 lg:px-10 pt-5 pb-0 h-full flex flex-col' : 'overflow-y-auto px-6 lg:px-10 pb-12 pt-6 scroll-smooth'}`}>
+          {/* Main Content Area (Scrollable on mobile/short viewports, fixed on desktop Dashboard) */}
+          <div className={`flex-1 min-h-0 ${activeTab === 'Dashboard' ? 'overflow-y-auto lg:overflow-hidden px-4 sm:px-6 lg:px-10 pt-5 pb-6 lg:pb-0 h-full flex flex-col' : 'overflow-y-auto px-4 sm:px-6 lg:px-10 pb-12 pt-6 scroll-smooth'}`}>
             <div key={activeTab} className={`max-w-7xl mx-auto relative z-10 w-full transition-all duration-300 animate-fade-in ${activeTab === 'Dashboard' ? 'h-full flex flex-col justify-start' : ''}`}>
               {renderContent()}
             </div>

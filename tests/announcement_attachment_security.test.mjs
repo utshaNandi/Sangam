@@ -24,6 +24,7 @@
  * - Attachment ownership, cross-institution, legacy compatibility, valid PDF preview/download
  */
 
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';

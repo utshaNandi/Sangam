@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 /**
  * Phase 3B-2B-1 (Batch 1) — Backend Account-Status & Faculty Allocation Authorization
  *

@@ -934,9 +934,11 @@ export function buildDemoDataset({ now = new Date() } = {}) {
     { assignmentId: 'asg_demo_cs2b_002', assignmentTitle: 'DSA Lab Exercise: Graph BFS & DFS', studentUid: 'demo-stu-005', studentName: 'Rohan Sample', teacherUid: 'demo-fac-001', section: 'Sec B', year: '2nd Year', daysAgo: -1 },
     { assignmentId: 'asg_demo_cs3a_004', assignmentTitle: 'OS Assignment 1: Process Scheduling', studentUid: 'demo-stu-009', studentName: 'Ishaan Sample', teacherUid: 'demo-fac-002', section: 'Sec A', year: '3rd Year', daysAgo: 0 }
   ];
+  const accountByUid = new Map(DEMO_ACCOUNTS.map((a) => [a.uid, a]));
   const submissions = submissionSpecs.map((sub) => {
     const id = `${sub.assignmentId}_${sub.studentUid}`;
     const submittedAt = isoDaysOffset(now, sub.daysAgo, 15);
+    const canonicalAcct = accountByUid.get(sub.studentUid);
     return {
       id,
       data: {
@@ -945,8 +947,9 @@ export function buildDemoDataset({ now = new Date() } = {}) {
         assignmentTitle: sub.assignmentTitle,
         studentUid: sub.studentUid,
         studentName: sub.studentName,
-        studentEmail: `${sub.studentUid.replace('demo-stu-', 'student')}@sangam-demo.example.edu`,
-        studentRoll: sub.studentUid.replace('demo-stu-', 'DEMO-'),
+        studentEmail: canonicalAcct?.email || '',
+        // Kept empty to stay strictly consistent with firestore.rules isValidUserSchema() (no rollNumber on users).
+        studentRoll: '',
         teacherUid: sub.teacherUid,
         institution: DEMO_INSTITUTION,
         department: 'Computer Science',

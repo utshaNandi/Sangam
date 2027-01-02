@@ -1,4 +1,10 @@
 import { auth } from '../firebase/config.js';
+import {
+  MAX_UPLOAD_SIZE_BYTES,
+  shouldUseChunkedUpload
+} from './uploadLimits.js';
+import { uploadFileChunked } from './chunkedUploadClient.js';
+import { readResponseAsBlob } from './responseBlob.js';
 
 /**
  * Returns the configured Express backend base URL.
@@ -31,12 +37,15 @@ export function getApiBaseUrl() {
  * @returns {Promise<string>} Fresh Firebase Auth ID token.
  * @throws {Error} If user is not authenticated.
  */
-async function getAuthToken() {
+async function getAuthToken(forceRefreshOrToken = false) {
+  if (typeof forceRefreshOrToken === 'string' && forceRefreshOrToken.trim()) {
+    return forceRefreshOrToken.trim();
+  }
   const user = auth?.currentUser;
   if (!user) {
     throw new Error('You must be signed in to access storage settings.');
   }
-  return await user.getIdToken(true);
+  return await user.getIdToken(Boolean(forceRefreshOrToken));
 }
 
 /**
@@ -46,21 +55,51 @@ async function getAuthToken() {
  * @returns {Promise<{ success: boolean, connected: boolean, provider?: string, accountEmail?: string, accountName?: string, status?: string, connectedAt?: string, updatedAt?: string, tokenExpiresAt?: number }>}
  */
 export async function getStorageStatus() {
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+  const maxAttempts = 2;
+  let forceTokenRefresh = false;
 
-  const response = await fetch(`${apiBase}/api/storage/status`, {
-    headers: {
-      Authorization: `Bearer ${token}`
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const token = await getAuthToken(forceTokenRefresh);
+    forceTokenRefresh = false;
+
+    let response;
+    try {
+      response = await fetch(`${apiBase}/api/storage/status`, {
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+    } catch (netErr) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      const err = new Error(netErr?.message || 'Network error while checking Google Drive status.');
+      err.code = 'NETWORK_ERROR';
+      throw err;
     }
-  });
 
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
-    throw new Error(errorBody.error || `Failed to fetch storage status (${response.status})`);
+    if (response.status === 401 && attempt < maxAttempts - 1) {
+      forceTokenRefresh = true;
+      continue;
+    }
+    if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < maxAttempts - 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      continue;
+    }
+
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+      const err = new Error(errorBody.error || `Failed to fetch storage status (${response.status})`);
+      err.status = response.status;
+      err.statusCode = response.status;
+      err.code = errorBody.code || (response.status >= 500 ? 'DRIVE_TEMPORARY_ERROR' : undefined);
+      throw err;
+    }
+
+    return await response.json();
   }
-
-  return await response.json();
 }
 
 /**
@@ -139,8 +178,14 @@ export async function uploadAssignmentPdf({
   dueDate,
   description = '',
   subject = '',
+  subjectId = '',
   checkSimilarity = false,
-  idempotencyKey = ''
+  idempotencyKey = '',
+  onProgress = null,
+  onStatusChange = null,
+  signal = null,
+  existingSessionId = null,
+  onSessionCreated = null
 }) {
   if (!file) {
     const err = new Error('Please select a PDF document to upload.');
@@ -162,9 +207,9 @@ export async function uploadAssignmentPdf({
     throw err;
   }
 
-  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
+  const MAX_SIZE = MAX_UPLOAD_SIZE_BYTES; // 50 MiB limit (<= 3.5 MiB multipart; > 3.5 MiB chunked)
   if (file.size > MAX_SIZE) {
-    const err = new Error('The selected PDF file exceeds the 10MB limit.');
+    const err = new Error('The selected PDF file exceeds the 50 MB limit.');
     err.code = 'LIMIT_FILE_SIZE';
     throw err;
   }
@@ -199,8 +244,49 @@ export async function uploadAssignmentPdf({
     throw err;
   }
 
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+
+  if (shouldUseChunkedUpload(file.size)) {
+    const chunked = await uploadFileChunked({
+      file,
+      purpose: 'assignment',
+      metadata: {
+        title: title.trim(),
+        department: department.trim(),
+        year: year.trim(),
+        section: section.trim(),
+        dueDate: dueDate.trim(),
+        ...(description ? { description: description.trim() } : {}),
+        ...(subject && typeof subject === 'string' && subject.trim() ? { subject: subject.trim() } : {}),
+        ...(subjectId && typeof subjectId === 'string' && subjectId.trim() ? { subjectId: subjectId.trim() } : {}),
+        ...(checkSimilarity ? { checkSimilarity: true } : {})
+      },
+      idempotencyKey,
+      apiBase,
+      getAuthToken,
+      getCurrentUid: () => auth?.currentUser?.uid || null,
+      onProgress,
+      onStatusChange,
+      signal,
+      existingSessionId,
+      onSessionCreated
+    });
+    return {
+      success: true,
+      message: chunked.completedBeforeCancel
+        ? 'Upload already completed before cancellation reached the server.'
+        : (chunked.session?.isReplay
+          ? 'Assignment already recorded (idempotent replay).'
+          : 'Assignment PDF uploaded and recorded successfully.'),
+      assignment: chunked.completedResource,
+      completedBeforeCancel: Boolean(chunked.completedBeforeCancel)
+    };
+  }
+
+  onStatusChange?.('initializing');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'initializing' });
+
+  const token = await getAuthToken();
 
   const formData = new FormData();
   formData.append('file', file);
@@ -215,6 +301,9 @@ export async function uploadAssignmentPdf({
   if (subject && typeof subject === 'string' && subject.trim()) {
     formData.append('subject', subject.trim());
   }
+  if (subjectId && typeof subjectId === 'string' && subjectId.trim()) {
+    formData.append('subjectId', subjectId.trim());
+  }
   if (checkSimilarity) {
     formData.append('checkSimilarity', 'true');
   }
@@ -227,14 +316,24 @@ export async function uploadAssignmentPdf({
     headers['X-Idempotency-Key'] = idempotencyKey.trim();
   }
 
+  onStatusChange?.('uploading');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'uploading' });
+
   let response;
   try {
     response = await fetch(`${apiBase}/api/assignments/upload`, {
       method: 'POST',
       headers,
-      body: formData
+      body: formData,
+      signal
     });
   } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Upload cancelled.');
+      err.code = 'UPLOAD_CANCELLED';
+      err.status = 499;
+      throw err;
+    }
     const err = new Error(`Network error connecting to backend: ${netErr.message}`);
     err.code = 'SERVER_UNAVAILABLE';
     throw err;
@@ -267,7 +366,12 @@ export async function uploadAssignmentPdf({
 export async function submitStudentAssignment({
   file,
   assignmentId,
-  idempotencyKey = ''
+  idempotencyKey = '',
+  onProgress = null,
+  onStatusChange = null,
+  signal = null,
+  existingSessionId = null,
+  onSessionCreated = null
 }) {
   if (!file) {
     const err = new Error('Please select a PDF document to submit.');
@@ -289,9 +393,9 @@ export async function submitStudentAssignment({
     throw err;
   }
 
-  const MAX_SIZE = 10 * 1024 * 1024; // 10MB client-side limit (backend allows up to 15MB)
+  const MAX_SIZE = MAX_UPLOAD_SIZE_BYTES; // 50 MiB limit (<= 3.5 MiB multipart; > 3.5 MiB chunked)
   if (file.size > MAX_SIZE) {
-    const err = new Error('The selected PDF file exceeds the 10MB limit.');
+    const err = new Error('The selected PDF file exceeds the 50 MB limit.');
     err.code = 'LIMIT_FILE_SIZE';
     throw err;
   }
@@ -302,8 +406,39 @@ export async function submitStudentAssignment({
     throw err;
   }
 
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+
+  if (shouldUseChunkedUpload(file.size)) {
+    const chunked = await uploadFileChunked({
+      file,
+      purpose: 'submission',
+      metadata: { assignmentId: assignmentId.trim() },
+      idempotencyKey,
+      apiBase,
+      getAuthToken,
+      getCurrentUid: () => auth?.currentUser?.uid || null,
+      onProgress,
+      onStatusChange,
+      signal,
+      existingSessionId,
+      onSessionCreated
+    });
+    return {
+      success: true,
+      message: chunked.completedBeforeCancel
+        ? 'Upload already completed before cancellation reached the server.'
+        : (chunked.session?.isReplay
+          ? 'Submission already recorded (idempotent replay).'
+          : 'Assignment submission uploaded and recorded successfully.'),
+      submission: chunked.completedResource,
+      completedBeforeCancel: Boolean(chunked.completedBeforeCancel)
+    };
+  }
+
+  onStatusChange?.('initializing');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'initializing' });
+
+  const token = await getAuthToken();
 
   const formData = new FormData();
   formData.append('file', file);
@@ -317,14 +452,24 @@ export async function submitStudentAssignment({
     headers['X-Idempotency-Key'] = idempotencyKey.trim();
   }
 
+  onStatusChange?.('uploading');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'uploading' });
+
   let response;
   try {
     response = await fetch(`${apiBase}/api/submissions/upload`, {
       method: 'POST',
       headers,
-      body: formData
+      body: formData,
+      signal
     });
   } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Upload cancelled.');
+      err.code = 'UPLOAD_CANCELLED';
+      err.status = 499;
+      throw err;
+    }
     const err = new Error(`Network error connecting to backend: ${netErr.message}`);
     err.code = 'SERVER_UNAVAILABLE';
     throw err;
@@ -479,7 +624,20 @@ export async function downloadAssignmentPdf(assignmentId, suggestedFileName = 'a
     throw err;
   }
 
-  const blob = await response.blob();
+  let blob;
+  try {
+    blob = await readResponseAsBlob(response, 'application/pdf');
+    if (blob.size === 0) {
+      const err = new Error('The downloaded PDF file is empty (0 bytes).');
+      err.code = 'EMPTY_FILE';
+      throw err;
+    }
+  } catch (readErr) {
+    if (readErr?.code) throw readErr;
+    const err = new Error('PDF download was interrupted before completing. Please retry.');
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 
   // If in browser environment with window.URL, trigger download
   if (typeof window !== 'undefined' && window.URL && typeof document !== 'undefined') {
@@ -504,16 +662,49 @@ export async function downloadAssignmentPdf(assignmentId, suggestedFileName = 'a
  * @param {string} [overrideToken=null]
  * @returns {Promise<{ success: boolean, assignment: Object, submissions: Array<Object>, totalSubmissions: number }>}
  */
-export async function getAssignmentSubmissions(assignmentId, overrideToken = null) {
+export async function getDirectorOversightSummary({ department = '', year = '', section = '', teacherUid = '' } = {}, overrideToken = null) {
+  const token = await getAuthToken(overrideToken);
+  const apiBase = getApiBaseUrl();
+  const params = new URLSearchParams();
+  if (department) params.set('department', department);
+  if (year) params.set('year', year);
+  if (section) params.set('section', section);
+  if (teacherUid) params.set('teacherUid', teacherUid);
+  const query = params.toString() ? `?${params.toString()}` : '';
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/api/assignments/oversight-summary${query}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch (netErr) {
+    const err = new Error(`Network error connecting to backend: ${netErr.message}`);
+    err.code = 'SERVER_UNAVAILABLE';
+    throw err;
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
+    const err = new Error(errorBody.error || `Failed to load assignment oversight (${response.status})`);
+    err.code = errorBody.code || `HTTP_${response.status}`;
+    err.status = response.status;
+    throw err;
+  }
+
+  return await response.json();
+}
+
+export async function getAssignmentSubmissions(assignmentId, overrideToken = null, options = {}) {
   if (!assignmentId) {
     throw new Error('assignmentId is required.');
   }
   const token = await getAuthToken(overrideToken);
   const apiBase = getApiBaseUrl();
+  const sectionQuery = options?.section ? `?section=${encodeURIComponent(String(options.section))}` : '';
 
   let response;
   try {
-    response = await fetch(`${apiBase}/api/assignments/${encodeURIComponent(assignmentId)}/submissions`, {
+    response = await fetch(`${apiBase}/api/assignments/${encodeURIComponent(assignmentId)}/submissions${sectionQuery}`, {
       headers: {
         Authorization: `Bearer ${token}`
       }
@@ -573,7 +764,20 @@ export async function downloadSubmissionPdf(submissionId, suggestedFileName = 's
     throw err;
   }
 
-  const blob = await response.blob();
+  let blob;
+  try {
+    blob = await readResponseAsBlob(response, 'application/pdf');
+    if (blob.size === 0) {
+      const err = new Error('The downloaded PDF file is empty (0 bytes).');
+      err.code = 'EMPTY_FILE';
+      throw err;
+    }
+  } catch (readErr) {
+    if (readErr?.code) throw readErr;
+    const err = new Error('PDF download was interrupted before completing. Please retry.');
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 
   if (typeof window !== 'undefined' && window.URL && typeof document !== 'undefined') {
     const blobUrl = window.URL.createObjectURL(blob);
@@ -642,10 +846,11 @@ export async function getSectionStudents({ department, year, section, institutio
  * @param {string} assignmentId
  * @returns {Promise<Blob>}
  */
-export async function fetchAssignmentPdfBlob(assignmentId) {
+export async function fetchAssignmentPdfBlob(assignmentId, options = {}) {
   if (!assignmentId) {
     throw new Error('assignmentId is required.');
   }
+  const signal = options?.signal || null;
   const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
 
@@ -654,9 +859,16 @@ export async function fetchAssignmentPdfBlob(assignmentId) {
     response = await fetch(`${apiBase}/api/assignments/${encodeURIComponent(assignmentId)}/file`, {
       headers: {
         Authorization: `Bearer ${token}`
-      }
+      },
+      ...(signal ? { signal } : {})
     });
   } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Preview loading cancelled.');
+      err.code = 'DOWNLOAD_CANCELLED';
+      err.name = 'AbortError';
+      throw err;
+    }
     const err = new Error(`Network error connecting to backend: ${netErr.message}`);
     err.code = 'SERVER_UNAVAILABLE';
     throw err;
@@ -670,7 +882,26 @@ export async function fetchAssignmentPdfBlob(assignmentId) {
     throw err;
   }
 
-  return await response.blob();
+  try {
+    const blob = await readResponseAsBlob(response, 'application/pdf');
+    if (blob.size === 0) {
+      const err = new Error('The downloaded PDF file is empty (0 bytes).');
+      err.code = 'EMPTY_FILE';
+      throw err;
+    }
+    return blob;
+  } catch (readErr) {
+    if (signal?.aborted || readErr?.name === 'AbortError') {
+      const err = new Error('Preview loading cancelled.');
+      err.code = 'DOWNLOAD_CANCELLED';
+      err.name = 'AbortError';
+      throw err;
+    }
+    if (readErr?.code) throw readErr;
+    const err = new Error('PDF download was interrupted before completing. Please click Retry.');
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 }
 
 /**
@@ -681,10 +912,11 @@ export async function fetchAssignmentPdfBlob(assignmentId) {
  * @param {string} [overrideToken=null]
  * @returns {Promise<Blob>}
  */
-export async function fetchSubmissionPdfBlob(submissionId, overrideToken = null) {
+export async function fetchSubmissionPdfBlob(submissionId, overrideToken = null, options = {}) {
   if (!submissionId) {
     throw new Error('submissionId is required.');
   }
+  const signal = options?.signal || null;
   const token = await getAuthToken(overrideToken);
   const apiBase = getApiBaseUrl();
 
@@ -693,9 +925,16 @@ export async function fetchSubmissionPdfBlob(submissionId, overrideToken = null)
     response = await fetch(`${apiBase}/api/submissions/${encodeURIComponent(submissionId)}/file`, {
       headers: {
         Authorization: `Bearer ${token}`
-      }
+      },
+      ...(signal ? { signal } : {})
     });
   } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Preview loading cancelled.');
+      err.code = 'DOWNLOAD_CANCELLED';
+      err.name = 'AbortError';
+      throw err;
+    }
     const err = new Error(`Network error connecting to backend: ${netErr.message}`);
     err.code = 'SERVER_UNAVAILABLE';
     throw err;
@@ -709,7 +948,26 @@ export async function fetchSubmissionPdfBlob(submissionId, overrideToken = null)
     throw err;
   }
 
-  return await response.blob();
+  try {
+    const blob = await readResponseAsBlob(response, 'application/pdf');
+    if (blob.size === 0) {
+      const err = new Error('The downloaded PDF file is empty (0 bytes).');
+      err.code = 'EMPTY_FILE';
+      throw err;
+    }
+    return blob;
+  } catch (readErr) {
+    if (signal?.aborted || readErr?.name === 'AbortError') {
+      const err = new Error('Preview loading cancelled.');
+      err.code = 'DOWNLOAD_CANCELLED';
+      err.name = 'AbortError';
+      throw err;
+    }
+    if (readErr?.code) throw readErr;
+    const err = new Error('PDF download was interrupted before completing. Please click Retry.');
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 }
 
 export default {

@@ -2,10 +2,18 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator } from 'firebase/auth';
 import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
 import { validateFrontendDemoConfig } from './demoGuard.js';
+import {
+  SAFE_LOCAL_PLACEHOLDER_PROJECT_ID,
+  assertSafeLocalDevFirebaseConfig,
+  isStagingFrontendEnvironment,
+  assertValidStagingFrontendConfig,
+  warnIfLocalDevTargetsProduction
+} from './localDevSafety.js';
 
 // Firebase configuration loaded strictly from Vite environment variables (with safe fallback for Node test runners)
 const env = (typeof import.meta !== 'undefined' && import.meta.env) ? import.meta.env : {};
 
+let localEmulatorBinding = null;
 let validatedDemo = null;
 let firebaseConfig;
 
@@ -27,12 +35,47 @@ if (
     messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '1234567890',
     appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:1234567890:web:demosangam',
   };
-} else {
+} else if (import.meta.env?.DEV) {
+  // FD-044: Fail closed BEFORE initializeApp/getAuth/getFirestore in ordinary local dev.
+  const devSafety = assertSafeLocalDevFirebaseConfig(env);
+  if (devSafety.mode === 'local_emulator') {
+    localEmulatorBinding = {
+      projectId: devSafety.projectId,
+      authUrl: devSafety.authEmulator.url,
+      firestoreHost: devSafety.firestoreEmulator.host,
+      firestorePort: devSafety.firestoreEmulator.port
+    };
+  } else if (devSafety.mode === 'production_opt_in' && typeof window !== 'undefined') {
+    warnIfLocalDevTargetsProduction({
+      projectId: devSafety.projectId,
+      useEmulators: false,
+      demoMode: false,
+      isDev: true
+    });
+  }
   firebaseConfig = {
     apiKey: env.VITE_FIREBASE_API_KEY || 'demo-api-key',
-    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || 'demo.firebaseapp.com',
-    projectId: env.VITE_FIREBASE_PROJECT_ID || 'sangam-30ac8',
-    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || 'demo.appspot.com',
+    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || `${devSafety.projectId}.firebaseapp.com`,
+    projectId: devSafety.projectId,
+    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || `${devSafety.projectId}.appspot.com`,
+    messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '1234567890',
+    appId: env.VITE_FIREBASE_APP_ID || '1:1234567890:web:local',
+  };
+} else {
+  // Staging build: fail closed BEFORE initializeApp() on missing/prod/mismatched config
+  if (isStagingFrontendEnvironment(env)) {
+    assertValidStagingFrontendConfig(env);
+  }
+  // Production build OR offline Node test runner: never silently fall back to production projectId in tests
+  const resolvedProjectId = env.VITE_FIREBASE_PROJECT_ID || (import.meta.env?.PROD ? '' : SAFE_LOCAL_PLACEHOLDER_PROJECT_ID);
+  if (import.meta.env?.PROD && !resolvedProjectId) {
+    throw new Error('CONFIGURATION ERROR: VITE_FIREBASE_PROJECT_ID must be configured for production builds.');
+  }
+  firebaseConfig = {
+    apiKey: env.VITE_FIREBASE_API_KEY || 'demo-api-key',
+    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || `${resolvedProjectId}.firebaseapp.com`,
+    projectId: resolvedProjectId,
+    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || `${resolvedProjectId}.appspot.com`,
     messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '1234567890',
     appId: env.VITE_FIREBASE_APP_ID || '1:1234567890:web:mock',
   };
@@ -55,36 +98,31 @@ const app = existingApps.length === 0 ? initializeApp(firebaseConfig) : getApp()
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 
-// Connect to local loopback emulators ONLY in explicit DEV frontend-demo mode.
+// Connect to local loopback emulators in explicit DEV frontend-demo mode OR validated local emulator dev mode.
 // Track exact emulator binding across HMR so reloads never drop or drift to production.
-if (
-  import.meta.env?.DEV &&
-  import.meta.env?.MODE === 'frontend-demo' &&
-  import.meta.env?.VITE_SANGAM_DEMO_MODE === 'true' &&
-  import.meta.env?.VITE_USE_EMULATORS === 'true' &&
-  validatedDemo
-) {
+const activeEmulatorTarget = validatedDemo || localEmulatorBinding;
+if (import.meta.env?.DEV && activeEmulatorTarget) {
   const globalRef = typeof globalThis !== 'undefined' ? globalThis : {};
   const prior = globalRef.__SANGAM_EMULATOR_STATE__;
   if (prior) {
     if (
-      prior.projectId !== validatedDemo.projectId ||
-      prior.authUrl !== validatedDemo.authUrl ||
-      prior.firestoreHost !== validatedDemo.firestoreHost ||
-      prior.firestorePort !== validatedDemo.firestorePort
+      prior.projectId !== activeEmulatorTarget.projectId ||
+      prior.authUrl !== activeEmulatorTarget.authUrl ||
+      prior.firestoreHost !== activeEmulatorTarget.firestoreHost ||
+      prior.firestorePort !== activeEmulatorTarget.firestorePort
     ) {
       throw new Error(
         'DEMO ISOLATION ERROR: HMR detected mismatched emulator binding; refusing to reconnect Firebase.'
       );
     }
   } else {
-    connectAuthEmulator(auth, validatedDemo.authUrl, { disableWarnings: true });
-    connectFirestoreEmulator(db, validatedDemo.firestoreHost, validatedDemo.firestorePort);
+    connectAuthEmulator(auth, activeEmulatorTarget.authUrl, { disableWarnings: true });
+    connectFirestoreEmulator(db, activeEmulatorTarget.firestoreHost, activeEmulatorTarget.firestorePort);
     globalRef.__SANGAM_EMULATOR_STATE__ = {
-      projectId: validatedDemo.projectId,
-      authUrl: validatedDemo.authUrl,
-      firestoreHost: validatedDemo.firestoreHost,
-      firestorePort: validatedDemo.firestorePort,
+      projectId: activeEmulatorTarget.projectId,
+      authUrl: activeEmulatorTarget.authUrl,
+      firestoreHost: activeEmulatorTarget.firestoreHost,
+      firestorePort: activeEmulatorTarget.firestorePort,
     };
   }
 }

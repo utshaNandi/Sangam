@@ -69,3 +69,9 @@ Thumbs.db
 
 .vercel
 
+# Resumable upload partials, local backups, and diagnostic dumps
+*.part
+*.dump
+*_checkpoint/
+batch10_*/
+

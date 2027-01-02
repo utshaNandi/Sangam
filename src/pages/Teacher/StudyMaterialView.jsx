@@ -2,6 +2,9 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Icons } from './Icons.jsx';
 import { getStorageStatus, getGoogleAuthUrl } from '../../services/storageService.js';
+import { useUploadTracker } from '../../hooks/useUploadTracker.js';
+import { UploadProgressBar } from '../../components/UploadProgressBar.jsx';
+import { classifyUploadError } from '../../services/uploadErrorMapper.js';
 import { fetchMyAssignedSubjects } from '../../services/subjectService.js';
 import {
   fetchStudyMaterials,
@@ -114,6 +117,7 @@ export default function StudyMaterialView({
   const [uploadFile, setUploadFile] = useState(null);
   const [isSubmittingUpload, setIsSubmittingUpload] = useState(false);
   const [uploadClientError, setUploadClientError] = useState('');
+  const smUploadTracker = useUploadTracker();
 
   // Drive File Browsing & Selection State
   const [driveFiles, setDriveFiles] = useState([]);
@@ -357,19 +361,20 @@ export default function StudyMaterialView({
     return list;
   }, [historyMaterials, activeCategory, searchQuery]);
 
-  // Handle File Selection with 25MB check
+  // Handle File Selection with 50 MB check
   const handleFileSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     if (file.size > MAX_STUDY_MATERIAL_FILE_SIZE) {
-      setUploadClientError(`Selected file (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the 25MB maximum limit. Please select a smaller document.`);
+      setUploadClientError(`Selected file (${(file.size / (1024 * 1024)).toFixed(1)} MiB) exceeds the 50 MiB maximum limit. Please select a smaller document.`);
       setUploadFile(null);
       return;
     }
 
     setUploadClientError('');
     setUploadFile(file);
+    smUploadTracker.markFileSelected(file);
     if (!uploadTitle || uploadTitle.trim() === '') {
       setUploadTitle(file.name.replace(/\.pdf$/i, ''));
     }
@@ -386,7 +391,8 @@ export default function StudyMaterialView({
 
   // Handle Upload Submission (Local Upload Mode)
   const handleUploadSubmit = async (e) => {
-    e.preventDefault();
+    if (e?.preventDefault) e.preventDefault();
+    if (isSubmittingUpload || smUploadTracker.isActive) return;
     if (!uploadFile) {
       setUploadClientError('Please select a file to upload.');
       return;
@@ -411,38 +417,57 @@ export default function StudyMaterialView({
     setIsSubmittingUpload(true);
     setActionError(null);
 
-    try {
-      const newMaterial = await uploadStudyMaterial({
-        file: uploadFile,
-        title: uploadTitle.trim(),
-        subjectId: uploadSubjectId,
-        department: currentDept,
-        year: currentYear,
-        scope: uploadScope,
-        section: uploadScope === 'section' ? uploadSection : null,
-        category: uploadCategory,
-        description: uploadDescription.trim(),
-        isPublished: false
-      });
+    const outcome = await smUploadTracker.run({
+      file: uploadFile,
+      resume: true,
+      executor: ({ signal, onProgress, onStatusChange, existingSessionId, onSessionCreated }) =>
+        uploadStudyMaterial({
+          file: uploadFile,
+          title: uploadTitle.trim(),
+          subjectId: uploadSubjectId,
+          department: currentDept,
+          year: currentYear,
+          scope: uploadScope,
+          section: uploadScope === 'section' ? uploadSection : null,
+          category: uploadCategory,
+          description: uploadDescription.trim(),
+          isPublished: false,
+          signal,
+          onProgress,
+          onStatusChange,
+          existingSessionId,
+          onSessionCreated
+        })
+    });
 
-      setActionSuccess(`Study material "${uploadTitle}" uploaded to your Google Drive as an unpublished draft.`);
+    setIsSubmittingUpload(false);
+    if (outcome?.ignored) return;
+
+    if (outcome?.ok) {
+      const newMaterial = outcome.result;
+      setActionSuccess(
+        outcome.completedBeforeCancel
+          ? `Upload already completed — "${uploadTitle}" was saved as an unpublished draft before cancellation reached the server.`
+          : `Study material "${uploadTitle}" uploaded to your Google Drive as an unpublished draft.`
+      );
       setIsUploadOpen(false);
       setUploadTitle('');
       setUploadDescription('');
       setUploadFile(null);
+      smUploadTracker.reset();
 
       // Prepend or refresh
       setMaterials(prev => [newMaterial, ...prev.filter(m => m.id !== newMaterial.id)]);
       setTimeout(() => setActionSuccess(null), 5000);
-    } catch (err) {
-      console.error('[StudyMaterialView] Upload error:', err);
-      if (err.code === 'DRIVE_NOT_CONNECTED' || err.statusCode === 424) {
-        setActionError('Google Drive is not connected. Please connect your Google Drive account in Settings before uploading materials.');
+    } else {
+      const info = outcome?.info || classifyUploadError(outcome?.error);
+      if (info.isCancelled) {
+        // Clear cancelled file so user cannot accidentally re-submit it; keep metadata intact
+        setUploadFile(null);
+        setUploadClientError('');
       } else {
-        setActionError(err.message || 'Failed to upload study material.');
+        setUploadClientError(info.message);
       }
-    } finally {
-      setIsSubmittingUpload(false);
     }
   };
 
@@ -740,11 +765,19 @@ export default function StudyMaterialView({
             onSelectDriveFile={handleSelectDriveFile}
             onSubmit={uploadSourceMode === 'drive' ? handlePublishFromDriveSubmit : handleUploadSubmit}
             onCancel={() => {
+              if (isSubmittingUpload) {
+                smUploadTracker.cancel();
+                return;
+              }
               setIsUploadOpen(false);
               setUploadClientError('');
+              smUploadTracker.reset();
             }}
             isSubmitting={isSubmittingUpload}
             clientError={uploadClientError}
+            uploadState={smUploadTracker.state}
+            onCancelUpload={smUploadTracker.cancel}
+            onRetryUpload={() => handleUploadSubmit({ preventDefault() {} })}
             onNavigate={onNavigate}
           />
         )}
@@ -1053,11 +1086,19 @@ export default function StudyMaterialView({
           onSelectDriveFile={handleSelectDriveFile}
           onSubmit={uploadSourceMode === 'drive' ? handlePublishFromDriveSubmit : handleUploadSubmit}
           onCancel={() => {
+            if (isSubmittingUpload) {
+              smUploadTracker.cancel();
+              return;
+            }
             setIsUploadOpen(false);
             setUploadClientError('');
+            smUploadTracker.reset();
           }}
           isSubmitting={isSubmittingUpload}
           clientError={uploadClientError}
+          uploadState={smUploadTracker.state}
+          onCancelUpload={smUploadTracker.cancel}
+          onRetryUpload={() => handleUploadSubmit({ preventDefault() {} })}
           onNavigate={onNavigate}
         />
       )}
@@ -1341,6 +1382,9 @@ function UploadMaterialForm({
   onCancel,
   isSubmitting,
   clientError,
+  uploadState = null,
+  onCancelUpload = null,
+  onRetryUpload = null,
   onNavigate
 }) {
   const fileInputRef = useRef(null);
@@ -1686,7 +1730,7 @@ function UploadMaterialForm({
                     <span className="w-5 h-5 rounded-md bg-[#171717] text-white flex items-center justify-center text-[10px] font-bold shrink-0">2</span>
                     <h4 className="text-xs font-bold text-slate-900">File Attachment</h4>
                   </div>
-                  <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">Max 25 MB</span>
+                  <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">Max 50 MB</span>
                 </div>
 
                 <input
@@ -1720,7 +1764,7 @@ function UploadMaterialForm({
                       Click to browse <span className="font-normal text-slate-500">or drag and drop your file</span>
                     </p>
                     <p className="text-[11px] text-slate-400 mt-1 font-medium">
-                      PDF documents up to 25 MB
+                      PDF documents up to 50 MB
                     </p>
                   </div>
                 ) : (
@@ -1922,6 +1966,19 @@ function UploadMaterialForm({
               </div>
             </div>
           </div>
+
+          {/* Inline Upload Progress / Cancel / Retry */}
+          {uploadSourceMode === 'upload' && uploadState && uploadState.phase !== 'idle' && uploadState.phase !== 'file_selected' && uploadState.phase !== 'completed' && (
+            <div className="px-5 sm:px-6 pb-3 shrink-0">
+              <UploadProgressBar
+                state={uploadState}
+                onCancel={onCancelUpload}
+                onRetry={onRetryUpload}
+                variant="slate"
+                compact
+              />
+            </div>
+          )}
 
           {/* Footer Actions - Fixed at Bottom */}
           <div className="px-5 py-3.5 sm:px-6 sm:py-4 border-t border-slate-100 bg-slate-50/90 flex items-center justify-between sm:justify-end gap-3 shrink-0">

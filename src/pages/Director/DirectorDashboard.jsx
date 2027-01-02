@@ -1,11 +1,44 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { Icons } from '../Teacher/Icons';
 import DirectorCharacter from '../../components/director/DirectorCharacter';
+import { fetchAnnouncements } from '../../services/announcementService.js';
+import { getDirectorOversightSummary } from '../../services/storageService.js';
 
 export default function DirectorDashboard({ onNavigate }) {
-  const totalStudents = '1,240';
-  const totalFaculty = '120';
-  const programmes = '7';
+  const [recentAnnouncements, setRecentAnnouncements] = useState([]);
+  const [oversightStats, setOversightStats] = useState(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    fetchAnnouncements({ page: 1, limit: 3 })
+      .then((data) => {
+        if (!isMounted) return;
+        const list = Array.isArray(data?.announcements) ? data.announcements : [];
+        setRecentAnnouncements(list);
+      })
+      .catch(() => {
+        if (isMounted) setRecentAnnouncements([]);
+      });
+
+    getDirectorOversightSummary()
+      .then((data) => {
+        if (!isMounted) return;
+        setOversightStats(data?.summary || data || null);
+      })
+      .catch(() => {
+        if (isMounted) setOversightStats(null);
+      });
+
+    return () => { isMounted = false; };
+  }, []);
+
+  // Only display verified real counts; use honest '—' where no institution-wide endpoint exists yet.
+  const totalStudents = '—';
+  const totalFaculty = oversightStats?.facultyCount !== undefined ? String(oversightStats.facultyCount) : '—';
+  const programmes = '—';
+  const activeSectionsDisplay = oversightStats?.sectionCount !== undefined ? String(oversightStats.sectionCount) : '—';
+  const avgAttendanceDisplay = '—';
+  const activeAlertsDisplay = '—';
   
   return (
     <div className="animate-hero-fade-up">
@@ -37,18 +70,21 @@ export default function DirectorDashboard({ onNavigate }) {
                 </button>
               </div>
               <div className="space-y-3">
-                {[
-                  { id: 1, title: "Mid-Semester Examination Schedule Released", scope: "Institution-wide", date: "Today" },
-                  { id: 2, title: "Faculty Meeting: Department of CSE", scope: "Faculty", date: "Yesterday" },
-                  { id: 3, title: "Updates to Academic Policies 2026", scope: "Institution-wide", date: "Oct 12" }
-                ].map(a => (
-                  <div key={a.id} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-2xl border border-slate-100 hover:border-theme-primary/30 hover:bg-theme-bg/30 hover:shadow-[0_4px_20px_rgba(0,0,0,0.04)] hover:-translate-y-1 transition-all duration-300 cursor-pointer group" onClick={() => onNavigate && onNavigate('Announcements')}>
-                    <div>
-                      <h4 className="font-bold text-slate-900 group-hover:text-theme-primary transition-colors duration-300">{a.title}</h4>
-                      <p className="text-sm text-slate-500 font-medium mt-1">{a.scope} • {a.date}</p>
+                {recentAnnouncements.length === 0 ? (
+                  <p className="text-sm text-slate-500 font-medium py-2">No announcements published yet.</p>
+                ) : (
+                  recentAnnouncements.map(a => (
+                    <div key={a.id} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-2xl border border-slate-100 hover:border-theme-primary/30 hover:bg-theme-bg/30 hover:shadow-[0_4px_20px_rgba(0,0,0,0.04)] hover:-translate-y-1 transition-all duration-300 cursor-pointer group" onClick={() => onNavigate && onNavigate('Announcements')}>
+                      <div>
+                        <h4 className="font-bold text-slate-900 group-hover:text-theme-primary transition-colors duration-300">{a.title}</h4>
+                        <p className="text-sm text-slate-500 font-medium mt-1">
+                          {a.scopeType === 'institution' ? 'Institution-wide' : (a.section || a.department || 'Announcement')}
+                          {a.createdAt ? ` • ${new Date(a.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}` : ''}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </section>
           </div>
@@ -73,15 +109,15 @@ export default function DirectorDashboard({ onNavigate }) {
               <div className="space-y-4">
                 <div className="flex justify-between items-center pb-4 border-b border-slate-100">
                   <span className="text-slate-500 font-medium">Avg. Attendance</span>
-                  <span className="font-bold text-theme-primary text-lg">87.2%</span>
+                  <span className="font-bold text-theme-primary text-lg">{avgAttendanceDisplay}</span>
                 </div>
                 <div className="flex justify-between items-center pb-4 border-b border-slate-100">
                   <span className="text-slate-500 font-medium">Active Sections</span>
-                  <span className="font-bold text-slate-900 text-lg">42</span>
+                  <span className="font-bold text-slate-900 text-lg">{activeSectionsDisplay}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="text-slate-500 font-medium">Active Alerts</span>
-                  <span className="font-bold text-rose-500 text-lg bg-rose-50 px-2 py-0.5 rounded-lg">3</span>
+                  <span className="font-bold text-rose-500 text-lg bg-rose-50 px-2 py-0.5 rounded-lg">{activeAlertsDisplay}</span>
                 </div>
               </div>
             </section>

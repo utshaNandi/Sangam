@@ -21,6 +21,9 @@ import {
   ViewerDialog,
 } from './StudyMaterialDialogs.jsx';
 import './studyMaterialRef.css';
+import { useUploadTracker } from '../../../hooks/useUploadTracker.js';
+import { UploadProgressBar } from '../../../components/UploadProgressBar.jsx';
+import { buildHandoffToken, resolveInitialHandoffAction } from '../../../utils/studyMaterialHandoff.js';
 
 const DATE_FMT = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
@@ -214,7 +217,16 @@ function MaterialCard({ post, file, repo, paused, onOpen, onEdit }) {
   );
 }
 
-export default function StudyMaterialRef({ teacher, group, repo, subjectId = null, onExit }) {
+export default function StudyMaterialRef({
+  teacher,
+  group,
+  repo,
+  subjectId = null,
+  handoff = null,
+  onConsumeHandoff = null,
+  onDriveMutated = null,
+  onExit
+}) {
   const [catalog, setCatalog] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [here, setHere] = useState('');
@@ -228,6 +240,15 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
   const [resetAttr, setResetAttr] = useState(false);
 
   const toastTimerRef = useRef(null);
+  const handoffConsumedRef = useRef('');
+  const handoffRef = useRef(handoff);
+  const onConsumeHandoffRef = useRef(onConsumeHandoff);
+  useEffect(() => {
+    handoffRef.current = handoff;
+    onConsumeHandoffRef.current = onConsumeHandoff;
+  }, [handoff, onConsumeHandoff]);
+  const driveUploadTracker = useUploadTracker();
+  const lastDriveUploadRef = useRef(null);
   const headingRef = useRef(null);
   const headingTitleRef = useRef(null);
   const uploadBtnRef = useRef(null);
@@ -279,6 +300,24 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
         if (cancelled) return;
         setCatalog(next);
         setLoadError('');
+        const pendingHandoff = handoffRef.current;
+        if (pendingHandoff) {
+          const token = buildHandoffToken(pendingHandoff);
+          if (token && handoffConsumedRef.current !== token) {
+            handoffConsumedRef.current = token;
+            const action = resolveInitialHandoffAction({ handoff: pendingHandoff, catalog: next });
+            onConsumeHandoffRef.current?.();
+            if (action.type === 'open_composer') {
+              if (action.folderId) setHere(action.folderId);
+              setModal({ type: 'composer', initialFile: action.file });
+            } else if (action.type === 'open_edit') {
+              setModal({ type: 'edit', post: action.post });
+              if (action.notice) toast(action.notice);
+            } else if (action.type === 'not_found' && action.notice) {
+              toast(action.notice);
+            }
+          }
+        }
         if (next.driveConnected === false) {
           toast('Google Drive is not connected. Connect Drive in Settings to browse or upload files.');
         }
@@ -511,6 +550,7 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
       if (!material) {
         throw new Error('Publication unconfirmed. Refresh before retrying.');
       }
+      onDriveMutated?.();
       return material;
     },
     after: async (file, material, current) => {
@@ -618,23 +658,84 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
   const handleUploadSelection = async (fileList, asDirectory = false) => {
     const selected = Array.from(fileList || []);
     if (!selected.length) return [];
+    if (driveUploadTracker.isActive) {
+      toast('An upload is already in progress. Cancel or wait for it to finish.');
+      return [];
+    }
+    const targetFolderId = here || null;
     const targetName = here ? folderMap.get(here)?.name || 'folder' : 'My Drive';
+    lastDriveUploadRef.current = { selected, targetFolderId, targetName, asDirectory };
     toast(`Saving ${selected.length} ${selected.length === 1 ? 'file' : 'files'} to ${targetName}…`);
-    const { added, failed } = await repo.uploadFiles(selected, here || null, asDirectory);
+
+    let added = [];
+    let failed = [];
+
+    const outcome = await driveUploadTracker.run({
+      file: selected[0],
+      resume: false,
+      executor: async (transferOptions) => {
+        const res = await repo.uploadFiles(selected, targetFolderId, asDirectory, transferOptions);
+        added = res.added || [];
+        failed = res.failed || [];
+        if (failed.length && !added.length && failed[0]?.rawError) {
+          throw failed[0].rawError;
+        }
+        return res;
+      },
+    });
+
     await refresh();
-    if (failed.length) {
-      toast(`Added ${added.length} files. Could not upload ${failed.length}: ${failed[0].error}`);
-    } else if (added.length) {
-      toast(`Added to ${targetName}`);
+
+    if (outcome?.ok) {
+      lastDriveUploadRef.current = null;
+      if (outcome.completedBeforeCancel) {
+        toast('Upload already completed.');
+      } else if (failed.length) {
+        if (added.length) onDriveMutated?.();
+        toast(`Added ${added.length} files. Could not upload ${failed.length}: ${failed[0].error}`);
+      } else if (added.length) {
+        onDriveMutated?.();
+        toast(`Added to ${targetName}`);
+      }
+    } else if (outcome?.info?.isCancelled) {
+      toast('Upload cancelled.');
+    } else if (outcome?.info) {
+      toast(outcome.info.message);
     }
     return added;
   };
 
-  const handleUploadSingleForModal = async (file) => {
-    const { added, failed } = await repo.uploadFiles([file], here || null, false);
-    if (failed.length) throw new Error(failed[0].error || 'Upload failed.');
+  const handleRetryDriveUpload = async () => {
+    const last = lastDriveUploadRef.current;
+    if (!last?.selected?.length || driveUploadTracker.isActive) return;
+    const outcome = await driveUploadTracker.run({
+      file: last.selected[0],
+      resume: true,
+      executor: async (transferOptions) => {
+        const res = await repo.uploadFiles(last.selected, last.targetFolderId, last.asDirectory, transferOptions);
+        if (res.failed?.length && !res.added?.length && res.failed[0]?.rawError) {
+          throw res.failed[0].rawError;
+        }
+        return res;
+      },
+    });
     await refresh();
-    return added[0] || null;
+    if (outcome?.ok) {
+      lastDriveUploadRef.current = null;
+      if (outcome.result?.added?.length) onDriveMutated?.();
+      toast(`Added to ${last.targetName}`);
+    } else if (outcome?.info?.isCancelled) {
+      toast('Upload cancelled.');
+    } else if (outcome?.info) {
+      toast(outcome.info.message);
+    }
+  };
+
+  const handleUploadSingleForModal = async (file) => {
+    const uploaded = await repo.uploadMaterialFile(file);
+    if (uploaded) onDriveMutated?.();
+    await refresh();
+    return uploaded || null;
   };
 
   const handleGoBack = () => {
@@ -802,6 +903,21 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
             <RefIcon name="x" size={18} />
           </button>
         </div>
+
+        {/* Inline Upload Progress / Cancel / Retry (hidden when idle) */}
+        {driveUploadTracker.state.phase !== 'idle' &&
+          driveUploadTracker.state.phase !== 'file_selected' &&
+          driveUploadTracker.state.phase !== 'completed' && (
+            <div style={{ padding: '0 14px 10px' }}>
+              <UploadProgressBar
+                state={driveUploadTracker.state}
+                onCancel={driveUploadTracker.cancel}
+                onRetry={handleRetryDriveUpload}
+                variant="warm"
+                compact
+              />
+            </div>
+          )}
 
         <div className="drive-list">
           <nav
@@ -1092,6 +1208,7 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
           existingNames={currentFolders.map((f) => f.name)}
           onCreate={async (name) => {
             await repo.createFolder(name, here || null);
+            onDriveMutated?.();
             await refresh();
             toast('Folder created');
           }}
@@ -1125,6 +1242,7 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
           initialFile={modal.initialFile}
           onUploadSingle={handleUploadSingleForModal}
           onPublished={async (sectionName) => {
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);
@@ -1142,6 +1260,7 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
           onUploadSingle={handleUploadSingleForModal}
           onSave={async (payload) => {
             await repo.update(payload);
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);
@@ -1149,6 +1268,7 @@ export default function StudyMaterialRef({ teacher, group, repo, subjectId = nul
           }}
           onRemove={async (materialId) => {
             await repo.remove(materialId);
+            onDriveMutated?.();
             setSearch('');
             await refresh();
             setDrawerOpen(false);

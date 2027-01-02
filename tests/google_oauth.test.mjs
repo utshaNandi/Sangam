@@ -1,3 +1,4 @@
+import './helpers/offlineEnv.mjs';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -446,6 +447,7 @@ await runAsyncTest('[MOCKED FIRESTORE] 3.1: Encrypts access and refresh tokens w
       scope: GOOGLE_OAUTH_SCOPES.join(' ')
     },
     profile: {
+      id: 'goog_sharma',
       email: 'dr.sharma@sangam.edu',
       name: 'Dr. Sharma'
     }
@@ -494,7 +496,7 @@ await runAsyncTest('[MOCKED FIRESTORE] 3.2: Rejects save when refresh token is m
           access_token: 'ya29.only_access_token',
           expiry_date: Date.now() + 3600 * 1000
         },
-        profile: { email: 'teacher@sangam.edu' }
+        profile: { id: 'goog_t3_1', email: 'teacher@sangam.edu' }
       });
     },
     /Missing refresh token from Google OAuth exchange/
@@ -527,7 +529,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.3: Valid unexpired access to
       refresh_token: '1//valid-refresh-token',
       expiry_date: Date.now() + 30 * 60 * 1000 // 30 minutes in the future (> 5m threshold)
     },
-    profile: { email: 'teacher@sangam.edu' }
+    profile: { id: 'goog_t3_1', email: 'teacher@sangam.edu' }
   });
 
   const returnedToken = await testService.getValidAccessToken(teacherUid);
@@ -566,7 +568,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.4: Expired or near-expiry to
       refresh_token: rawRefreshToken,
       expiry_date: Date.now() + 3 * 60 * 1000 // 3 minutes remaining (< 5m safety margin)
     },
-    profile: { email: 'near.expiry@sangam.edu' }
+    profile: { id: 'goog_near_expiry', email: 'near.expiry@sangam.edu' }
   });
 
   const activeToken = await testService.getValidAccessToken(teacherUid);
@@ -613,7 +615,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.5: Already-expired access to
       refresh_token: '1//refresh-token',
       expiry_date: Date.now() - 60 * 1000 // Expired 1 min ago
     },
-    profile: { email: 'expired@sangam.edu' }
+    profile: { id: 'goog_expired', email: 'expired@sangam.edu' }
   });
 
   const token = await testService.getValidAccessToken(teacherUid);
@@ -648,7 +650,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.6: Preserves existing refres
       refresh_token: originalRefreshToken,
       expiry_date: Date.now() - 5000
     },
-    profile: { email: 'preserve@sangam.edu' }
+    profile: { id: 'goog_preserve', email: 'preserve@sangam.edu' }
   });
 
   const beforeDoc = await testService.getIntegration(teacherUid);
@@ -678,13 +680,14 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.7: Handles missing credentia
   // 1. Non-existent teacher record
   await assert.rejects(
     async () => testService.getValidAccessToken('teacher_non_existent'),
-    /No Google Drive integration found for teacher/
+    /No (active )?Google Drive integration found for teacher/
   );
 
   // 2. Corrupted record missing refresh token
   const corruptedUid = 'teacher_corrupted_record';
   await mockDb.collection('faculty_storage_integrations').doc(corruptedUid).set({
     facultyUid: corruptedUid,
+    status: 'connected',
     encryptedAccessToken: 'some_encrypted_data',
     accessTokenIv: '123456789012345678901234',
     accessTokenAuthTag: 'abcdef1234567890abcdef1234567890',
@@ -722,7 +725,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.8: Handles revoked consent /
       refresh_token: '1//revoked-secret-refresh-token',
       expiry_date: Date.now() - 5000
     },
-    profile: { email: 'revoked@sangam.edu' }
+    profile: { id: 'goog_revoked', email: 'revoked@sangam.edu' }
   });
 
   await assert.rejects(
@@ -771,7 +774,7 @@ await runAsyncTest('[MOCKED FIRESTORE / PROVIDER] 3.9: Concurrency: Concurrent r
       refresh_token: '1//refresh-token',
       expiry_date: Date.now() - 5000
     },
-    profile: { email: 'concurrent@sangam.edu' }
+    profile: { id: 'goog_concurrent', email: 'concurrent@sangam.edu' }
   });
 
   // Launch two refresh requests at the same time
@@ -838,7 +841,8 @@ try {
     assert.strictEqual(res.status, 400);
     const data = await res.json();
     assert.strictEqual(data.success, false);
-    assert.ok(data.error.includes('Google authorization denied: access_denied'));
+    assert.strictEqual(data.code, 'OAUTH_ACCESS_DENIED');
+    assert.strictEqual(data.error, 'Google authorization was denied or could not be completed.');
   });
 
   await runAsyncTest('[INTEGRATION] 4.7: Disconnect flow decrypts token, calls revocation, and cleans up record', async () => {
@@ -862,7 +866,7 @@ try {
         refresh_token: testRefreshToken,
         expiry_date: Date.now() + 3600 * 1000
       },
-      profile: { email: 'faculty@sangam.edu' }
+      profile: { id: 'goog_disconnect_test', email: 'faculty@sangam.edu' }
     });
 
     const disconnectResult = await testService.disconnect(teacherUid);
@@ -871,7 +875,15 @@ try {
     assert.strictEqual(revokeCalledWith, testRefreshToken, 'Revocation must be called with decrypted refresh token');
 
     const postRecord = await testService.getIntegration(teacherUid);
-    assert.strictEqual(postRecord, null, 'Integration must be deleted after disconnect');
+    assert.ok(postRecord, 'Integration metadata must be preserved in disconnected state');
+    assert.strictEqual(postRecord.status, 'disconnected');
+    assert.strictEqual(postRecord.encryptedAccessToken, null, 'Access token ciphertext must be cleared');
+    assert.strictEqual(postRecord.accessTokenIv, null);
+    assert.strictEqual(postRecord.accessTokenAuthTag, null);
+    assert.strictEqual(postRecord.encryptedRefreshToken, null, 'Refresh token ciphertext must be cleared');
+    assert.strictEqual(postRecord.refreshTokenIv, null);
+    assert.strictEqual(postRecord.refreshTokenAuthTag, null);
+    assert.strictEqual(postRecord.googleAccountId, 'goog_disconnect_test', 'Google account binding must be preserved');
   });
 
   await runAsyncTest('[INTEGRATION] 4.8: Disconnect handles provider revocation failure gracefully without corruption', async () => {
@@ -888,7 +900,7 @@ try {
         refresh_token: '1//refresh-token',
         expiry_date: Date.now() + 3600 * 1000
       },
-      profile: { email: 'faculty@sangam.edu' }
+      profile: { id: 'goog_disconnect_net_fail', email: 'faculty@sangam.edu' }
     });
 
     const result = await testService.disconnect(teacherUid);
@@ -897,7 +909,10 @@ try {
     assert.ok(result.message.includes('provider revocation could not be confirmed'));
 
     const postRecord = await testService.getIntegration(teacherUid);
-    assert.strictEqual(postRecord, null);
+    assert.ok(postRecord);
+    assert.strictEqual(postRecord.status, 'disconnected');
+    assert.strictEqual(postRecord.encryptedAccessToken, null);
+    assert.strictEqual(postRecord.encryptedRefreshToken, null);
   });
 
   await runAsyncTest('[INTEGRATION] 4.9: CRITICAL AUDIT: Integration metadata structure NEVER leaks tokens or keys to status API', () => {
@@ -1003,20 +1018,20 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.1: Creates private \'San
       refresh_token: '1//refresh-token',
       expiry_date: Date.now() + 3600 * 1000
     },
-    profile: { email: 'teacher1@sangam.edu' }
+    profile: { id: 'goog_teacher1', email: 'teacher1@sangam.edu' }
   });
 
   const folder = await testService.getOrCreateCourseworkFolder(teacherUid);
 
-  assert.strictEqual(folder.name, 'Sangam Coursework');
+  assert.strictEqual(folder.name, 'Sangam coursework');
   assert.ok(folder.id, 'Must return a valid folder ID');
   assert.strictEqual(createdFolders.length, 1);
-  assert.strictEqual(createdFolders[0].name, 'Sangam Coursework');
+  assert.strictEqual(createdFolders[0].name, 'Sangam coursework');
 
   // Verify persistence in Firestore
   const stored = await testService.getIntegration(teacherUid);
   assert.strictEqual(stored.rootFolderId, folder.id);
-  assert.strictEqual(stored.rootFolderName, 'Sangam Coursework');
+  assert.strictEqual(stored.rootFolderName, 'Sangam coursework');
   assert.ok(stored.rootFolderCreatedAt);
   assert.strictEqual(stored.folderLockUntil, null, 'Lock lease must be cleared after completion');
 });
@@ -1050,7 +1065,7 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.2: Repeated requests ver
       refresh_token: '1//refresh-token',
       expiry_date: Date.now() + 3600 * 1000
     },
-    profile: { email: 'repeat@sangam.edu' }
+    profile: { id: 'goog_repeat', email: 'repeat@sangam.edu' }
   });
 
   // First call creates folder
@@ -1094,7 +1109,7 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.3: Concurrent requests d
       refresh_token: '1//refresh-token',
       expiry_date: Date.now() + 3600 * 1000
     },
-    profile: { email: 'concurrent.folder@sangam.edu' }
+    profile: { id: 'goog_concurrent_folder', email: 'concurrent.folder@sangam.edu' }
   });
 
   // Launch two concurrent folder creation requests simultaneously
@@ -1130,12 +1145,12 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.4: Enforces isolation be
 
   await testService.saveIntegration(teacherA, {
     tokens: { access_token: 'ya29.tokenA', refresh_token: '1//refA', expiry_date: Date.now() + 3600000 },
-    profile: { email: 'alpha@sangam.edu' }
+    profile: { id: 'goog_alpha', email: 'alpha@sangam.edu' }
   });
 
   await testService.saveIntegration(teacherB, {
     tokens: { access_token: 'ya29.tokenB', refresh_token: '1//refB', expiry_date: Date.now() + 3600000 },
-    profile: { email: 'beta@sangam.edu' }
+    profile: { id: 'goog_beta', email: 'beta@sangam.edu' }
   });
 
   const folderA = await testService.getOrCreateCourseworkFolder(teacherA);
@@ -1159,14 +1174,14 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.5: Handles missing integ
   // 1. Missing integration
   await assert.rejects(
     async () => testService.getOrCreateCourseworkFolder('unconnected_teacher'),
-    /No Google Drive integration found for teacher/
+    /No (active )?Google Drive integration found for teacher/
   );
 
   // 2. Revoked integration
   const revokedUid = 'teacher_revoked_folder';
   await testService.saveIntegration(revokedUid, {
     tokens: { access_token: 'ya29.stale', refresh_token: '1//ref-revoked', expiry_date: Date.now() - 1000 },
-    profile: { email: 'revoked.folder@sangam.edu' }
+    profile: { id: 'goog_revoked_folder', email: 'revoked.folder@sangam.edu' }
   });
 
   testService.getOAuth2Client = () => ({
@@ -1202,7 +1217,7 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.6: Handles Google API er
   const teacherUid = 'teacher_drive_api_fail';
   await testService.saveIntegration(teacherUid, {
     tokens: { access_token: 'ya29.token', refresh_token: '1//ref', expiry_date: Date.now() + 3600000 },
-    profile: { email: 'fail@sangam.edu' }
+    profile: { id: 'goog_fail', email: 'fail@sangam.edu' }
   });
 
   await assert.rejects(
@@ -1235,12 +1250,12 @@ await runAsyncTest('[MOCKED FIRESTORE / GOOGLE DRIVE] 5.7: Guarantees zero publi
   const teacherUid = 'teacher_private_audit';
   await testService.saveIntegration(teacherUid, {
     tokens: { access_token: 'ya29.audit', refresh_token: '1//ref', expiry_date: Date.now() + 3600000 },
-    profile: { email: 'private.audit@sangam.edu' }
+    profile: { id: 'goog_private_audit', email: 'private.audit@sangam.edu' }
   });
 
   const folder = await testService.getOrCreateCourseworkFolder(teacherUid);
   assert.strictEqual(permissionsCreated, false, 'Must NEVER call permissions endpoint to share folder');
-  assert.strictEqual(folder.name, 'Sangam Coursework');
+  assert.strictEqual(folder.name, 'Sangam coursework');
 
   // Verify that metadata in status API has folderReady but never leaks folderId or tokens
   const statusDoc = await testService.getIntegration(teacherUid);

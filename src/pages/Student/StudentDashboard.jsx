@@ -2,16 +2,19 @@ import { useRef, useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Icons } from '../Teacher/Icons';
 import StudentCharacter from '../../components/student/StudentCharacter';
-import { assignments } from '../Teacher/mockData';
 import { fetchAnnouncements } from '../../services/announcementService.js';
+import { getStudentAssignments } from '../../services/storageService.js';
 import { 
   subscribeStudentAttendance, 
   transformRecordsToPeriodData, 
   calculateAttendanceMetrics 
 } from '../../services/attendanceService';
 import { subscribeClassTimetable } from '../../services/timetableService.js';
+import { useTimeGreeting } from '../../utils/greeting';
+import { summarizeStudentAssignments } from '../../utils/studentAssignmentStats.js';
 
 function HeroBox({ onNavigate, studentName, assignmentCount, announcementCount, section }) {
+  const greeting = useTimeGreeting();
   const boxRef = useRef(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [isHovered, setIsHovered] = useState(false);
@@ -57,7 +60,7 @@ function HeroBox({ onNavigate, studentName, assignmentCount, announcementCount, 
 
         <div className="max-w-2xl flex-1 pointer-events-auto">
            <h2 className="text-[44px] md:text-[56px] font-bold text-slate-900 tracking-tight mb-6 leading-[1.1]">
-             Good morning,<br/>
+             {greeting},<br/>
              <span className="text-theme-primary">{studentName}</span>
            </h2>
            <p className="text-lg md:text-xl text-slate-600 leading-relaxed max-w-xl mb-12">
@@ -130,8 +133,6 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
 
   // 1. Live Announcements: fetched from authenticated API
   const [liveAnnouncements, setLiveAnnouncements] = useState([]);
-  const [isLoadingAnnouncements, setIsLoadingAnnouncements] = useState(true);
-  const [announcementError, setAnnouncementError] = useState(null);
   const [showAnnouncementPopup, setShowAnnouncementPopup] = useState(false);
 
   useEffect(() => {
@@ -140,13 +141,10 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       if (!userProfile?.uid) {
         if (isMounted) {
           setLiveAnnouncements([]);
-          setIsLoadingAnnouncements(false);
         }
         return;
       }
 
-      setIsLoadingAnnouncements(true);
-      setAnnouncementError(null);
       try {
         const data = await fetchAnnouncements({ page: 1, limit: 10 });
         if (isMounted) {
@@ -159,12 +157,7 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       } catch (err) {
         if (isMounted) {
           console.warn('[StudentDashboard] Failed to fetch announcements:', err.message);
-          setAnnouncementError(err.message || 'Failed to load announcements');
           setLiveAnnouncements([]);
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoadingAnnouncements(false);
         }
       }
     };
@@ -179,21 +172,39 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
   const announcementCount = liveAnnouncements.length;
   const latestAnnouncement = liveAnnouncements.length > 0 ? liveAnnouncements[0] : null;
 
-  // 2. Pending Assignments: match by section if assigned, otherwise preserve demo assignments
-  const matchedAssignments = section
-    ? assignments.filter(a => a.className === section || a.className.includes(section) || section.includes(a.className))
-    : assignments;
-  const studentAssignments = matchedAssignments.length > 0 ? matchedAssignments : assignments;
-  const pendingAssignmentsCount = studentAssignments.length;
+  // 2. Live Assignments: fetched from authenticated GET /api/assignments (zero mock fallback)
+  const [liveAssignments, setLiveAssignments] = useState([]);
 
-  const pendingAssignments = studentAssignments.map(a => ({
-    id: a.id,
-    title: a.title,
-    subject: a.className,
-    dueDate: a.dueDate,
-    status: a.status,
-    progress: 0
-  }));
+  useEffect(() => {
+    let isMounted = true;
+    const loadAssignments = async () => {
+      if (!userProfile?.uid) {
+        if (isMounted) setLiveAssignments([]);
+        return;
+      }
+      try {
+        const res = await getStudentAssignments();
+        if (isMounted) {
+          setLiveAssignments(Array.isArray(res?.assignments) ? res.assignments : []);
+        }
+      } catch (err) {
+        if (isMounted) {
+          console.warn('[StudentDashboard] Failed to fetch assignments:', err?.message);
+          setLiveAssignments([]);
+        }
+      }
+    };
+    loadAssignments();
+    return () => {
+      isMounted = false;
+    };
+  }, [userProfile?.uid, section]);
+
+  const {
+    pendingCount: pendingAssignmentsCount,
+    upcomingCount: upcomingAssignmentsCount,
+    pendingAssignments
+  } = summarizeStudentAssignments(liveAssignments, { fallbackSection: section });
 
   // 3. Live Schedule for today
   const dayIndex = new Date().getDay(); // 0 = Sun, 1 = Mon...
@@ -284,7 +295,7 @@ export default function StudentDashboard({ onNavigate, userProfile }) {
       <HeroBox
         onNavigate={onNavigate}
         studentName={firstName}
-        assignmentCount={pendingAssignmentsCount}
+        assignmentCount={upcomingAssignmentsCount}
         announcementCount={announcementCount}
         section={section}
       />

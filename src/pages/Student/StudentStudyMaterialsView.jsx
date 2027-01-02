@@ -243,7 +243,7 @@ export default function StudentStudyMaterialsView({ userProfile }) {
         fileName: material.fileName || `${material.title || 'study_material'}.pdf`
       });
 
-      setDownloadSuccess(`Downloaded "${material.title}".`);
+      setDownloadSuccess(`Download started for "${material.title}".`);
       setTimeout(() => setDownloadSuccess(null), 4000);
     } catch (err) {
       console.error('[StudentStudyMaterialsView] Download failed:', err);

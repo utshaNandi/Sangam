@@ -4,13 +4,19 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { verifyFirebaseToken, assertNoIdentitySpoofing } from '../middleware/authMiddleware.js';
+import crypto from 'node:crypto';
 import { studyMaterialService } from '../services/studyMaterialService.js';
+import { reconcilePublishedMaterialsBatch } from '../services/driveReconciliationService.js';
+import { driveUploadSessionService } from '../services/driveUploadSessionService.js';
+import { MAX_UPLOAD_SIZE_BYTES, LEGACY_MULTIPART_LIMITS, UPLOAD_PURPOSES, resolveUploadLimitBytes } from '../config/uploadLimits.js';
+import { parseClientRangeHeader, streamDriveResponse } from '../utils/streamResponse.js';
 import {
   validatePdfFile,
   validateStudyMaterialFile,
   cleanupTempFiles,
   sanitizeHeaderFilename
 } from '../utils/fileValidation.js';
+import { getSafeErrorMessage } from '../utils/safeErrorResponse.js';
 
 export const studyMaterialRouter = express.Router();
 const router = studyMaterialRouter;
@@ -31,9 +37,10 @@ try {
   // Gracefully handle read-only environments
 }
 
-export const MAX_STUDY_MATERIAL_FILE_SIZE = parseInt(
-  process.env.MAX_STUDY_MATERIAL_FILE_SIZE || `${25 * 1024 * 1024}`,
-  10
+export const MAX_STUDY_MATERIAL_FILE_SIZE = resolveUploadLimitBytes(
+  'MAX_STUDY_MATERIAL_FILE_SIZE',
+  LEGACY_MULTIPART_LIMITS[UPLOAD_PURPOSES.STUDY_MATERIAL],
+  MAX_UPLOAD_SIZE_BYTES
 );
 
 const studyMaterialMulter = multer({
@@ -137,7 +144,7 @@ export async function handleUploadStudyMaterial(req, res) {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     // Guaranteed cleanup of temporary upload file
@@ -160,6 +167,7 @@ router.post('/', verifyFirebaseToken, handleStudyMaterialFileUpload, assertNoIde
  * Protected by verifyFirebaseToken.
  */
 router.get('/drive/files', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const callerUid = req.userId;
     if (!callerUid) {
@@ -195,7 +203,7 @@ router.get('/drive/files', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'DRIVE_LIST_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -248,7 +256,7 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     cleanupTempFiles(file);
@@ -260,6 +268,7 @@ router.post('/drive/upload', verifyFirebaseToken, handleStudyMaterialFileUpload,
  * Lists the authenticated teacher's full personal My Drive tree (folders & files).
  */
 router.get('/drive/browse', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const callerUid = req.userId;
     if (!callerUid) {
@@ -272,7 +281,7 @@ router.get('/drive/browse', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_BROWSE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -282,6 +291,7 @@ router.get('/drive/browse', verifyFirebaseToken, async (req, res) => {
  * Creates a virtual folder inside the teacher's My Drive workspace.
  */
 router.post('/drive/folders', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const callerUid = req.userId;
     if (!callerUid) {
@@ -299,7 +309,131 @@ router.post('/drive/folders', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FOLDER_CREATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * PATCH /api/study-materials/drive/folders/:folderId/rename
+ */
+router.patch('/drive/folders/:folderId/rename', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const folder = await studyMaterialService.renameDriveFolder({
+      callerUid: req.userId,
+      folderId: req.params.folderId,
+      name: req.body?.name
+    });
+    return res.json({ success: true, folder });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FOLDER_RENAME_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * PATCH /api/study-materials/drive/folders/:folderId/move
+ */
+router.patch('/drive/folders/:folderId/move', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const folder = await studyMaterialService.moveDriveFolder({
+      callerUid: req.userId,
+      folderId: req.params.folderId,
+      targetParentId: req.body?.targetParentId ?? null
+    });
+    return res.json({ success: true, folder });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FOLDER_MOVE_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * DELETE /api/study-materials/drive/folders/:folderId (recoverable trash)
+ */
+router.delete('/drive/folders/:folderId', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await studyMaterialService.trashDriveFolder({
+      callerUid: req.userId,
+      folderId: req.params.folderId
+    });
+    return res.json(result);
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FOLDER_TRASH_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * PATCH /api/study-materials/drive/files/:fileId/rename
+ */
+router.patch('/drive/files/:fileId/rename', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const file = await studyMaterialService.renameDriveFile({
+      callerUid: req.userId,
+      fileId: req.params.fileId,
+      name: req.body?.name
+    });
+    return res.json({ success: true, file });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FILE_RENAME_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * PATCH /api/study-materials/drive/files/:fileId/move
+ */
+router.patch('/drive/files/:fileId/move', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const file = await studyMaterialService.moveDriveFile({
+      callerUid: req.userId,
+      fileId: req.params.fileId,
+      targetParentId: req.body?.targetParentId ?? null
+    });
+    return res.json({ success: true, file });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FILE_MOVE_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
+    });
+  }
+});
+
+/**
+ * DELETE /api/study-materials/drive/files/:fileId (recoverable trash)
+ */
+router.delete('/drive/files/:fileId', verifyFirebaseToken, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const result = await studyMaterialService.trashDriveFile({
+      callerUid: req.userId,
+      fileId: req.params.fileId
+    });
+    return res.json(result);
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'DRIVE_FILE_TRASH_FAILED',
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -322,7 +456,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
       maxSizeBytes: MAX_STUDY_MATERIAL_FILE_SIZE
     });
     const fileBuffer = await fs.promises.readFile(file.path);
-    const { parentId, relativePath } = req.body || {};
+    const { parentId, relativePath, subjectId } = req.body || {};
     const uploaded = await studyMaterialService.uploadDriveFile({
       callerUid: req.userId,
       fileBuffer,
@@ -330,6 +464,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
       fileSize: validated.fileSize,
       mimeType: validated.mimeType,
       parentId: parentId || null,
+      ...(subjectId !== undefined && subjectId !== null ? { subjectId: String(subjectId).trim() } : {}),
       relativePath: relativePath || ''
     });
     return res.status(201).json({ success: true, file: uploaded });
@@ -338,7 +473,7 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'DRIVE_FILE_UPLOAD_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   } finally {
     cleanupTempFiles(file);
@@ -351,30 +486,45 @@ router.post('/drive/files/upload', verifyFirebaseToken, handleStudyMaterialFileU
  * Streams a private file owned by the authenticated teacher from My Drive.
  */
 const handleStreamDriveFile = async (req, res) => {
+  const abortController = new AbortController();
   try {
     const callerUid = req.userId;
     if (!callerUid) {
       return res.status(401).json({ success: false, error: 'Unauthorized: User identity could not be verified.' });
     }
-    const { fileBuffer, fileName, mimeType } = await studyMaterialService.getDriveFile({
+    const parsedRange = parseClientRangeHeader(req.headers?.range);
+    if (!parsedRange.valid) {
+      return res.status(416).json({ success: false, code: 'RANGE_NOT_SATISFIABLE', error: 'Requested Range header is invalid.' });
+    }
+    const { streamResult, fileBuffer, fileName, mimeType } = await studyMaterialService.getDriveFile({
       callerUid,
-      fileId: req.params.fileId
+      fileId: req.params.fileId,
+      stream: true,
+      rangeHeader: parsedRange.header,
+      signal: abortController.signal
     });
-    res.setHeader('Content-Type', mimeType || 'application/octet-stream');
-    res.setHeader('Content-Length', fileBuffer.length);
-    const safeName = sanitizeHeaderFilename(fileName, 'document');
-    res.setHeader(
-      'Content-Disposition',
-      `inline; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeName)}`
-    );
-    res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
-    return res.send(fileBuffer);
+    return await streamDriveResponse({
+      req,
+      res,
+      streamResult,
+      fileBuffer,
+      fileName,
+      mimeType,
+      disposition: 'inline',
+      fallbackName: 'document',
+      abortController
+    });
   } catch (error) {
-    console.error('[StudyMaterialRoutes] Drive file stream failed:', error.message);
-    return res.status(error.statusCode || 500).json({
+    if (res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+      return;
+    }
+    console.error('[StudyMaterialRoutes] Drive file stream failed:', error?.code || error?.name || 'DRIVE_FILE_STREAM_FAILED');
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
       success: false,
-      code: error.code || 'DRIVE_FILE_STREAM_FAILED',
-      error: error.message
+      code: error?.code || 'DRIVE_FILE_STREAM_FAILED',
+      error: error?.message || 'Failed to retrieve file.'
     });
   }
 };
@@ -435,7 +585,7 @@ router.post('/publish-from-drive', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'PUBLISH_FROM_DRIVE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -477,7 +627,7 @@ router.get('/', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIALS_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -517,7 +667,7 @@ router.get('/history', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'HISTORY_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -557,7 +707,7 @@ router.get('/student-history', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'STUDENT_HISTORY_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -590,7 +740,7 @@ router.get('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIAL_FETCH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -602,6 +752,7 @@ router.get('/:materialId', verifyFirebaseToken, async (req, res) => {
  * Protected by verifyFirebaseToken.
  */
 const handleDownloadFile = async (req, res) => {
+  const abortController = new AbortController();
   try {
     const callerUid = req.userId;
     if (!callerUid) {
@@ -611,29 +762,48 @@ const handleDownloadFile = async (req, res) => {
       });
     }
 
+    const parsedRange = parseClientRangeHeader(req.headers?.range);
+    if (!parsedRange.valid) {
+      return res.status(416).json({
+        success: false,
+        code: 'RANGE_NOT_SATISFIABLE',
+        error: 'Requested Range header is invalid.'
+      });
+    }
+
     const { materialId } = req.params;
-    const { fileBuffer, fileName, mimeType } = await studyMaterialService.getStudyMaterialFile({
+    const { streamResult, fileBuffer, fileName, mimeType } = await studyMaterialService.getStudyMaterialFile({
       callerUid,
-      materialId
+      materialId,
+      stream: true,
+      rangeHeader: parsedRange.header,
+      signal: abortController.signal
     });
 
-    res.setHeader('Content-Type', mimeType || 'application/pdf');
-    res.setHeader('Content-Length', fileBuffer.length);
-    const safeDownloadName = sanitizeHeaderFilename(fileName, 'study_material.pdf');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${safeDownloadName}"; filename*=UTF-8''${encodeURIComponent(fileName || safeDownloadName)}`
-    );
-    res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
-
-    return res.send(fileBuffer);
+    const wantsInline = req.query?.inline === '1' || req.query?.inline === 'true';
+    const isPdf = String(mimeType || '').toLowerCase().includes('pdf');
+    return await streamDriveResponse({
+      req,
+      res,
+      streamResult,
+      fileBuffer,
+      fileName,
+      mimeType: mimeType || 'application/pdf',
+      disposition: wantsInline && isPdf ? 'inline' : 'attachment',
+      fallbackName: 'study_material.pdf',
+      abortController
+    });
   } catch (error) {
-    console.error('[StudyMaterialRoutes] Download failed:', error.message);
-    const statusCode = error.statusCode || 500;
+    if (res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+      return;
+    }
+    console.error('[StudyMaterialRoutes] Download failed:', error?.code || error?.name || 'DOWNLOAD_FAILED');
+    const statusCode = error?.statusCode || 500;
     return res.status(statusCode).json({
       success: false,
-      code: error.code || 'DOWNLOAD_FAILED',
-      error: error.message
+      code: error?.code || 'DOWNLOAD_FAILED',
+      error: error?.message || 'Download failed.'
     });
   }
 };
@@ -679,7 +849,7 @@ const handlePublishToggle = async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'PUBLISH_UPDATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 };
@@ -720,7 +890,7 @@ router.post('/:materialId/unpublish', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'UNPUBLISH_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -759,7 +929,7 @@ router.patch('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       code: error.code || 'MATERIAL_UPDATE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
 });
@@ -789,9 +959,177 @@ router.delete('/:materialId', verifyFirebaseToken, async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       code: error.code || 'MATERIAL_DELETE_FAILED',
-      error: error.message
+      error: getSafeErrorMessage(error, 'Study material request failed.')
     });
   }
+});
+
+/**
+ * POST /api/study-materials/reconcile
+ * Bounded, distributed-lease-protected reconciliation trigger (Batch 10.8C).
+ * Accepts either an authenticated Director/faculty user (scoped strictly to their
+ * own institution / own materials) OR an external scheduler presenting
+ * `x-reconcile-secret` matching `process.env.RECONCILE_CRON_SECRET`.
+ */
+router.post('/reconcile', async (req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const cronCheck = verifyCronSecretHeader(req);
+  if (cronCheck.authorized) {
+    req._isCronReconcile = true;
+    return next();
+  }
+  return verifyFirebaseToken(req, res, next);
+}, async (req, res) => {
+  try {
+    const db = studyMaterialService.getDb();
+    let materials = [];
+    let scopeKey = 'global';
+    const maxItems = Math.max(1, Math.min(Number(req.body?.maxItems) || 25, 25));
+
+    if (req._isCronReconcile) {
+      const snap = await db.collection('study_materials').limit(100).get();
+      materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
+    } else {
+      // Enforce full active-account, institution, and staff pre-authorization checks (SEC-002)
+      const userData = await studyMaterialService.getValidatedUserProfile(req.userId);
+      const role = String(userData.role || '').toLowerCase();
+      if (role === 'director' || role === 'admin') {
+        const inst = String(userData.institution || '').trim();
+        if (!inst) {
+          return res.status(403).json({ success: false, code: 'MISSING_INSTITUTION', error: 'Forbidden: Missing institution.' });
+        }
+        scopeKey = `inst_${inst}`;
+        const snap = await db.collection('study_materials').where('institution', '==', inst).get();
+        materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
+      } else if (role === 'faculty' || role === 'teacher') {
+        scopeKey = `teacher_${req.userId}`;
+        const snap = await db.collection('study_materials').where('teacherUid', '==', req.userId).get();
+        materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
+      } else {
+        return res.status(403).json({ success: false, code: 'FORBIDDEN_ROLE', error: 'Forbidden: Students cannot trigger reconciliation.' });
+      }
+    }
+
+    const summary = await reconcilePublishedMaterialsBatch({
+      scopeKey,
+      studyMaterialService,
+      materials,
+      maxItems,
+      useDistributedLease: true
+    });
+    return res.json({ success: true, summary });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || 'RECONCILE_FAILED',
+      error: error.statusCode && error.statusCode < 500 ? error.message : 'Reconciliation failed.'
+    });
+  }
+});
+
+/**
+ * Validates scheduler-only credentials for reconciliation & maintenance routes.
+ * Supports Vercel Cron `Authorization: Bearer <CRON_SECRET>` as well as
+ * `x-reconcile-secret: <RECONCILE_CRON_SECRET>`. Uses constant-time comparison.
+ * NEVER accepts browser Firebase ID tokens as cron credentials.
+ */
+export function verifyCronSecretHeader(req) {
+  const configuredSecrets = [
+    String(process.env.CRON_SECRET || '').trim(),
+    String(process.env.RECONCILE_CRON_SECRET || '').trim()
+  ].filter(Boolean);
+  if (configuredSecrets.length === 0) return { authorized: false, reason: 'not_configured' };
+
+  const authHeader = String(req?.headers?.authorization || '').trim();
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const xSecret = String(req?.headers?.['x-reconcile-secret'] || '').trim();
+  const candidates = [bearerToken, xSecret].filter(Boolean);
+  if (candidates.length === 0) return { authorized: false, reason: 'missing' };
+
+  for (const provided of candidates) {
+    const providedBuf = Buffer.from(provided);
+    for (const secret of configuredSecrets) {
+      const secretBuf = Buffer.from(secret);
+      if (providedBuf.length === secretBuf.length && crypto.timingSafeEqual(providedBuf, secretBuf)) {
+        return { authorized: true, reason: 'matched' };
+      }
+    }
+  }
+  return { authorized: false, reason: 'invalid' };
+}
+
+/**
+ * GET /api/study-materials/reconcile/cron
+ * Vercel Cron Jobs compatible HTTP GET maintenance route (Batch 10.8E).
+ * Strictly requires CRON_SECRET (Authorization: Bearer ...) or RECONCILE_CRON_SECRET
+ * (x-reconcile-secret). NEVER accepts browser Firebase tokens.
+ * Executes bounded study-material reconciliation AND bounded pending-cleanup recovery
+ * independently so neither task can starve the other.
+ */
+router.get('/reconcile/cron', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const authCheck = verifyCronSecretHeader(req);
+  if (!authCheck.authorized) {
+    const status = authCheck.reason === 'not_configured' ? 503 : 401;
+    return res.status(status).json({
+      success: false,
+      code: authCheck.reason === 'not_configured' ? 'CRON_SECRET_NOT_CONFIGURED' : 'UNAUTHORIZED_CRON',
+      error: authCheck.reason === 'not_configured'
+        ? 'Scheduler authentication is not configured.'
+        : 'Unauthorized scheduler request.'
+    });
+  }
+
+  const maxReconcileItems = Math.max(1, Math.min(Number(process.env.CRON_RECONCILE_MAX_ITEMS) || 25, 25));
+  const maxCleanupItems = Math.max(1, Math.min(Number(process.env.CRON_CLEANUP_MAX_ITEMS) || 10, 25));
+
+  const results = {
+    reconciliation: null,
+    cleanupRecovery: null
+  };
+
+  // Task 1: Bounded study-material reconciliation (isolated try/catch so cleanup still runs)
+  try {
+    const db = studyMaterialService.getDb();
+    const snap = await db.collection('study_materials').limit(100).get();
+    const materials = (snap?.docs || []).map((d) => ({ id: d.id, ...(typeof d.data === 'function' ? d.data() : d) }));
+    results.reconciliation = await reconcilePublishedMaterialsBatch({
+      scopeKey: 'global_cron',
+      studyMaterialService,
+      materials,
+      maxItems: maxReconcileItems,
+      useDistributedLease: true
+    });
+  } catch (err) {
+    results.reconciliation = { error: true, code: err?.code || 'RECONCILE_FAILED' };
+  }
+
+  // Task 2: Bounded pending orphan/cancel cleanup recovery (respects 12 fail-closed safety guards)
+  try {
+    if (typeof driveUploadSessionService?.retryPendingCleanupBatch === 'function') {
+      const db = studyMaterialService.getDb();
+      const driveService = studyMaterialService.getDriveService?.();
+      if (db && driveService) {
+        results.cleanupRecovery = await driveUploadSessionService.retryPendingCleanupBatch({
+          db,
+          driveService,
+          maxItems: maxCleanupItems
+        });
+      } else {
+        results.cleanupRecovery = { skipped: true, reason: 'dependencies_unavailable' };
+      }
+    }
+  } catch (err) {
+    results.cleanupRecovery = { error: true, code: err?.code || 'CLEANUP_RECOVERY_FAILED' };
+  }
+
+  const hadFailure = Boolean(results.reconciliation?.error || results.cleanupRecovery?.error);
+  return res.status(hadFailure ? 207 : 200).json({
+    success: !hadFailure,
+    results
+  });
 });
 
 export default studyMaterialRouter;

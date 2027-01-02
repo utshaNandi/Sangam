@@ -24,11 +24,45 @@ import {
   verifyDemoBackendIdentity
 } from '../src/firebase/demoGuard.js';
 
-import {
-  DEMO_PROJECT_ID as BACKEND_DEMO_PROJECT_ID,
+// FD-050: Import firebaseAdmin.js under isolated offline flags so dotenv NEVER reads .env/.env.local
+// into the test process or leaks developer/production values into subsequent tests.
+const _origEnvSnapshot = { ...process.env };
+process.env.NODE_ENV = 'test';
+process.env.SANGAM_TEST_EMULATOR_MODE = 'true';
+const {
+  DEMO_PROJECT_ID: BACKEND_DEMO_PROJECT_ID,
   assertValidDemoBackendConfig,
   isVerifiedDemoMode
-} from '../server/config/firebaseAdmin.js';
+} = await import('../server/config/firebaseAdmin.js');
+for (const key of Object.keys(process.env)) {
+  if (!(key in _origEnvSnapshot)) delete process.env[key];
+}
+Object.assign(process.env, _origEnvSnapshot);
+
+const ENV_KEYS_CLEARED_FOR_CLEAN_DEMO_VITE = [
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_API_KEY',
+  'VITE_AUTH_EMULATOR_HOST',
+  'VITE_FIRESTORE_EMULATOR_HOST',
+  'VITE_API_BASE_URL',
+  'VITE_DEV_API_PROXY_TARGET'
+];
+
+async function withCleanViteDemoEnv(fn) {
+  const saved = {};
+  for (const k of ENV_KEYS_CLEARED_FOR_CLEAN_DEMO_VITE) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const k of ENV_KEYS_CLEARED_FOR_CLEAN_DEMO_VITE) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
 
 let passed = 0;
 let failed = 0;
@@ -388,7 +422,7 @@ await test('9. server.js ignores .env.local in demo mode, restricts CORS to 5174
 
 await test('10. vite.config.js uses dedicated 5174/3002, attaches backend gate plugin, blocks build/3001/prod, and preserves normal dev', async () => {
   const { default: viteConfigFn } = await import('../vite.config.js');
-  const demoCfg = viteConfigFn({ mode: 'frontend-demo', command: 'serve' });
+  const demoCfg = await withCleanViteDemoEnv(() => viteConfigFn({ mode: 'frontend-demo', command: 'serve' }));
   assert.equal(demoCfg.envDir, false);
   assert.equal(demoCfg.server.host, '127.0.0.1');
   assert.equal(demoCfg.server.port, 5174);
@@ -469,30 +503,43 @@ await test('10. vite.config.js uses dedicated 5174/3002, attaches backend gate p
   );
 
   // Rejects prod URL and normal dev backend port 3001
-  const prevTarget = process.env.VITE_DEV_API_PROXY_TARGET;
-  for (const badTarget of ['https://esangam.vercel.app', 'http://127.0.0.1:3001', 'http://localhost:3001']) {
-    process.env.VITE_DEV_API_PROXY_TARGET = badTarget;
-    try {
-      assert.throws(
-        () => viteConfigFn({ mode: 'frontend-demo', command: 'serve' }),
-        /DEMO ISOLATION ERROR/
-      );
-    } finally {
-      if (prevTarget === undefined) delete process.env.VITE_DEV_API_PROXY_TARGET;
-      else process.env.VITE_DEV_API_PROXY_TARGET = prevTarget;
+  await withCleanViteDemoEnv(() => {
+    for (const badTarget of ['https://esangam.vercel.app', 'http://127.0.0.1:3001', 'http://localhost:3001']) {
+      process.env.VITE_DEV_API_PROXY_TARGET = badTarget;
+      try {
+        assert.throws(
+          () => viteConfigFn({ mode: 'frontend-demo', command: 'serve' }),
+          /DEMO ISOLATION ERROR/
+        );
+      } finally {
+        delete process.env.VITE_DEV_API_PROXY_TARGET;
+      }
     }
-  }
+  });
 
-  // Normal dev mode preserves port 5173 and Vercel proxy option
+  // Normal dev mode (FD-044): blocks production proxy without explicit opt-in; allows with opt-in
   const prevDev = process.env.VITE_DEV_API_PROXY_TARGET;
+  const prevOptIn = process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV;
+  const prevProj = process.env.VITE_FIREBASE_PROJECT_ID;
   process.env.VITE_DEV_API_PROXY_TARGET = 'https://esangam.vercel.app';
+  process.env.VITE_FIREBASE_PROJECT_ID = 'demo-offline-local';
+  delete process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV;
   try {
+    assert.throws(
+      () => viteConfigFn({ mode: 'development', command: 'serve' }),
+      /FD-044 LOCAL SAFETY ERROR/
+    );
+    process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV = 'true';
     const normalDev = viteConfigFn({ mode: 'development', command: 'serve' });
     assert.equal(normalDev.server.port, 5173);
     assert.equal(normalDev.server.proxy['/api'].target, 'https://esangam.vercel.app');
   } finally {
     if (prevDev === undefined) delete process.env.VITE_DEV_API_PROXY_TARGET;
     else process.env.VITE_DEV_API_PROXY_TARGET = prevDev;
+    if (prevOptIn === undefined) delete process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV;
+    else process.env.SANGAM_ALLOW_PROD_IN_LOCAL_DEV = prevOptIn;
+    if (prevProj === undefined) delete process.env.VITE_FIREBASE_PROJECT_ID;
+    else process.env.VITE_FIREBASE_PROJECT_ID = prevProj;
   }
 });
 
@@ -515,6 +562,22 @@ await test('12. firebase.json configures Auth (9099), Firestore (8080), and UI (
   assert.equal(fb.emulators.ui.host, '127.0.0.1');
   assert.equal(fb.emulators.ui.port, 4000);
   assert.equal(fb.firestore.rules, 'firestore.rules');
+});
+
+await test('13. FD-050 regression: synthetic prod env contamination is rejected and env restored cleanly without reading .env.local', async () => {
+  const { default: viteConfigFn } = await import('../vite.config.js');
+  const beforeProject = process.env.VITE_FIREBASE_PROJECT_ID;
+  process.env.VITE_FIREBASE_PROJECT_ID = 'sangam-30ac8';
+  try {
+    assert.throws(
+      () => viteConfigFn({ mode: 'frontend-demo', command: 'serve' }),
+      /DEMO ISOLATION ERROR/
+    );
+  } finally {
+    if (beforeProject === undefined) delete process.env.VITE_FIREBASE_PROJECT_ID;
+    else process.env.VITE_FIREBASE_PROJECT_ID = beforeProject;
+  }
+  assert.equal(process.env.VITE_FIREBASE_PROJECT_ID, _origEnvSnapshot.VITE_FIREBASE_PROJECT_ID);
 });
 
 console.log(`\nRESULTS: ${passed} passed, ${failed} failed\n`);

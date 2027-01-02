@@ -1,6 +1,12 @@
 import { auth } from '../firebase/config.js';
+import {
+  MAX_UPLOAD_SIZE_BYTES,
+  shouldUseChunkedUpload
+} from './uploadLimits.js';
+import { uploadFileChunked } from './chunkedUploadClient.js';
+import { readResponseAsBlob } from './responseBlob.js';
 
-export const MAX_STUDY_MATERIAL_FILE_SIZE = 25 * 1024 * 1024; // 25 MB
+export const MAX_STUDY_MATERIAL_FILE_SIZE = MAX_UPLOAD_SIZE_BYTES; // 50 MiB
 
 /**
  * Returns the configured Express backend base URL.
@@ -29,7 +35,7 @@ export function getApiBaseUrl() {
  * @returns {Promise<string>} Fresh Firebase Auth ID token.
  * @throws {Error} If user is not authenticated.
  */
-export async function getAuthToken() {
+export async function getAuthToken(forceRefresh = false) {
   let user = auth?.currentUser;
 
   if (!user && auth && typeof auth.onAuthStateChanged === 'function') {
@@ -46,7 +52,7 @@ export async function getAuthToken() {
     throw new Error('You must be signed in to perform this action. Please refresh or sign in again.');
   }
 
-  return await user.getIdToken();
+  return await user.getIdToken(Boolean(forceRefresh));
 }
 
 /**
@@ -126,7 +132,7 @@ export async function fetchStudyMaterials({
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -165,14 +171,19 @@ export async function uploadStudyMaterial({
   category = 'Lecture Notes',
   description = '',
   isPublished = false,
-  uploadSource = 'direct'
+  uploadSource = 'direct',
+  onProgress = null,
+  onStatusChange = null,
+  signal = null,
+  existingSessionId = null,
+  onSessionCreated = null
 }) {
   if (!file) {
     throw new Error('File is required for study material upload.');
   }
 
   if (file.size > MAX_STUDY_MATERIAL_FILE_SIZE) {
-    const error = new Error(`File size (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the maximum allowed limit of 25MB.`);
+    const error = new Error(`File size (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the maximum allowed limit of 50 MB.`);
     error.code = 'FILE_TOO_LARGE';
     error.statusCode = 413;
     throw error;
@@ -198,8 +209,40 @@ export async function uploadStudyMaterial({
     throw new Error('A specific section must be selected when scope is section-specific.');
   }
 
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+
+  if (shouldUseChunkedUpload(file.size)) {
+    const chunked = await uploadFileChunked({
+      file,
+      purpose: 'study_material',
+      metadata: {
+        title: title.trim(),
+        subjectId: subjectId.trim(),
+        department: department.trim(),
+        year: year.trim(),
+        scope,
+        ...(section ? { section: section.trim() } : {}),
+        category: (category || 'Lecture Notes').trim(),
+        ...(description ? { description: description.trim() } : {}),
+        isPublished: Boolean(isPublished),
+        ...(uploadSource ? { uploadSource } : {})
+      },
+      apiBase,
+      getAuthToken,
+      getCurrentUid: () => auth?.currentUser?.uid || null,
+      onProgress,
+      onStatusChange,
+      signal,
+      existingSessionId,
+      onSessionCreated
+    });
+    return chunked.completedResource;
+  }
+
+  onStatusChange?.('initializing');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'initializing' });
+
+  const token = await getAuthToken();
 
   const formData = new FormData();
   formData.append('file', file);
@@ -221,6 +264,9 @@ export async function uploadStudyMaterial({
     formData.append('uploadSource', uploadSource);
   }
 
+  onStatusChange?.('uploading');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'uploading' });
+
   let response;
   try {
     response = await fetch(`${apiBase}/api/study-materials/upload`, {
@@ -229,10 +275,17 @@ export async function uploadStudyMaterial({
         'Authorization': `Bearer ${token}`
         // Notice: Do NOT set Content-Type header when using FormData; fetch sets boundary automatically
       },
-      body: formData
+      body: formData,
+      signal
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Upload cancelled.');
+      err.code = 'UPLOAD_CANCELLED';
+      err.statusCode = 499;
+      throw err;
+    }
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -265,14 +318,19 @@ export async function downloadStudyMaterialFile({ materialId, fileName = 'study_
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
     await handleApiError(response, 'Failed to download study material file.');
   }
 
-  const blob = await response.blob();
+  const blob = await readResponseAsBlob(response, 'application/pdf');
+  if (!blob || blob.size === 0) {
+    const err = new Error('The downloaded file is empty (0 bytes).');
+    err.code = 'EMPTY_FILE';
+    throw err;
+  }
   const objectUrl = window.URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = objectUrl;
@@ -280,7 +338,8 @@ export async function downloadStudyMaterialFile({ materialId, fileName = 'study_
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.URL.revokeObjectURL(objectUrl);
+  // Defer revocation so browsers can finish reading the blob URL into Save As
+  setTimeout(() => window.URL.revokeObjectURL(objectUrl), 30000);
 }
 
 /**
@@ -306,7 +365,7 @@ export async function setStudyMaterialPublishStatus({ materialId, isPublished })
       body: JSON.stringify({ isPublished: Boolean(isPublished) })
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -347,7 +406,7 @@ export async function deleteStudyMaterial(materialId) {
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -383,7 +442,7 @@ export async function fetchDriveSubjectFiles(subjectId) {
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -401,7 +460,13 @@ export async function fetchDriveSubjectFiles(subjectId) {
  * @param {File|Blob} file - PDF file to upload (max 25MB)
  * @returns {Promise<object>} Uploaded file metadata from Google Drive
  */
-export async function uploadToDriveFolder(subjectId, file) {
+export async function uploadToDriveFolder(subjectId, file, {
+  onProgress = null,
+  onStatusChange = null,
+  signal = null,
+  existingSessionId = null,
+  onSessionCreated = null
+} = {}) {
   if (!subjectId || typeof subjectId !== 'string' || !subjectId.trim()) {
     throw new Error('subjectId is required for Drive upload.');
   }
@@ -418,18 +483,42 @@ export async function uploadToDriveFolder(subjectId, file) {
   }
 
   if (file.size > MAX_STUDY_MATERIAL_FILE_SIZE) {
-    const error = new Error(`File size (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the maximum allowed limit of 25MB.`);
+    const error = new Error(`File size (${(file.size / (1024 * 1024)).toFixed(1)} MiB) exceeds the maximum allowed limit of 50 MiB.`);
     error.code = 'FILE_TOO_LARGE';
     error.statusCode = 413;
     throw error;
   }
 
-  const token = await getAuthToken();
   const apiBase = getApiBaseUrl();
+
+  if (shouldUseChunkedUpload(file.size)) {
+    const chunked = await uploadFileChunked({
+      file,
+      purpose: 'drive_draft',
+      metadata: { subjectId: subjectId.trim() },
+      apiBase,
+      getAuthToken,
+      getCurrentUid: () => auth?.currentUser?.uid || null,
+      onProgress,
+      onStatusChange,
+      signal,
+      existingSessionId,
+      onSessionCreated
+    });
+    return chunked.completedResource;
+  }
+
+  onStatusChange?.('initializing');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'initializing' });
+
+  const token = await getAuthToken();
 
   const formData = new FormData();
   formData.append('file', file, fileName);
   formData.append('subjectId', subjectId.trim());
+
+  onStatusChange?.('uploading');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'uploading' });
 
   let response;
   try {
@@ -438,10 +527,17 @@ export async function uploadToDriveFolder(subjectId, file) {
       headers: {
         'Authorization': `Bearer ${token}`
       },
-      body: formData
+      body: formData,
+      signal
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    if (signal?.aborted || netErr?.name === 'AbortError') {
+      const err = new Error('Upload cancelled.');
+      err.code = 'UPLOAD_CANCELLED';
+      err.statusCode = 499;
+      throw err;
+    }
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -511,7 +607,7 @@ export async function publishFromDriveFile({
       body: JSON.stringify(bodyPayload)
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -592,7 +688,7 @@ export async function fetchStudyMaterialHistory({
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -639,7 +735,7 @@ export async function fetchStudentStudyMaterialHistory({
       }
     });
   } catch (netErr) {
-    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.');
+    throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: netErr });
   }
 
   if (!response.ok) {
@@ -759,23 +855,75 @@ export async function createDriveFolder({ name, parentId = null }) {
 /**
  * Uploads a single file to My Drive (without auto-publishing).
  */
-export async function uploadDriveFile({ file, parentId = null, relativePath = '' }) {
+export async function uploadDriveFile({
+  file,
+  parentId = null,
+  subjectId = null,
+  relativePath = '',
+  onProgress = null,
+  onStatusChange = null,
+  signal = null,
+  existingSessionId = null,
+  onSessionCreated = null
+}) {
   if (!file) throw new Error('File is required.');
-  const token = await getAuthToken();
+  if (file.size > MAX_STUDY_MATERIAL_FILE_SIZE) {
+    const error = new Error(`File size (${(file.size / (1024 * 1024)).toFixed(1)} MiB) exceeds the maximum allowed limit of 50 MiB.`);
+    error.code = 'FILE_TOO_LARGE';
+    error.statusCode = 413;
+    throw error;
+  }
+  const hasExplicitSubjectId = subjectId !== undefined && subjectId !== null;
+  const cleanSubjectId = hasExplicitSubjectId ? String(subjectId).trim() : '';
   const apiBase = getApiBaseUrl();
+  if (shouldUseChunkedUpload(file.size)) {
+    const chunked = await uploadFileChunked({
+      file,
+      purpose: 'drive_general',
+      metadata: {
+        ...(parentId ? { parentId } : {}),
+        ...(hasExplicitSubjectId ? { subjectId: cleanSubjectId } : {}),
+        ...(relativePath ? { relativePath } : {})
+      },
+      apiBase,
+      getAuthToken,
+      getCurrentUid: () => auth?.currentUser?.uid || null,
+      onProgress,
+      onStatusChange,
+      signal,
+      existingSessionId,
+      onSessionCreated
+    });
+    return chunked.completedResource;
+  }
+  onStatusChange?.('initializing');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'initializing' });
+
+  const token = await getAuthToken();
   const formData = new FormData();
   formData.append('file', file, file.name || 'file');
   if (parentId) formData.append('parentId', parentId);
+  if (hasExplicitSubjectId) formData.append('subjectId', cleanSubjectId);
   if (relativePath) formData.append('relativePath', relativePath);
+
+  onStatusChange?.('uploading');
+  onProgress?.({ totalBytes: file.size, confirmedBytes: 0, percent: 0, indeterminate: true, phase: 'uploading' });
 
   let response;
   try {
     response = await fetch(`${apiBase}/api/study-materials/drive/files/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
-      body: formData
+      body: formData,
+      signal
     });
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      const cancelErr = new Error('Upload cancelled.');
+      cancelErr.code = 'UPLOAD_CANCELLED';
+      cancelErr.statusCode = 499;
+      throw cancelErr;
+    }
     throw new Error('Unable to connect to the backend server. Please verify the Express backend is running.', { cause: err });
   }
   if (!response.ok) {
@@ -803,7 +951,13 @@ export async function fetchDriveFileBlob(fileId) {
   if (!response.ok) {
     await handleApiError(response, 'Failed to load file from My Drive.');
   }
-  return await response.blob();
+  try {
+    return await readResponseAsBlob(response, 'application/pdf');
+  } catch (readErr) {
+    const err = new Error('File download was interrupted before completing. Please retry.', { cause: readErr });
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 }
 
 /**
@@ -824,7 +978,13 @@ export async function fetchStudyMaterialBlob(materialId) {
   if (!response.ok) {
     await handleApiError(response, 'Failed to load study material file.');
   }
-  return await response.blob();
+  try {
+    return await readResponseAsBlob(response, 'application/pdf');
+  } catch (readErr) {
+    const err = new Error('Study material download was interrupted before completing. Please retry.', { cause: readErr });
+    err.code = 'STREAM_INTERRUPTED';
+    throw err;
+  }
 }
 
 /**

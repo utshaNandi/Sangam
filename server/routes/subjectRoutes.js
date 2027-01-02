@@ -5,6 +5,15 @@ import { subjectService } from '../services/subjectService.js';
 export const subjectRouter = express.Router();
 const router = subjectRouter;
 
+function sendSubjectError(res, error, fallbackCode, fallbackMessage) {
+  const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+  return res.status(statusCode).json({
+    success: false,
+    code: error?.code || fallbackCode,
+    error: statusCode >= 500 ? fallbackMessage : (error?.message || fallbackMessage)
+  });
+}
+
 /**
  * POST /api/subjects
  * Creates a new academic curriculum subject.
@@ -38,13 +47,8 @@ router.post('/', verifyFirebaseToken, async (req, res) => {
       subject
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to create subject:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'SUBJECT_CREATE_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to create subject:', error?.code || error?.name || 'SUBJECT_CREATE_FAILED');
+    return sendSubjectError(res, error, 'SUBJECT_CREATE_FAILED', 'Failed to create subject. Please try again.');
   }
 });
 
@@ -77,13 +81,8 @@ router.get('/', verifyFirebaseToken, async (req, res) => {
       subjects
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to fetch subjects:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'SUBJECT_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to fetch subjects:', error?.code || error?.name || 'SUBJECT_FETCH_FAILED');
+    return sendSubjectError(res, error, 'SUBJECT_FETCH_FAILED', 'Failed to load subjects. Please try again.');
   }
 });
 
@@ -108,13 +107,8 @@ router.get('/my-subjects', verifyFirebaseToken, async (req, res) => {
       assignments
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to fetch teacher subjects:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'TEACHER_SUBJECTS_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to fetch teacher subjects:', error?.code || error?.name || 'TEACHER_SUBJECTS_FAILED');
+    return sendSubjectError(res, error, 'TEACHER_SUBJECTS_FAILED', 'Failed to load assigned subjects. Please try again.');
   }
 });
 
@@ -149,13 +143,8 @@ router.get('/assignments', verifyFirebaseToken, async (req, res) => {
       assignments
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to fetch subject assignments:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ASSIGNMENTS_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to fetch subject assignments:', error?.code || error?.name || 'ASSIGNMENTS_FETCH_FAILED');
+    return sendSubjectError(res, error, 'ASSIGNMENTS_FETCH_FAILED', 'Failed to load subject assignments. Please try again.');
   }
 });
 
@@ -194,13 +183,8 @@ const handleAssignTeacher = async (req, res) => {
       assignment: result.assignment
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to assign teacher to subject:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'ASSIGNMENT_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to assign teacher to subject:', error?.code || error?.name || 'ASSIGNMENT_FAILED');
+    return sendSubjectError(res, error, 'ASSIGNMENT_FAILED', 'Failed to assign teacher to subject. Please try again.');
   }
 };
 
@@ -230,13 +214,8 @@ router.delete('/assignments/:assignmentId', verifyFirebaseToken, async (req, res
 
     return res.json(result);
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to revoke subject assignment:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'REVOKE_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to revoke subject assignment:', error?.code || error?.name || 'REVOKE_FAILED');
+    return sendSubjectError(res, error, 'REVOKE_FAILED', 'Failed to revoke subject assignment. Please try again.');
   }
 });
 
@@ -263,13 +242,8 @@ router.get('/:subjectId', verifyFirebaseToken, async (req, res) => {
       subject
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to fetch subject:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'SUBJECT_FETCH_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to fetch subject:', error?.code || error?.name || 'SUBJECT_FETCH_FAILED');
+    return sendSubjectError(res, error, 'SUBJECT_FETCH_FAILED', 'Failed to load subject. Please try again.');
   }
 });
 
@@ -306,13 +280,8 @@ const handleUpdateSubject = async (req, res) => {
       subject
     });
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to update subject:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'SUBJECT_UPDATE_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to update subject:', error?.code || error?.name || 'SUBJECT_UPDATE_FAILED');
+    return sendSubjectError(res, error, 'SUBJECT_UPDATE_FAILED', 'Failed to update subject. Please try again.');
   }
 };
 
@@ -339,13 +308,8 @@ router.delete('/:subjectId', verifyFirebaseToken, async (req, res) => {
 
     return res.json(result);
   } catch (error) {
-    console.error('[SubjectRoutes] Failed to delete subject:', error.message);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      code: error.code || 'SUBJECT_DELETE_FAILED',
-      error: error.message
-    });
+    console.error('[SubjectRoutes] Failed to delete subject:', error?.code || error?.name || 'SUBJECT_DELETE_FAILED');
+    return sendSubjectError(res, error, 'SUBJECT_DELETE_FAILED', 'Failed to delete subject. Please try again.');
   }
 });
 
